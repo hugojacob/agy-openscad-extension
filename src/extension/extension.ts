@@ -78,6 +78,24 @@ export function activate(context: vscode.ExtensionContext): void {
       if (picked) {
         OpenScadPreviewPanel.currentPanel.triggerExport(picked.format);
       }
+    }),
+    vscode.commands.registerCommand('openscad.diffWithHead', async () => {
+      let panel = OpenScadPreviewPanel.currentPanel;
+      if (!panel) {
+        const doc = getActiveScadDocument();
+        if (!doc) {
+          void vscode.window.showWarningMessage('Open a .scad file first to diff it with Git HEAD.');
+          return;
+        }
+        panel = OpenScadPreviewPanel.createOrShow(
+          context.extensionUri,
+          doc,
+          vscode.ViewColumn.Beside,
+          diagnostics,
+          outputChannel
+        );
+      }
+      await panel.renderDiffWithHead();
     })
   );
 

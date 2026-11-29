@@ -2,7 +2,7 @@
   "name": "agy-openscad-extension",
   "displayName": "OpenSCAD Preview (WASM)",
   "description": "Live interactive 3D/2D OpenSCAD preview in Antigravity and VS Code Web/Desktop powered by OpenSCAD 2026.11 WebAssembly + Manifold.",
-  "version": "0.1.5",
+  "version": "0.2.0",
   "publisher": "HugoDrumond",
   "license": "MIT",
   "repository": {
@@ -84,6 +84,11 @@
         "command": "openscad.exportModel",
         "title": "OpenSCAD: Export Model...",
         "icon": "$(export)"
+      },
+      {
+        "command": "openscad.diffWithHead",
+        "title": "OpenSCAD: Visual 3D Diff with Git HEAD",
+        "icon": "$(diff)"
       }
     ],
     "menus": {
@@ -119,6 +124,9 @@
         },
         {
           "command": "openscad.exportModel"
+        },
+        {
+          "command": "openscad.diffWithHead"
         }
       ]
     },

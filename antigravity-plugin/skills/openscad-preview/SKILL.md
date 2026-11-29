@@ -26,3 +26,8 @@ description: >-
    HTML preview file and reports its path as `Standalone interactive preview HTML: <path>`.
    Share that path with the user (or pass `outputHtmlPath` to save it into an
    artifact/output directory so they can open it directly in a browser or artifact viewer).
+6. When the user wants to visually compare geometric changes against Git `HEAD`
+   (or another ref like `HEAD~1` or `main`), or compare before/after OpenSCAD
+   snippets, call `diff_openscad`. It renders the working/after model in green
+   overlaid with the before/`HEAD` model in translucent red, with interactive
+   **Overlay / After / Before** toggles in the viewer.

@@ -185,6 +185,7 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
         <button id="btn-axes" class="btn toggle active">Axes</button>
         <button id="btn-wireframe" class="btn toggle">Edges</button>
         <button id="btn-measure" class="btn toggle">&#128207; Measure</button>
+        <button id="btn-diff" class="btn toggle hidden" title="Visual 3D diff against Git HEAD">&#9680; Diff HEAD</button>
       </div>
       <div class="toolbar-sep"></div>
       <div class="toolbar-group">
@@ -212,6 +213,16 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
         <div id="hud-measure" class="hud hud-top-right hidden">
           <span id="measure-text">Click first point on mesh...</span>
           <button id="btn-measure-clear" class="btn-mini">&times;</button>
+        </div>
+        <div id="hud-diff" class="hud hud-bottom-left diff-bar hidden">
+          <span class="diff-legend"><span class="diff-swatch diff-swatch-added"></span>Working</span>
+          <span class="diff-legend"><span class="diff-swatch diff-swatch-removed"></span><span id="diff-ref-label">HEAD</span></span>
+          <div class="diff-modes">
+            <button id="btn-diff-overlay" class="btn-mini diff-mode-btn active" data-diff-mode="overlay">Overlay</button>
+            <button id="btn-diff-current" class="btn-mini diff-mode-btn" data-diff-mode="current">After</button>
+            <button id="btn-diff-head" class="btn-mini diff-mode-btn" data-diff-mode="head">Before</button>
+          </div>
+          <button id="btn-diff-close" class="btn-mini" title="Exit diff mode">&times;</button>
         </div>
         <div id="spinner" class="spinner-overlay hidden">
           <div class="spinner"></div>

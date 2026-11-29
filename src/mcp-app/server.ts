@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
@@ -11,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { computeDiffStats, formatSignedDelta, isValidGitRef } from '../shared/geometryDiff.ts';
 import { parseOffMesh } from '../shared/offParser.ts';
 import {
   extractDependencies,
@@ -22,7 +24,7 @@ import {
 import type { LogEntry, RenderBackend, WorkspaceFilePayload } from '../shared/protocol.ts';
 
 const VIEWER_RESOURCE_URI = 'ui://openscad/viewer.html';
-const SERVER_INFO = { name: 'openscad-preview', version: '0.1.5' };
+const SERVER_INFO = { name: 'openscad-preview', version: '0.2.0' };
 const MAX_INLINE_MESH_BYTES = 750 * 1024; // Stay well under Antigravity's 1 MiB trajectory step limit
 const VALID_DEFINE_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 let clientSupportsUi = false;
@@ -745,6 +747,301 @@ function writeStandalonePreviewHtml(
   return targetPath;
 }
 
+function readFileAtGitRefNode(
+  absFilePath: string,
+  ref = 'HEAD'
+): { ok: true; content: string; ref: string } | { ok: false; reason: string } {
+  const safeRef = ref.trim() || 'HEAD';
+  if (!isValidGitRef(safeRef)) {
+    return { ok: false, reason: `Invalid Git ref: "${safeRef}"` };
+  }
+  const realFile = realpathSync(absFilePath);
+  const fileDir = dirname(realFile);
+  let repoRoot: string;
+  try {
+    repoRoot = realpathSync(
+      execFileSync('git', ['rev-parse', '--show-toplevel'], {
+        cwd: fileDir,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim()
+    );
+  } catch {
+    return { ok: false, reason: 'This .scad file is not inside a Git repository.' };
+  }
+
+  const relPosix = relative(repoRoot, realFile).replace(/\\/g, '/');
+  if (!relPosix || relPosix.startsWith('..')) {
+    return { ok: false, reason: 'File path could not be resolved inside the Git repository.' };
+  }
+
+  try {
+    const content = execFileSync('git', ['show', `${safeRef}:${relPosix}`], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      maxBuffer: 10 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { ok: true, content, ref: safeRef };
+  } catch {
+    return {
+      ok: false,
+      reason: `This file is untracked or does not exist at Git ${safeRef}.`,
+    };
+  }
+}
+
+async function evaluateScadDiff(params: {
+  filePath?: string;
+  projectId?: string;
+  ref?: string;
+  beforeCode?: string;
+  afterCode?: string;
+  displayName?: string;
+  backend?: RenderBackend;
+  overrides?: Record<string, number | boolean | string | number[]>;
+  omitLargeMesh?: boolean;
+  writeHtmlPreview?: boolean;
+  outputHtmlPath?: string;
+}) {
+  const start = performance.now();
+  const backend: RenderBackend = params.backend === 'cgal' ? 'cgal' : 'manifold';
+  const overrides = params.overrides ?? {};
+  const requestedRef = params.ref?.trim() || 'HEAD';
+
+  let entryFile = 'main.scad';
+  let displayName = params.displayName || 'model.scad';
+  let currentSource = '';
+  let headSource = '';
+  let currentFiles: WorkspaceFilePayload[] = [];
+  let headFiles: WorkspaceFilePayload[] = [];
+  let projectId: string | undefined = params.projectId;
+  let headRef = requestedRef;
+
+  try {
+    const resolvedFilePath =
+      params.filePath ?? (projectId ? authorizedProjects.get(projectId) : undefined);
+
+    if (projectId && !resolvedFilePath) {
+      throw new Error(`Unknown or expired projectId: "${projectId}"`);
+    }
+
+    if (resolvedFilePath) {
+      const bundle = collectLocalFileBundle(resolvedFilePath);
+      entryFile = bundle.entryFile;
+      currentSource = bundle.sourceCode;
+      currentFiles = bundle.files;
+      displayName = params.displayName || entryFile;
+      projectId = registerAuthorizedProject(bundle.absEntry);
+
+      const gitRes = readFileAtGitRefNode(bundle.absEntry, requestedRef);
+      if (!gitRes.ok) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `OpenSCAD Diff unavailable: ${gitRes.reason}` }],
+          structuredContent: {
+            ok: false,
+            isDiff: true,
+            error: gitRes.reason,
+            displayName,
+            projectId,
+            logs: [{ severity: 'info' as const, message: gitRes.reason }],
+            durationMs: Math.round(performance.now() - start),
+          },
+        };
+      }
+      headRef = gitRes.ref;
+      headSource = gitRes.content;
+      headFiles = bundle.files.map((f) =>
+        f.path === entryFile ? { ...f, content: headSource, encoding: 'utf8' as const } : f
+      );
+    } else if (typeof params.beforeCode === 'string' && typeof params.afterCode === 'string') {
+      headRef = params.ref?.trim() || 'Before';
+      currentSource = params.afterCode;
+      headSource = params.beforeCode;
+      currentFiles = [{ path: entryFile, content: currentSource, encoding: 'utf8' }];
+      headFiles = [{ path: entryFile, content: headSource, encoding: 'utf8' }];
+    } else {
+      return {
+        isError: false,
+        content: [
+          {
+            type: 'text',
+            text: 'No OpenSCAD file or before/after snippets provided for visual diff.',
+          },
+        ],
+        structuredContent: {
+          ok: true,
+          empty: true,
+          displayName: 'OpenSCAD Preview',
+          logs: [],
+          durationMs: 0,
+        },
+      };
+    }
+
+    const baseArgs = [`--backend=${backend}`];
+    for (const [k, v] of Object.entries(overrides)) {
+      if (VALID_DEFINE_KEY.test(k)) {
+        baseArgs.push('-D', `${k}=${formatOpenScadValue(v)}`);
+      }
+    }
+
+    const currentRender = await runOpenScad(
+      currentFiles,
+      entryFile,
+      [...baseArgs, '--export-format=off'],
+      '/out/model.off'
+    );
+    if (!currentRender.ok || !currentRender.data) {
+      const errText =
+        currentRender.logs.find((l) => l.severity === 'error')?.message ||
+        'Working tree OpenSCAD model failed to produce 3D geometry.';
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `OpenSCAD diff failed (Working tree): ${errText}` }],
+        structuredContent: {
+          ok: false,
+          isDiff: true,
+          error: errText,
+          displayName,
+          sourceCode: currentSource,
+          projectId,
+          logs: currentRender.logs,
+          durationMs: Math.round(performance.now() - start),
+        },
+      };
+    }
+
+    const headRender = await runOpenScad(
+      headFiles,
+      entryFile,
+      [...baseArgs, '--export-format=off'],
+      '/out/model.off'
+    );
+    if (!headRender.ok || !headRender.data) {
+      const errText =
+        headRender.logs.find((l) => l.severity === 'error')?.message ||
+        `Git ${headRef} OpenSCAD model failed to produce 3D geometry.`;
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `OpenSCAD diff failed (${headRef}): ${errText}` }],
+        structuredContent: {
+          ok: false,
+          isDiff: true,
+          error: errText,
+          displayName,
+          sourceCode: currentSource,
+          projectId,
+          logs: [...currentRender.logs, ...headRender.logs],
+          durationMs: Math.round(performance.now() - start),
+        },
+      };
+    }
+
+    const durationMs = Math.round(performance.now() - start);
+    const currentOffStr = Buffer.from(currentRender.data).toString('utf8');
+    const headOffStr = Buffer.from(headRender.data).toString('utf8');
+    const currentMesh = parseOffMesh(currentOffStr);
+    const headMesh = parseOffMesh(headOffStr);
+    const diffStats = computeDiffStats(currentMesh, headMesh);
+    const combinedLogs = [...currentRender.logs, ...headRender.logs];
+    const parameters = parseCustomizerParameters(currentSource);
+
+    const combinedBytes = currentRender.data.byteLength + headRender.data.byteLength;
+    let dataText: string | undefined;
+    let headDataText: string | undefined;
+    let deferredMeshId: string | undefined;
+    let deferredHeadMeshId: string | undefined;
+
+    if (!params.omitLargeMesh || combinedBytes <= MAX_INLINE_MESH_BYTES) {
+      dataText = currentOffStr;
+      headDataText = headOffStr;
+    } else {
+      deferredMeshId = cacheDeferredAsset({ mode: '3d', format: 'off', dataText: currentOffStr });
+      deferredHeadMeshId = cacheDeferredAsset({ mode: '3d', format: 'off', dataText: headOffStr });
+    }
+
+    const [cx, cy, cz] = diffStats.currentSize;
+    const [dx, dy, dz] = diffStats.deltaSize;
+    let summary =
+      `Visual 3D Diff for ${displayName} vs ${headRef} (${durationMs} ms) — ` +
+      `Working: ${cx.toFixed(1)} × ${cy.toFixed(1)} × ${cz.toFixed(1)} mm (${diffStats.currentTriangles.toLocaleString()} tris), ` +
+      `Δsize (${formatSignedDelta(dx)}, ${formatSignedDelta(dy)}, ${formatSignedDelta(dz)}) mm, ` +
+      `Δtris ${formatSignedDelta(diffStats.deltaTriangles, 0)}. ` +
+      `Green = Working, Red = ${headRef}.`;
+
+    const structuredContent: Record<string, unknown> = {
+      ok: true,
+      isDiff: true,
+      headRef,
+      mode: '3d',
+      format: 'off',
+      displayName,
+      sourceCode: currentSource,
+      projectId,
+      parameters,
+      overrides,
+      bounds: diffStats.combinedBounds,
+      triangleCount: diffStats.currentTriangles,
+      diffStats,
+      logs: combinedLogs,
+      durationMs,
+      dataText,
+      headDataText,
+      meshDeferred: dataText === undefined,
+      deferredMeshId,
+      headMeshDeferred: headDataText === undefined,
+      deferredHeadMeshId,
+    };
+
+    if (params.writeHtmlPreview || params.outputHtmlPath) {
+      try {
+        const previewHtmlPath = writeStandalonePreviewHtml(
+          {
+            ...structuredContent,
+            dataText: currentOffStr,
+            headDataText: headOffStr,
+            meshDeferred: false,
+            deferredMeshId: undefined,
+            headMeshDeferred: false,
+            deferredHeadMeshId: undefined,
+          },
+          `${displayName}.diff`,
+          params.outputHtmlPath
+        );
+        structuredContent.previewHtmlPath = previewHtmlPath;
+        summary += `\nStandalone interactive diff preview HTML: ${previewHtmlPath}`;
+      } catch (htmlErr) {
+        const msg = htmlErr instanceof Error ? htmlErr.message : String(htmlErr);
+        summary += `\n(Warning: could not write standalone HTML diff preview: ${msg})`;
+      }
+    }
+
+    return {
+      isError: false,
+      content: [{ type: 'text', text: summary }],
+      structuredContent,
+    };
+  } catch (err) {
+    const durationMs = Math.round(performance.now() - start);
+    const errText = err instanceof Error ? err.message : String(err);
+    return {
+      isError: true,
+      content: [{ type: 'text', text: `OpenSCAD diff error (${durationMs} ms): ${errText}` }],
+      structuredContent: {
+        ok: false,
+        isDiff: true,
+        error: errText,
+        displayName,
+        projectId,
+        logs: [{ severity: 'error' as const, message: errText }],
+        durationMs,
+      },
+    };
+  }
+}
+
 const TOOLS = [
   {
     name: 'preview_openscad',
@@ -779,6 +1076,69 @@ const TOOLS = [
           type: 'string',
           description:
             'Optional path to write a self-contained interactive HTML 3D/2D preview file. Automatically written to a temporary directory in non-UI clients (such as Antigravity CLI).',
+        },
+      },
+    },
+    _meta: {
+      ui: {
+        resourceUri: VIEWER_RESOURCE_URI,
+      },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          {
+            type: 'aux_pane',
+            title: 'OpenSCAD Preview',
+          },
+        ],
+      },
+    },
+  },
+  {
+    name: 'diff_openscad',
+    description:
+      'Render a visual 3D geometry diff overlay comparing a working-tree .scad file against a Git ref (default: HEAD), or comparing inline beforeCode and afterCode snippets, with Working shown in green and Before/HEAD in translucent red.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filePath: {
+          type: 'string',
+          description: 'Path to a tracked .scad file in a Git repository to diff against ref.',
+        },
+        ref: {
+          type: 'string',
+          default: 'HEAD',
+          description: 'Git ref to compare against (e.g., HEAD, HEAD~1, main).',
+        },
+        beforeCode: {
+          type: 'string',
+          description: 'Inline OpenSCAD source for the Before model (used when filePath is omitted).',
+        },
+        afterCode: {
+          type: 'string',
+          description: 'Inline OpenSCAD source for the After/Working model (used when filePath is omitted).',
+        },
+        projectId: {
+          type: 'string',
+          description: 'Opaque project ID supplied by the MCP App viewer when clicking Diff HEAD.',
+        },
+        displayName: {
+          type: 'string',
+          description: 'Optional display title.',
+        },
+        backend: {
+          type: 'string',
+          enum: ['manifold', 'cgal'],
+          default: 'manifold',
+          description: 'OpenSCAD geometry backend.',
+        },
+        overrides: {
+          type: 'object',
+          description: 'Optional Customizer parameter overrides passed as -D key=value.',
+        },
+        outputHtmlPath: {
+          type: 'string',
+          description:
+            'Optional path to write a self-contained interactive HTML 3D diff preview file.',
         },
       },
     },
@@ -1052,6 +1412,27 @@ async function handleRequest(req: JsonRpcRequest): Promise<void> {
             })
           );
           sendJsonRpc({ jsonrpc: '2.0', id, result: evalResult });
+          return;
+        }
+
+        if (toolName === 'diff_openscad') {
+          const diffResult = await withRenderLock(() =>
+            evaluateScadDiff({
+              filePath: typeof args.filePath === 'string' ? args.filePath : undefined,
+              projectId: typeof args.projectId === 'string' ? args.projectId : undefined,
+              ref: typeof args.ref === 'string' ? args.ref : undefined,
+              beforeCode: typeof args.beforeCode === 'string' ? args.beforeCode : undefined,
+              afterCode: typeof args.afterCode === 'string' ? args.afterCode : undefined,
+              displayName: typeof args.displayName === 'string' ? args.displayName : undefined,
+              backend: args.backend === 'cgal' ? 'cgal' : 'manifold',
+              overrides: sanitizeOverrides(args.overrides),
+              omitLargeMesh: true,
+              writeHtmlPreview: !clientSupportsUi,
+              outputHtmlPath:
+                typeof args.outputHtmlPath === 'string' ? args.outputHtmlPath : undefined,
+            })
+          );
+          sendJsonRpc({ jsonrpc: '2.0', id, result: diffResult });
           return;
         }
 

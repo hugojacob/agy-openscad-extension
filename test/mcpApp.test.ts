@@ -447,3 +447,119 @@ test('mcp-server writes standalone HTML preview in non-UI CLI clients and respec
     }
   }
 });
+
+test('mcp-server diff_openscad renders visual 3D diff for inline snippets, Git HEAD repo, and handles untracked files', async (t) => {
+  const hasWasm =
+    existsSync(join(PLUGIN_DIR, 'wasm/openscad.js')) &&
+    existsSync(join(PLUGIN_DIR, 'wasm/openscad.wasm'));
+  if (!hasWasm) {
+    t.skip('Skipping live WASM diff_openscad test because antigravity-plugin/wasm/ is not populated');
+    return;
+  }
+
+  const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
+  const tmpRepo = mkdtempSync(join(tmpdir(), 'scad-git-diff-'));
+  try {
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    };
+    execFileSync('git', ['init'], { cwd: tmpRepo, env: gitEnv, stdio: 'ignore' });
+    const trackedPath = join(tmpRepo, 'part.scad');
+    writeFileSync(trackedPath, 'cube([10, 10, 10]);\n');
+    execFileSync('git', ['add', 'part.scad'], { cwd: tmpRepo, env: gitEnv, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: tmpRepo, env: gitEnv, stdio: 'ignore' });
+
+    // Modify working tree version
+    writeFileSync(trackedPath, 'cube([20, 10, 15]);\n');
+    const untrackedPath = join(tmpRepo, 'untracked.scad');
+    writeFileSync(untrackedPath, 'cube([5, 5, 5]);\n');
+
+    const responses = await sendMcpRequests(serverPath, [
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: { extensions: { 'io.modelcontextprotocol/ui': {} } },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'diff_openscad',
+          arguments: { filePath: trackedPath },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'diff_openscad',
+          arguments: {
+            beforeCode: 'cube([10, 10, 10]);',
+            afterCode: 'cube([14, 10, 12]);',
+            displayName: 'snippet.scad',
+          },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: {
+          name: 'diff_openscad',
+          arguments: { filePath: untrackedPath },
+        },
+      },
+    ]);
+
+    const gitDiff = responses.find((r) => r.id === 2)?.result as {
+      isError: boolean;
+      content: Array<{ type: string; text: string }>;
+      structuredContent: {
+        ok: boolean;
+        isDiff: boolean;
+        headRef: string;
+        dataText: string;
+        headDataText: string;
+        diffStats: { deltaSize: [number, number, number] };
+      };
+    };
+    assert.equal(gitDiff.isError, false, gitDiff.content[0]?.text);
+    assert.equal(gitDiff.structuredContent.ok, true);
+    assert.equal(gitDiff.structuredContent.isDiff, true);
+    assert.equal(gitDiff.structuredContent.headRef, 'HEAD');
+    assert.ok(gitDiff.structuredContent.dataText.includes('OFF'));
+    assert.ok(gitDiff.structuredContent.headDataText.includes('OFF'));
+    assert.deepEqual(gitDiff.structuredContent.diffStats.deltaSize, [10, 0, 5]);
+
+    const inlineDiff = responses.find((r) => r.id === 3)?.result as {
+      isError: boolean;
+      structuredContent: {
+        ok: boolean;
+        isDiff: boolean;
+        diffStats: { deltaSize: [number, number, number] };
+      };
+    };
+    assert.equal(inlineDiff.isError, false);
+    assert.equal(inlineDiff.structuredContent.isDiff, true);
+    assert.deepEqual(inlineDiff.structuredContent.diffStats.deltaSize, [4, 0, 2]);
+
+    const untrackedDiff = responses.find((r) => r.id === 4)?.result as {
+      isError: boolean;
+      content: Array<{ type: string; text: string }>;
+    };
+    assert.equal(untrackedDiff.isError, true);
+    assert.ok(untrackedDiff.content[0].text.toLowerCase().includes('untracked'));
+  } finally {
+    rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
