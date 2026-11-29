@@ -1,7 +1,13 @@
-import { parseOffMesh } from '../shared/offParser.ts';
+import {
+  computeDiffStats,
+  formatDiffHudStats,
+  type DiffStats,
+} from '../shared/geometryDiff.ts';
+import { parseOffMesh, type ParsedMesh } from '../shared/offParser.ts';
 import type {
   CameraPreset,
   CustomizerParameter,
+  DiffDisplayMode,
   ExportFormat,
   ExtensionToWebviewMessage,
   LogEntry,
@@ -41,6 +47,10 @@ const btnAxes = document.getElementById('btn-axes') as HTMLButtonElement;
 const btnWireframe = document.getElementById('btn-wireframe') as HTMLButtonElement;
 const btnMeasure = document.getElementById('btn-measure') as HTMLButtonElement;
 const btnMeasureClear = document.getElementById('btn-measure-clear') as HTMLButtonElement;
+const btnDiff = document.getElementById('btn-diff') as HTMLButtonElement;
+const hudDiff = document.getElementById('hud-diff') as HTMLDivElement;
+const diffRefLabel = document.getElementById('diff-ref-label') as HTMLSpanElement;
+const btnDiffClose = document.getElementById('btn-diff-close') as HTMLButtonElement;
 const exportSelect = document.getElementById('export-select') as HTMLSelectElement;
 const btnCustomizer = document.getElementById('btn-customizer') as HTMLButtonElement;
 const btnConsole = document.getElementById('btn-console') as HTMLButtonElement;
@@ -63,11 +73,25 @@ const emptyState = document.getElementById('empty-state') as HTMLDivElement;
 const emptyTitle = document.getElementById('empty-title') as HTMLHeadingElement;
 const emptyMessage = document.getElementById('empty-message') as HTMLParagraphElement;
 
+interface ActiveDiffJob {
+  currentPayload: RenderRequestPayload;
+  headPayload: RenderRequestPayload;
+  headRef: string;
+  stage: 'current' | 'head';
+  currentMesh?: ParsedMesh;
+  currentLogs: LogEntry[];
+  totalDurationMs: number;
+}
+
 // State
 let currentRenderPayload: RenderRequestPayload | null = null;
 let currentMode: '3d' | '2d' = '3d';
 let isRendering = false;
 let activeRequestId = 0;
+let activeDiffJob: ActiveDiffJob | null = null;
+let activeDiffStats: DiffStats | null = null;
+let activeDiffRef = 'HEAD';
+let activeDiffMode: DiffDisplayMode = 'overlay';
 let renderOnType = false;
 let showGrid = true;
 let showAxes = true;
@@ -301,7 +325,32 @@ function postToWorker(msg: WorkerRequestMessage): void {
   }
 }
 
+function setDiffUiMode(mode: DiffDisplayMode): void {
+  activeDiffMode = mode;
+  document.querySelectorAll<HTMLButtonElement>('.diff-mode-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.diffMode === mode);
+  });
+  renderer3d.setDiffDisplayMode(mode);
+  if (activeDiffStats) {
+    hudStats.textContent = formatDiffHudStats(activeDiffStats, mode, activeDiffRef);
+  }
+}
+
+function exitDiffMode(restoreNormal = true): void {
+  activeDiffJob = null;
+  activeDiffStats = null;
+  hudDiff.classList.add('hidden');
+  btnDiff.classList.remove('active');
+  if (restoreNormal) {
+    renderer3d.clearDiffMode();
+    if (currentRenderPayload) {
+      hudFile.textContent = currentRenderPayload.displayName;
+    }
+  }
+}
+
 function cancelActiveRender(statusMessage?: string): void {
+  activeDiffJob = null;
   activeRequestId++;
   pendingWorkerMessage = null;
   terminateWorker();
@@ -312,6 +361,41 @@ function cancelActiveRender(statusMessage?: string): void {
   void spawnWorker();
 }
 
+function startDiffRender(
+  currentPayload: RenderRequestPayload,
+  headPayload: RenderRequestPayload,
+  headRef: string
+): void {
+  if (isRendering) {
+    pendingWorkerMessage = null;
+    terminateWorker();
+  }
+
+  currentRenderPayload = currentPayload;
+  activeDiffRef = headRef;
+  activeDiffJob = {
+    currentPayload,
+    headPayload,
+    headRef,
+    stage: 'current',
+    currentLogs: [],
+    totalDurationMs: 0,
+  };
+  activeRequestId = currentPayload.requestId;
+  hudFile.textContent = `${currentPayload.displayName} (Diff vs ${headRef})`;
+  setSpinner(true, `Diff 1/2: Rendering Working ${currentPayload.displayName}...`);
+
+  postToWorker({
+    type: 'render',
+    requestId: currentPayload.requestId,
+    entryFile: currentPayload.entryFile,
+    files: currentPayload.files,
+    backend: currentPayload.settings.backend,
+    overrides: currentPayload.overrides,
+    extraArgs: currentPayload.settings.extraArgs,
+  });
+}
+
 function startRender(
   payload: RenderRequestPayload,
   exportFormat?: 'off' | 'stl' | '3mf' | 'svg'
@@ -320,6 +404,9 @@ function startRender(
     // Cancel previous in-flight WASM job immediately by terminating and respawning worker
     pendingWorkerMessage = null;
     terminateWorker();
+  }
+  if (!exportFormat) {
+    exitDiffMode(false);
   }
 
   const prevDocUri = currentRenderPayload?.documentUri;
@@ -386,6 +473,7 @@ function handleWorkerResponse(msg: WorkerResponseMessage): void {
 
   // Initialization failure (requestId === 0): reset worker so future renders can retry cleanly
   if (msg.type === 'renderError' && msg.requestId === 0) {
+    activeDiffJob = null;
     terminateWorker();
     pendingWorkerMessage = null;
     setSpinner(false);
@@ -397,6 +485,86 @@ function handleWorkerResponse(msg: WorkerResponseMessage): void {
 
   if (msg.requestId !== activeRequestId) {
     return;
+  }
+
+  // Handle two-stage Visual Geometry Diff job
+  if (activeDiffJob) {
+    const job = activeDiffJob;
+    if (msg.type === 'renderError') {
+      activeDiffJob = null;
+      setSpinner(false);
+      renderConsoleLogs([...job.currentLogs, ...msg.logs], msg.error);
+      hudStats.textContent = `Diff error (${Math.round(job.totalDurationMs + msg.durationMs)} ms)`;
+      showEmptyState(
+        job.stage === 'current' ? 'Working Tree Render Failed' : `Git ${job.headRef} Render Failed`,
+        msg.error
+      );
+      return;
+    }
+
+    if (msg.type === 'renderResult') {
+      job.totalDurationMs += msg.durationMs;
+      if (msg.mode !== '3d' || msg.format !== 'off') {
+        activeDiffJob = null;
+        setSpinner(false);
+        showEmptyState(
+          '3D Diff Unavailable',
+          'Visual geometry diff overlay requires 3D solid geometry (2D SVG models are not supported in 3D diff mode).'
+        );
+        return;
+      }
+
+      const offText = new TextDecoder('utf-8').decode(msg.data);
+      if (job.stage === 'current') {
+        try {
+          job.currentMesh = parseOffMesh(offText);
+          job.currentLogs = msg.logs;
+        } catch (err) {
+          activeDiffJob = null;
+          setSpinner(false);
+          showEmptyState('Mesh Parse Error', err instanceof Error ? err.message : String(err));
+          return;
+        }
+        job.stage = 'head';
+        activeRequestId = job.headPayload.requestId;
+        setSpinner(true, `Diff 2/2: Rendering Git ${job.headRef}...`);
+        postToWorker({
+          type: 'render',
+          requestId: job.headPayload.requestId,
+          entryFile: job.headPayload.entryFile,
+          files: job.headPayload.files,
+          backend: job.headPayload.settings.backend,
+          overrides: job.headPayload.overrides,
+          extraArgs: job.headPayload.settings.extraArgs,
+        });
+        return;
+      }
+
+      // Stage 2 ('head') complete — render diff overlay!
+      activeDiffJob = null;
+      setSpinner(false);
+      hideEmptyState();
+      renderConsoleLogs([...job.currentLogs, ...msg.logs]);
+      try {
+        const headMesh = parseOffMesh(offText);
+        const currentMesh = job.currentMesh!;
+        currentMode = '3d';
+        viewer2dEl.classList.add('hidden');
+        canvas3d.classList.remove('hidden');
+        activeDiffStats = computeDiffStats(currentMesh, headMesh);
+        activeDiffRef = job.headRef;
+        activeDiffMode = 'overlay';
+        diffRefLabel.textContent = job.headRef;
+        renderer3d.resize();
+        renderer3d.setDiffMeshes(currentMesh, headMesh, false, 'overlay');
+        hudDiff.classList.remove('hidden');
+        btnDiff.classList.add('active');
+        setDiffUiMode('overlay');
+      } catch (err) {
+        showEmptyState('Mesh Parse Error', err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
   }
 
   setSpinner(false);
@@ -837,6 +1005,27 @@ btnMeasureClear.addEventListener('click', () => {
   renderer3d.clearMeasurement();
 });
 
+btnDiff.addEventListener('click', () => {
+  if (renderer3d.isDiffMode() || activeDiffJob) {
+    exitDiffMode(true);
+  } else {
+    vscode.postMessage({ type: 'requestDiff' });
+  }
+});
+
+btnDiffClose.addEventListener('click', () => {
+  exitDiffMode(true);
+});
+
+document.querySelectorAll<HTMLButtonElement>('.diff-mode-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const mode = btn.dataset.diffMode as DiffDisplayMode | undefined;
+    if (mode === 'overlay' || mode === 'current' || mode === 'head') {
+      setDiffUiMode(mode);
+    }
+  });
+});
+
 exportSelect.addEventListener('change', () => {
   const fmt = exportSelect.value as ExportFormat | '';
   exportSelect.value = '';
@@ -905,6 +1094,12 @@ window.addEventListener('message', (event: MessageEvent<ExtensionToWebviewMessag
   switch (msg.type) {
     case 'render':
       startRender(msg.payload);
+      break;
+    case 'renderDiff':
+      startDiffRender(msg.currentPayload, msg.headPayload, msg.headRef);
+      break;
+    case 'clearDiff':
+      exitDiffMode(true);
       break;
     case 'settings':
       applySettings(msg.settings);

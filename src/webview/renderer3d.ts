@@ -1,4 +1,10 @@
 import {
+  computeCombinedBounds,
+  DIFF_CURRENT_COLOR,
+  DIFF_HEAD_COLOR,
+  tintMesh,
+} from '../shared/geometryDiff.ts';
+import {
   mat4Multiply,
   OrbitCamera,
   raycastMesh,
@@ -6,7 +12,12 @@ import {
   type Vec3,
 } from '../shared/math3d.ts';
 import type { ParsedMesh } from '../shared/offParser.ts';
-import type { CameraPreset, ProjectionMode } from '../shared/protocol.ts';
+import type {
+  BoundingBox,
+  CameraPreset,
+  DiffDisplayMode,
+  ProjectionMode,
+} from '../shared/protocol.ts';
 
 export interface MeasurementState {
   p1: Vec3 | null;
@@ -175,12 +186,18 @@ export class Renderer3D {
   private opaqueMeshRes: VaoResource | null = null;
   private translucentMeshRes: VaoResource | null = null;
   private edgeRes: VaoResource | null = null;
+  private diffOverlayCurrentRes: VaoResource | null = null;
+  private diffOverlayHeadRes: VaoResource | null = null;
   private gridRes: VaoResource | null = null;
   private axesRes: VaoResource | null = null;
   private measureLineRes: VaoResource | null = null;
   private measurePointRes: VaoResource | null = null;
 
   private currentMesh: ParsedMesh | null = null;
+  private diffCurrentMesh: ParsedMesh | null = null;
+  private diffHeadMesh: ParsedMesh | null = null;
+  private diffCombinedBounds: BoundingBox | null = null;
+  private diffDisplayMode: DiffDisplayMode = 'overlay';
   private showGrid = true;
   private showAxes = true;
   private showWireframe = false;
@@ -228,6 +245,10 @@ export class Renderer3D {
     return this.canvas.width / Math.max(1, this.canvas.height);
   }
 
+  private getActiveBounds(): BoundingBox | null {
+    return this.diffCombinedBounds ?? this.currentMesh?.bounds ?? null;
+  }
+
   public refreshThemeColors(): void {
     const computed = getComputedStyle(document.body);
     const bgStr =
@@ -237,13 +258,20 @@ export class Renderer3D {
     this.bgColor = parseCssColorToRgb(bgStr);
     const luminance = 0.2126 * this.bgColor[0] + 0.7152 * this.bgColor[1] + 0.0722 * this.bgColor[2];
     this.isLightTheme = luminance > 0.5;
-    this.rebuildGridAndAxes(
-      this.currentMesh ? Math.max(50, this.currentMesh.bounds.radius * 3) : 100
-    );
+    const bounds = this.getActiveBounds();
+    this.rebuildGridAndAxes(bounds ? Math.max(50, bounds.radius * 3) : 100);
     this.render();
   }
 
+  public isDiffMode(): boolean {
+    return this.diffCurrentMesh !== null && this.diffHeadMesh !== null;
+  }
+
   public setMesh(mesh: ParsedMesh, preserveCamera: boolean): void {
+    this.releaseDiffBuffers();
+    this.diffCurrentMesh = null;
+    this.diffHeadMesh = null;
+    this.diffCombinedBounds = null;
     this.currentMesh = mesh;
     this.uploadMeshBuffers(mesh);
     this.rebuildGridAndAxes(Math.max(50, mesh.bounds.radius * 3));
@@ -257,17 +285,117 @@ export class Renderer3D {
     this.render();
   }
 
+  public setDiffMeshes(
+    currentMesh: ParsedMesh,
+    headMesh: ParsedMesh,
+    preserveCamera = false,
+    mode: DiffDisplayMode = 'overlay'
+  ): void {
+    this.diffCurrentMesh = currentMesh;
+    this.diffHeadMesh = headMesh;
+    this.diffCombinedBounds = computeCombinedBounds(currentMesh.bounds, headMesh.bounds);
+    this.diffDisplayMode = mode;
+    this.applyDiffDisplayModeBuffers();
+    this.rebuildGridAndAxes(Math.max(50, this.diffCombinedBounds.radius * 3));
+    if (!preserveCamera) {
+      this.camera.setPreset('iso');
+      this.camera.fitToBounds(this.diffCombinedBounds, this.getAspect());
+    } else {
+      this.camera.modelRadius = Math.max(this.diffCombinedBounds.radius, 1);
+    }
+    this.clearMeasurement();
+    this.render();
+  }
+
+  public setDiffDisplayMode(mode: DiffDisplayMode): void {
+    if (!this.isDiffMode()) {
+      return;
+    }
+    this.diffDisplayMode = mode;
+    this.applyDiffDisplayModeBuffers();
+    this.render();
+  }
+
+  public clearDiffMode(): void {
+    const fallback = this.diffCurrentMesh ?? this.currentMesh;
+    this.releaseDiffBuffers();
+    this.diffCurrentMesh = null;
+    this.diffHeadMesh = null;
+    this.diffCombinedBounds = null;
+    if (fallback) {
+      this.currentMesh = fallback;
+      this.uploadMeshBuffers(fallback);
+      this.rebuildGridAndAxes(Math.max(50, fallback.bounds.radius * 3));
+      this.render();
+    }
+  }
+
+  private releaseDiffBuffers(): void {
+    this.diffOverlayCurrentRes = this.deleteVaoResource(this.diffOverlayCurrentRes);
+    this.diffOverlayHeadRes = this.deleteVaoResource(this.diffOverlayHeadRes);
+  }
+
+  private applyDiffDisplayModeBuffers(): void {
+    if (!this.diffCurrentMesh || !this.diffHeadMesh) {
+      return;
+    }
+    this.releaseDiffBuffers();
+    if (this.diffDisplayMode === 'current') {
+      this.currentMesh = this.diffCurrentMesh;
+      this.uploadMeshBuffers(this.diffCurrentMesh);
+    } else if (this.diffDisplayMode === 'head') {
+      this.currentMesh = this.diffHeadMesh;
+      this.uploadMeshBuffers(this.diffHeadMesh);
+    } else {
+      // Overlay mode: green-tinted Working/Current mesh + translucent red-tinted HEAD mesh
+      this.opaqueMeshRes = this.deleteVaoResource(this.opaqueMeshRes);
+      this.translucentMeshRes = this.deleteVaoResource(this.translucentMeshRes);
+      this.edgeRes = this.deleteVaoResource(this.edgeRes);
+      this.currentMesh = this.diffCurrentMesh;
+
+      const tintedCurrent = tintMesh(this.diffCurrentMesh, DIFF_CURRENT_COLOR);
+      const tintedHead = tintMesh(this.diffHeadMesh, DIFF_HEAD_COLOR);
+      if (tintedCurrent.positions.length > 0) {
+        this.diffOverlayCurrentRes = this.createMeshVao(
+          tintedCurrent.positions,
+          tintedCurrent.normals,
+          tintedCurrent.colors
+        );
+      }
+      if (tintedHead.positions.length > 0) {
+        this.diffOverlayHeadRes = this.createMeshVao(
+          tintedHead.positions,
+          tintedHead.normals,
+          tintedHead.colors
+        );
+      }
+      const edgeVertCount = this.diffCurrentMesh.edgePositions.length / 3;
+      if (edgeVertCount > 0) {
+        const edgeColors = new Float32Array(edgeVertCount * 4);
+        for (let i = 0; i < edgeVertCount; i++) {
+          edgeColors[i * 4] = 0.08;
+          edgeColors[i * 4 + 1] = 0.08;
+          edgeColors[i * 4 + 2] = 0.1;
+          edgeColors[i * 4 + 3] = 0.55;
+        }
+        this.edgeRes = this.createColoredLineVao(this.diffCurrentMesh.edgePositions, edgeColors);
+      }
+    }
+  }
+
   public setCameraPreset(preset: CameraPreset): void {
     this.camera.setPreset(preset);
-    if (this.currentMesh) {
-      this.camera.fitToBounds(this.currentMesh.bounds, this.getAspect());
+    const bounds = this.getActiveBounds();
+    if (bounds) {
+      this.camera.fitToBounds(bounds, this.getAspect());
     }
     this.render();
   }
 
   public fitToModel(): void {
-    if (this.currentMesh) {
-      this.camera.fitToBounds(this.currentMesh.bounds, this.getAspect());
+    const bounds = this.getActiveBounds();
+    if (bounds) {
+      this.camera.fitToBounds(bounds, this.getAspect());
       this.render();
     }
   }
@@ -364,7 +492,12 @@ export class Renderer3D {
     }
 
     // 2. Solid shaded 3D mesh (opaque pass first, then translucent pass with depthMask(false))
-    if (this.opaqueMeshRes || this.translucentMeshRes) {
+    if (
+      this.opaqueMeshRes ||
+      this.translucentMeshRes ||
+      this.diffOverlayCurrentRes ||
+      this.diffOverlayHeadRes
+    ) {
       gl.useProgram(this.meshProgram);
       gl.uniformMatrix4fv(gl.getUniformLocation(this.meshProgram, 'uViewProj'), false, viewProj);
       const camPos = this.camera.getPosition();
@@ -389,6 +522,24 @@ export class Renderer3D {
         gl.depthMask(false);
         gl.bindVertexArray(this.translucentMeshRes.vao);
         gl.drawArrays(gl.TRIANGLES, 0, this.translucentMeshRes.vertexCount);
+        gl.depthMask(true);
+      }
+
+      if (this.diffOverlayCurrentRes && this.diffOverlayCurrentRes.vertexCount > 0) {
+        gl.enable(gl.POLYGON_OFFSET_FILL);
+        gl.polygonOffset(1.0, 1.0);
+        gl.depthMask(true);
+        gl.bindVertexArray(this.diffOverlayCurrentRes.vao);
+        gl.drawArrays(gl.TRIANGLES, 0, this.diffOverlayCurrentRes.vertexCount);
+        if (!this.showWireframe) {
+          gl.disable(gl.POLYGON_OFFSET_FILL);
+        }
+      }
+
+      if (this.diffOverlayHeadRes && this.diffOverlayHeadRes.vertexCount > 0) {
+        gl.depthMask(false);
+        gl.bindVertexArray(this.diffOverlayHeadRes.vao);
+        gl.drawArrays(gl.TRIANGLES, 0, this.diffOverlayHeadRes.vertexCount);
         gl.depthMask(true);
       }
 
@@ -431,6 +582,7 @@ export class Renderer3D {
     const gl = this.gl;
     this.opaqueMeshRes = this.deleteVaoResource(this.opaqueMeshRes);
     this.translucentMeshRes = this.deleteVaoResource(this.translucentMeshRes);
+    this.releaseDiffBuffers();
     this.edgeRes = this.deleteVaoResource(this.edgeRes);
     this.gridRes = this.deleteVaoResource(this.gridRes);
     this.axesRes = this.deleteVaoResource(this.axesRes);

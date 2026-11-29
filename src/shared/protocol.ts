@@ -3,6 +3,7 @@ export type ProjectionMode = 'perspective' | 'orthographic';
 export type ExportFormat = 'stl' | 'off' | '3mf' | 'svg' | 'png';
 export type CameraPreset = 'iso' | 'top' | 'bottom' | 'front' | 'back' | 'left' | 'right';
 export type LogSeverity = 'echo' | 'warning' | 'error' | 'info';
+export type DiffDisplayMode = 'overlay' | 'current' | 'head';
 
 export interface WorkspaceFilePayload {
   /** POSIX path relative to the virtual /work root (e.g. "main.scad", "lib/utils.scad") */
@@ -104,6 +105,15 @@ export type ExtensionToWebviewMessage =
       type: 'wasmAssets';
       ok: false;
       error: string;
+    }
+  | {
+      type: 'renderDiff';
+      currentPayload: RenderRequestPayload;
+      headPayload: RenderRequestPayload;
+      headRef: string;
+    }
+  | {
+      type: 'clearDiff';
     };
 
 // Messages from Webview -> Extension Host
@@ -118,6 +128,9 @@ export type WebviewToExtensionMessage =
       type: 'requestRender';
       documentUri?: string;
       overrides?: Record<string, number | boolean | string | number[]>;
+    }
+  | {
+      type: 'requestDiff';
     }
   | {
       type: 'toggleLock';

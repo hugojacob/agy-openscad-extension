@@ -12,6 +12,7 @@ import type {
   WebviewToExtensionMessage,
 } from '../shared/protocol.ts';
 import { resolveWorkspaceDependencies } from './dependencyResolver.ts';
+import { readFileAtGitRef } from './gitDiffProvider.ts';
 
 function getNonce(): string {
   const bytes = new Uint8Array(24);
@@ -71,6 +72,7 @@ export class OpenScadPreviewPanel {
   private currentDocument: vscode.TextDocument;
   private locked = false;
   private webviewReady = false;
+  private pendingDiffOnReady = false;
   private isDisposed = false;
   private suppressNextDocChange = false;
   private requestCounter = 0;
@@ -244,6 +246,91 @@ export class OpenScadPreviewPanel {
     });
   }
 
+  public async renderDiffWithHead(ref = 'HEAD'): Promise<void> {
+    if (this.isDisposed) {
+      return;
+    }
+    if (!this.webviewReady) {
+      this.pendingDiffOnReady = true;
+      return;
+    }
+
+    const expectedDocUri = this.currentDocument.uri.toString();
+    let docToRender = vscode.workspace.textDocuments.find(
+      (d) => d.uri.toString() === expectedDocUri
+    );
+    if (!docToRender) {
+      try {
+        docToRender = await vscode.workspace.openTextDocument(this.currentDocument.uri);
+      } catch {
+        docToRender = this.currentDocument;
+      }
+    }
+    if (this.isDisposed) {
+      return;
+    }
+    this.currentDocument = docToRender;
+
+    const headRes = await readFileAtGitRef(docToRender.uri, ref);
+    if (this.isDisposed) {
+      return;
+    }
+    if (!headRes.ok) {
+      void vscode.window.showInformationMessage(`OpenSCAD Diff: ${headRes.reason}`);
+      return;
+    }
+
+    const requestId = ++this.requestCounter;
+    const headRequestId = ++this.requestCounter;
+    const bundle = await resolveWorkspaceDependencies(docToRender);
+    if (
+      this.isDisposed ||
+      headRequestId !== this.requestCounter ||
+      this.currentDocument.uri.toString() !== expectedDocUri
+    ) {
+      return;
+    }
+
+    this.trackedDependencyUris = bundle.dependencyUris;
+    this.uriByVirtualPath = bundle.uriByVirtualPath;
+
+    const settings = readRenderSettings();
+    const displayName = getFileName(docToRender.uri);
+    const parameters = parseCustomizerParameters(docToRender.getText());
+    const overrides = this.customizerOverridesByDoc.get(expectedDocUri) ?? {};
+
+    const headFiles = bundle.files.map((f) =>
+      f.path === bundle.entryFile ? { ...f, content: headRes.content, encoding: 'utf8' as const } : f
+    );
+
+    this.postMessage({
+      type: 'renderDiff',
+      headRef: headRes.ref,
+      currentPayload: {
+        requestId,
+        entryFile: bundle.entryFile,
+        displayName,
+        documentUri: expectedDocUri,
+        files: bundle.files,
+        parameters,
+        overrides,
+        settings,
+        preserveCamera: false,
+      },
+      headPayload: {
+        requestId: headRequestId,
+        entryFile: bundle.entryFile,
+        displayName: `${displayName} (${headRes.ref})`,
+        documentUri: expectedDocUri,
+        files: headFiles,
+        parameters: [],
+        overrides,
+        settings,
+        preserveCamera: false,
+      },
+    });
+  }
+
   private updateTitle(): void {
     if (this.isDisposed) {
       return;
@@ -268,7 +355,12 @@ export class OpenScadPreviewPanel {
         this.webviewReady = true;
         this.postMessage({ type: 'lockState', locked: this.locked });
         this.pushSettings();
-        await this.renderCurrentDocument(false);
+        if (this.pendingDiffOnReady) {
+          this.pendingDiffOnReady = false;
+          await this.renderDiffWithHead();
+        } else {
+          await this.renderCurrentDocument(false);
+        }
         break;
       }
 
@@ -286,6 +378,11 @@ export class OpenScadPreviewPanel {
           this.customizerOverridesByDoc.set(currentUriStr, msg.overrides);
         }
         await this.renderCurrentDocument(true);
+        break;
+      }
+
+      case 'requestDiff': {
+        await this.renderDiffWithHead();
         break;
       }
 
@@ -579,6 +676,7 @@ export class OpenScadPreviewPanel {
         <button id="btn-axes" class="btn toggle active" title="Toggle XYZ axes">Axes</button>
         <button id="btn-wireframe" class="btn toggle" title="Toggle wireframe edges overlay">Edges</button>
         <button id="btn-measure" class="btn toggle" title="Click two points on mesh to measure distance">&#128207; Measure</button>
+        <button id="btn-diff" class="btn toggle" title="Visual 3D diff against Git HEAD">&#9680; Diff HEAD</button>
       </div>
 
       <div class="toolbar-sep"></div>
@@ -610,6 +708,17 @@ export class OpenScadPreviewPanel {
         <div id="hud-measure" class="hud hud-top-right hidden">
           <span id="measure-text">Click first point on mesh...</span>
           <button id="btn-measure-clear" class="btn-mini" title="Clear measurement">&times;</button>
+        </div>
+
+        <div id="hud-diff" class="hud hud-bottom-left diff-bar hidden">
+          <span class="diff-legend"><span class="diff-swatch diff-swatch-added"></span>Working</span>
+          <span class="diff-legend"><span class="diff-swatch diff-swatch-removed"></span><span id="diff-ref-label">HEAD</span></span>
+          <div class="diff-modes">
+            <button id="btn-diff-overlay" class="btn-mini diff-mode-btn active" data-diff-mode="overlay">Overlay</button>
+            <button id="btn-diff-current" class="btn-mini diff-mode-btn" data-diff-mode="current">After</button>
+            <button id="btn-diff-head" class="btn-mini diff-mode-btn" data-diff-mode="head">Before</button>
+          </div>
+          <button id="btn-diff-close" class="btn-mini" title="Exit diff mode">&times;</button>
         </div>
 
         <div id="spinner" class="spinner-overlay hidden">

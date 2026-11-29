@@ -1,9 +1,15 @@
+import {
+  computeDiffStats,
+  formatDiffHudStats,
+  type DiffStats,
+} from '../shared/geometryDiff.ts';
 import { parseOffMesh } from '../shared/offParser.ts';
 import { applyCustomizerValuesToSource } from '../shared/openscadParser.ts';
 import type {
   BoundingBox,
   CameraPreset,
   CustomizerParameter,
+  DiffDisplayMode,
   ExportFormat,
   LogEntry,
 } from '../shared/protocol.ts';
@@ -22,6 +28,8 @@ interface JsonRpcMessage {
 interface RenderPayload {
   ok?: boolean;
   empty?: boolean;
+  isDiff?: boolean;
+  headRef?: string;
   error?: string;
   mode?: '3d' | '2d';
   format?: 'off' | 'svg' | 'stl' | '3mf';
@@ -32,12 +40,16 @@ interface RenderPayload {
   overrides?: Record<string, number | boolean | string | number[]>;
   bounds?: BoundingBox;
   triangleCount?: number;
+  diffStats?: DiffStats;
   logs?: LogEntry[];
   durationMs?: number;
   dataText?: string;
+  headDataText?: string;
   dataBase64?: string;
   meshDeferred?: boolean;
   deferredMeshId?: string;
+  headMeshDeferred?: boolean;
+  deferredHeadMeshId?: string;
 }
 
 // Lightweight MCP Apps (io.modelcontextprotocol/ui) postMessage JSON-RPC 2.0 client
@@ -94,6 +106,10 @@ const btnAxes = document.getElementById('btn-axes') as HTMLButtonElement;
 const btnWireframe = document.getElementById('btn-wireframe') as HTMLButtonElement;
 const btnMeasure = document.getElementById('btn-measure') as HTMLButtonElement;
 const btnMeasureClear = document.getElementById('btn-measure-clear') as HTMLButtonElement;
+const btnDiff = document.getElementById('btn-diff') as HTMLButtonElement;
+const hudDiff = document.getElementById('hud-diff') as HTMLDivElement;
+const diffRefLabel = document.getElementById('diff-ref-label') as HTMLSpanElement;
+const btnDiffClose = document.getElementById('btn-diff-close') as HTMLButtonElement;
 const exportSelect = document.getElementById('export-select') as HTMLSelectElement;
 const btnCustomizer = document.getElementById('btn-customizer') as HTMLButtonElement;
 const btnConsole = document.getElementById('btn-console') as HTMLButtonElement;
@@ -123,6 +139,10 @@ let currentFileUri: string | null = null;
 let currentProjectId: string | null = null;
 let currentBounds: BoundingBox | null = null;
 let currentTriangleCount = 0;
+let activeDiffStats: DiffStats | null = null;
+let activeDiffRef = 'HEAD';
+let activeDiffMode: DiffDisplayMode = 'overlay';
+let isStandaloneMode = false;
 let currentMeasurement: MeasurementState = { p1: null, p2: null, distance: null };
 let renderGeneration = 0;
 let canWriteFile = false;
@@ -427,6 +447,8 @@ function applyRenderResult(
     currentProjectId = payload.projectId;
   }
 
+  btnDiff.classList.toggle('hidden', isStandaloneMode || !currentProjectId);
+
   if (payload.parameters) {
     const key = JSON.stringify({
       name: currentDisplayName,
@@ -442,6 +464,7 @@ function applyRenderResult(
   renderConsoleLogs(payload.logs ?? [], payload.error);
 
   if (payload.empty) {
+    exitDiffMode(false);
     hudFile.textContent = 'OpenSCAD Preview';
     hudStats.textContent = 'No file selected';
     showEmptyState(
@@ -452,17 +475,50 @@ function applyRenderResult(
   }
 
   if (!payload.ok) {
+    exitDiffMode(false);
     hudStats.textContent = `Error (${Math.round(payload.durationMs ?? 0)} ms)`;
-    showEmptyState('Render Failed', payload.error || 'OpenSCAD render failed.');
+    showEmptyState(
+      payload.isDiff ? 'Diff Unavailable' : 'Render Failed',
+      payload.error || 'OpenSCAD render failed.'
+    );
     return;
   }
 
-  if (payload.meshDeferred) {
+  if (payload.meshDeferred || (payload.isDiff && payload.headMeshDeferred)) {
     void fetchDeferredMesh(payload, preserveCamera);
     return;
   }
 
   hideEmptyState();
+  if (payload.isDiff && payload.dataText && payload.headDataText) {
+    currentMode = '3d';
+    viewer2dEl.classList.add('hidden');
+    canvas3d.classList.remove('hidden');
+    try {
+      const currentMesh = parseOffMesh(payload.dataText);
+      const headMesh = parseOffMesh(payload.headDataText);
+      activeDiffStats = computeDiffStats(currentMesh, headMesh);
+      activeDiffRef = payload.headRef || 'HEAD';
+      activeDiffMode = 'overlay';
+      currentBounds = activeDiffStats.combinedBounds;
+      currentTriangleCount = currentMesh.triangleCount;
+      hudFile.textContent = `${currentDisplayName} (Diff vs ${activeDiffRef})`;
+      diffRefLabel.textContent = activeDiffRef;
+      renderer3d.resize();
+      renderer3d.setDiffMeshes(currentMesh, headMesh, preserveCamera, 'overlay');
+      hudDiff.classList.remove('hidden');
+      btnDiff.classList.add('active');
+      setDiffUiMode('overlay');
+      if (!isStandaloneMode) {
+        rpcNotify('ui/notifications/size-changed', { height: 520 });
+      }
+    } catch (err) {
+      showEmptyState('Mesh Parse Error', err instanceof Error ? err.message : String(err));
+    }
+    return;
+  }
+
+  exitDiffMode(false);
   if (payload.mode === '2d' && payload.dataText) {
     currentMode = '2d';
     currentBounds = null;
@@ -489,10 +545,66 @@ function applyRenderResult(
       hudStats.textContent =
         `${sx.toFixed(1)} × ${sy.toFixed(1)} × ${sz.toFixed(1)} mm · ` +
         `${mesh.triangleCount.toLocaleString()} tris · ${Math.round(payload.durationMs ?? 0)} ms`;
-      rpcNotify('ui/notifications/size-changed', { height: 520 });
+      if (!isStandaloneMode) {
+        rpcNotify('ui/notifications/size-changed', { height: 520 });
+      }
     } catch (err) {
       showEmptyState('Mesh Parse Error', err instanceof Error ? err.message : String(err));
     }
+  }
+}
+
+function setDiffUiMode(mode: DiffDisplayMode): void {
+  activeDiffMode = mode;
+  document.querySelectorAll<HTMLButtonElement>('.diff-mode-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.diffMode === mode);
+  });
+  renderer3d.setDiffDisplayMode(mode);
+  if (activeDiffStats) {
+    hudStats.textContent = formatDiffHudStats(activeDiffStats, mode, activeDiffRef);
+  }
+}
+
+function exitDiffMode(restoreNormal = true): void {
+  activeDiffStats = null;
+  hudDiff.classList.add('hidden');
+  btnDiff.classList.remove('active');
+  if (restoreNormal) {
+    renderer3d.clearDiffMode();
+    hudFile.textContent = currentDisplayName;
+    if (currentBounds) {
+      const [sx, sy, sz] = currentBounds.size;
+      hudStats.textContent =
+        `${sx.toFixed(1)} × ${sy.toFixed(1)} × ${sz.toFixed(1)} mm · ` +
+        `${currentTriangleCount.toLocaleString()} tris`;
+    }
+  }
+}
+
+async function requestServerDiff(): Promise<void> {
+  if (!currentProjectId) return;
+  const gen = ++renderGeneration;
+  setSpinner(true, `Diffing ${currentDisplayName} vs HEAD...`);
+  try {
+    const res = await rpcRequest('tools/call', {
+      name: 'diff_openscad',
+      arguments: {
+        projectId: currentProjectId,
+        displayName: currentDisplayName,
+        overrides: customizerOverrides,
+      },
+    });
+    if (gen !== renderGeneration) return;
+    const sc = res.structuredContent as RenderPayload | undefined;
+    if (sc) {
+      applyRenderResult(sc, false);
+    } else {
+      setSpinner(false);
+    }
+  } catch (err) {
+    if (gen !== renderGeneration) return;
+    setSpinner(false);
+    showEmptyState('Diff Error', err instanceof Error ? err.message : String(err));
   }
 }
 
@@ -501,6 +613,42 @@ async function fetchDeferredMesh(
   preserveCamera: boolean
 ): Promise<void> {
   const gen = ++renderGeneration;
+  if (originPayload.isDiff && originPayload.deferredMeshId && originPayload.deferredHeadMeshId) {
+    setSpinner(true, 'Loading full diff geometry...');
+    try {
+      const [curRes, headRes] = await Promise.all([
+        rpcRequest('tools/call', {
+          name: 'render_scad',
+          arguments: { deferredMeshId: originPayload.deferredMeshId },
+        }),
+        rpcRequest('tools/call', {
+          name: 'render_scad',
+          arguments: { deferredMeshId: originPayload.deferredHeadMeshId },
+        }),
+      ]);
+      if (gen !== renderGeneration) return;
+      const curSc = curRes.structuredContent as RenderPayload | undefined;
+      const headSc = headRes.structuredContent as RenderPayload | undefined;
+      if (curSc?.ok && curSc.dataText && headSc?.ok && headSc.dataText) {
+        applyRenderResult(
+          {
+            ...originPayload,
+            meshDeferred: false,
+            headMeshDeferred: false,
+            dataText: curSc.dataText,
+            headDataText: headSc.dataText,
+          },
+          preserveCamera
+        );
+        return;
+      }
+    } catch {
+      if (gen !== renderGeneration) return;
+    }
+    await requestServerDiff();
+    return;
+  }
+
   if (originPayload.deferredMeshId) {
     setSpinner(true, 'Loading full geometry...');
     try {
@@ -724,6 +872,23 @@ btnMeasure.addEventListener('click', () => {
 });
 btnMeasureClear.addEventListener('click', () => renderer3d.clearMeasurement());
 
+btnDiff.addEventListener('click', () => {
+  if (renderer3d.isDiffMode()) {
+    exitDiffMode(true);
+  } else {
+    void requestServerDiff();
+  }
+});
+btnDiffClose.addEventListener('click', () => exitDiffMode(true));
+document.querySelectorAll<HTMLButtonElement>('.diff-mode-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const mode = btn.dataset.diffMode as DiffDisplayMode | undefined;
+    if (mode === 'overlay' || mode === 'current' || mode === 'head') {
+      setDiffUiMode(mode);
+    }
+  });
+});
+
 exportSelect.addEventListener('change', () => {
   const fmt = exportSelect.value as ExportFormat | '';
   exportSelect.value = '';
@@ -828,6 +993,7 @@ const preloadedPayload = (
 ).__OPENSCAD_PRELOADED_PAYLOAD__;
 
 if (preloadedPayload && typeof preloadedPayload.ok === 'boolean') {
+  isStandaloneMode = true;
   const prefersLight =
     typeof window.matchMedia === 'function' &&
     window.matchMedia('(prefers-color-scheme: light)').matches;
@@ -835,6 +1001,7 @@ if (preloadedPayload && typeof preloadedPayload.ok === 'boolean') {
   btnRender.classList.add('hidden');
   btnAttach.classList.add('hidden');
   btnCustomizer.classList.add('hidden');
+  btnDiff.classList.add('hidden');
   // In standalone mode without an MCP server, keep local PNG export and hide server-side STL/3MF/OFF/SVG re-renders
   for (const opt of Array.from(exportSelect.options)) {
     if (opt.value && opt.value !== 'png') {
@@ -849,7 +1016,7 @@ if (preloadedPayload && typeof preloadedPayload.ok === 'boolean') {
   void (async () => {
     try {
       const initResult = await rpcRequest('ui/initialize', {
-        appInfo: { name: 'openscad-preview', version: '0.1.5' },
+        appInfo: { name: 'openscad-preview', version: '0.2.0' },
         appCapabilities: { availableDisplayModes: ['inline', 'fullscreen'] },
         protocolVersion: '2026-01-26',
       });
