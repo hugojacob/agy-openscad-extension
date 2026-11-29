@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build-test-package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit & integration tests
+        run: npm test
+
+      - name: Fetch OpenSCAD 2026.11-RC1 WebAssembly build
+        run: npm run fetch-wasm
+
+      - name: Build extension & webview bundles
+        run: npm run build -- --minify
+
+      - name: Build Antigravity plugin & MCP App
+        run: npm run build:plugin -- --minify
+
+      - name: Package VSIX
+        run: npm run package
+
+      - name: Upload VSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: agy-openscad-extension-vsix
+          path: "*.vsix"
+          retention-days: 30
+
+      - name: Upload Antigravity Plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openscad-preview-antigravity-plugin
+          path: antigravity-plugin/
+          retention-days: 30

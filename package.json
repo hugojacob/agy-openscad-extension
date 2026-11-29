@@ -1,0 +1,208 @@
+{
+  "name": "agy-openscad-extension",
+  "displayName": "OpenSCAD Preview (WASM)",
+  "description": "Live interactive 3D/2D OpenSCAD preview in Antigravity and VS Code Web/Desktop powered by OpenSCAD 2026.11 WebAssembly + Manifold.",
+  "version": "0.1.0",
+  "publisher": "HugoDrumond",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hugojacob/agy-openscad-extension"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Visualization",
+    "Programming Languages",
+    "Other"
+  ],
+  "keywords": [
+    "openscad",
+    "scad",
+    "3d",
+    "cad",
+    "wasm",
+    "webassembly",
+    "manifold",
+    "stl",
+    "preview",
+    "antigravity"
+  ],
+  "icon": "media/icon.png",
+  "browser": "./dist/extension.js",
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onLanguage:openscad",
+    "onCommand:openscad.openPreview",
+    "onCommand:openscad.openPreviewToSide",
+    "onCommand:openscad.renderNow"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "openscad",
+        "aliases": [
+          "OpenSCAD",
+          "openscad"
+        ],
+        "extensions": [
+          ".scad"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "openscad",
+        "scopeName": "source.scad",
+        "path": "./syntaxes/openscad.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "openscad.openPreviewToSide",
+        "title": "OpenSCAD: Open Preview to the Side",
+        "icon": "$(open-preview)"
+      },
+      {
+        "command": "openscad.openPreview",
+        "title": "OpenSCAD: Open Preview",
+        "icon": "$(open-preview)"
+      },
+      {
+        "command": "openscad.renderNow",
+        "title": "OpenSCAD: Re-render Preview",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "openscad.toggleLock",
+        "title": "OpenSCAD: Toggle Preview Lock",
+        "icon": "$(lock)"
+      },
+      {
+        "command": "openscad.exportModel",
+        "title": "OpenSCAD: Export Model...",
+        "icon": "$(export)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "when": "editorLangId == openscad",
+          "command": "openscad.openPreviewToSide",
+          "group": "navigation@1"
+        }
+      ],
+      "editor/context": [
+        {
+          "when": "editorLangId == openscad",
+          "command": "openscad.openPreviewToSide",
+          "group": "navigation@1"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "openscad.openPreviewToSide",
+          "when": "editorLangId == openscad"
+        },
+        {
+          "command": "openscad.openPreview",
+          "when": "editorLangId == openscad"
+        },
+        {
+          "command": "openscad.renderNow",
+          "when": "editorLangId == openscad"
+        },
+        {
+          "command": "openscad.toggleLock"
+        },
+        {
+          "command": "openscad.exportModel"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "openscad.openPreviewToSide",
+        "key": "ctrl+k v",
+        "mac": "cmd+k v",
+        "when": "editorTextFocus && editorLangId == openscad"
+      },
+      {
+        "command": "openscad.renderNow",
+        "key": "f5",
+        "when": "editorTextFocus && editorLangId == openscad"
+      }
+    ],
+    "configuration": {
+      "title": "OpenSCAD Preview",
+      "properties": {
+        "openscad.renderOnType": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically re-render the preview while typing (debounced). When false, re-renders on save or manual trigger."
+        },
+        "openscad.renderDebounceMs": {
+          "type": "number",
+          "default": 500,
+          "minimum": 100,
+          "maximum": 5000,
+          "description": "Debounce delay in milliseconds when renderOnType is enabled."
+        },
+        "openscad.backend": {
+          "type": "string",
+          "enum": [
+            "manifold",
+            "cgal"
+          ],
+          "default": "manifold",
+          "description": "OpenSCAD geometry backend. Manifold is dramatically faster for CSG operations."
+        },
+        "openscad.defaultProjection": {
+          "type": "string",
+          "enum": [
+            "perspective",
+            "orthographic"
+          ],
+          "default": "perspective",
+          "description": "Default 3D camera projection mode."
+        },
+        "openscad.showGrid": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show millimeter ground grid in the 3D viewport."
+        },
+        "openscad.showAxes": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show XYZ coordinate axes in the 3D viewport."
+        },
+        "openscad.extraArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Additional command-line arguments passed to OpenSCAD WASM (e.g. [\"--hardwarnings\"])."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "fetch-wasm": "node scripts/fetch-wasm.mjs",
+    "build": "node scripts/build.mjs",
+    "build:plugin": "node scripts/build-plugin.mjs",
+    "build:all": "npm run fetch-wasm && npm run build && npm run build:plugin",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "package": "node scripts/package-vsix.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.2.0",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.7.0"
+  }
+}

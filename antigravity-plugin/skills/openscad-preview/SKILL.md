@@ -1,0 +1,23 @@
+---
+name: openscad-preview
+description: >-
+  Render, inspect, and preview OpenSCAD (.scad) 3D and 2D models interactively
+  in Antigravity. Use when the user asks to preview a .scad file, check model
+  dimensions or geometry warnings, tweak Customizer parameters, or create a new
+  parametric OpenSCAD design.
+---
+
+## Instructions
+
+1. When the user wants to visualize or validate an OpenSCAD model, call the
+   `preview_openscad` MCP tool with either `filePath` (for an existing `.scad`
+   file in the workspace) or `code` (for an inline OpenSCAD snippet).
+2. Prefer the `manifold` backend (the default) for fast CSG evaluation; only
+   switch to `cgal` if the user explicitly requests exact CGAL arithmetic.
+3. Inspect the returned bounding box (`X × Y × Z` mm), triangle count, and any
+   `WARNING:` or `ERROR:` messages from OpenSCAD. If syntax or geometry errors
+   are reported, fix the `.scad` source and re-run `preview_openscad`.
+4. When authoring parametric models, place tunable variables at the top of the
+   file using standard OpenSCAD Customizer comments (`/* [Section] */` and
+   `// [min:step:max]`) so the interactive Customizer drawer in the preview UI
+   automatically exposes sliders and dropdowns.

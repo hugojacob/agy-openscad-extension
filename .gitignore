@@ -1,0 +1,8 @@
+node_modules/
+dist/
+antigravity-plugin/wasm/
+antigravity-plugin/scripts/
+*.vsix
+.vscode-test/
+coverage/
+.DS_Store

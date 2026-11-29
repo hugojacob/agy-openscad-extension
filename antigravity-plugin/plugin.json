@@ -1,0 +1,29 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "openscad-preview",
+  "displayName": "OpenSCAD 3D Preview",
+  "version": "0.1.0",
+  "description": "Interactive 3D/2D OpenSCAD file viewer, Customizer, measurement tool, and Manifold WASM renderer for Antigravity.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Preview the current .scad model in the side panel",
+    "Inspect the dimensions and warnings of my OpenSCAD design",
+    "Create a parametric enclosure in OpenSCAD and preview it in 3D"
+  ],
+  "author": {
+    "name": "Hugo Drumond Jacob",
+    "url": "https://github.com/hugojacob"
+  },
+  "homepage": "https://github.com/hugojacob/agy-openscad-extension",
+  "repository": "https://github.com/hugojacob/agy-openscad-extension",
+  "license": "MIT",
+  "keywords": [
+    "openscad",
+    "scad",
+    "cad",
+    "3d",
+    "stl",
+    "wasm",
+    "manifold"
+  ]
+}
