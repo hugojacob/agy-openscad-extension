@@ -107,6 +107,48 @@ async function buildBundles() {
 
   chmodSync(join(SCRIPTS_DIR, 'mcp-server.mjs'), 0o755);
 
+  const launcherSh = `#!/bin/sh
+set -eu
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+
+find_node() {
+  if command -v node >/dev/null 2>&1; then
+    command -v node
+    return 0
+  fi
+  for candidate in \\
+    /opt/homebrew/bin/node \\
+    /usr/local/bin/node \\
+    /opt/nvm/current/bin/node \\
+    "$HOME/.volta/bin/node" \\
+    "$HOME/.fnm/current/bin/node" \\
+    "$HOME/.nvm/current/bin/node"; do
+    if [ -x "$candidate" ]; then
+      printf '%s\\n' "$candidate"
+      return 0
+    fi
+  done
+  if [ -d "$HOME/.nvm/versions/node" ]; then
+    latest="$(ls -1d "$HOME/.nvm/versions/node"/v* 2>/dev/null | sort -V | tail -n 1 || true)"
+    if [ -n "$latest" ] && [ -x "$latest/bin/node" ]; then
+      printf '%s\\n' "$latest/bin/node"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+NODE_BIN="$(find_node || true)"
+if [ -z "$NODE_BIN" ]; then
+  echo "openscad-preview: Node.js binary not found (checked PATH, /opt/homebrew/bin/node, /usr/local/bin/node, nvm, volta, fnm)" >&2
+  exit 127
+fi
+
+exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
+`;
+  writeFileSync(join(SCRIPTS_DIR, 'run-mcp-server.sh'), launcherSh);
+  chmodSync(join(SCRIPTS_DIR, 'run-mcp-server.sh'), 0o755);
+
   const stylesCss = readFileSync(join(ROOT, 'src/webview/styles.css'), 'utf8');
   const safeViewerJs = viewerJs.replace(/<\/script>/gi, '<\\/script>');
 
