@@ -1,11 +1,59 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 
 const ROOT = resolve(import.meta.dirname, '..');
 const PLUGIN_DIR = join(ROOT, 'antigravity-plugin');
+
+async function sendMcpRequests(
+  serverPath: string,
+  requests: Array<Record<string, unknown>>,
+  timeoutMs = 15000
+): Promise<Array<Record<string, unknown>>> {
+  const child = spawn('node', [serverPath], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, PLUGIN_ROOT: PLUGIN_DIR },
+  });
+  const responses: Array<Record<string, unknown>> = [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  return await new Promise<Array<Record<string, unknown>>>((resolveDone, rejectDone) => {
+    let buffer = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      buffer += chunk.toString('utf8');
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        if (line.trim()) {
+          responses.push(JSON.parse(line) as Record<string, unknown>);
+        }
+      }
+      if (responses.length >= requests.length) {
+        resolveDone(responses);
+      }
+    });
+    child.on('error', rejectDone);
+
+    for (const req of requests) {
+      child.stdin.write(`${JSON.stringify(req)}\n`);
+    }
+    timer = setTimeout(
+      () =>
+        rejectDone(
+          new Error(
+            `Timed out waiting for ${requests.length} MCP responses (got ${responses.length})`
+          )
+        ),
+      timeoutMs
+    );
+  }).finally(() => {
+    if (timer) clearTimeout(timer);
+    child.kill();
+  });
+}
 
 test('antigravity-plugin manifest, mcp_config, logo, and skill conform to Antigravity v1 spec', () => {
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'plugin.json'), 'utf8'));
@@ -17,7 +65,9 @@ test('antigravity-plugin manifest, mcp_config, logo, and skill conform to Antigr
   const mcpCfg = JSON.parse(readFileSync(join(PLUGIN_DIR, 'mcp_config.json'), 'utf8'));
   assert.equal(mcpCfg.mcpServers.openscad.command, 'node');
   assert.ok(
-    mcpCfg.mcpServers.openscad.args.some((a: string) => a.includes('${PLUGIN_ROOT}/scripts/mcp-server.mjs'))
+    mcpCfg.mcpServers.openscad.args.some((a: string) =>
+      a.includes('${PLUGIN_ROOT}/scripts/mcp-server.mjs')
+    )
   );
 
   const skillPath = join(PLUGIN_DIR, 'skills/openscad-preview/SKILL.md');
@@ -26,7 +76,7 @@ test('antigravity-plugin manifest, mcp_config, logo, and skill conform to Antigr
   assert.match(skillText, /^---\s*\nname:\s*openscad-preview\b/);
 });
 
-test('build-plugin builds valid mcp-server.mjs and single-file viewer.html under 10 MiB and passes MCP handshake', async () => {
+test('build-plugin builds valid mcp-server.mjs and CSP-hardened viewer.html under 10 MiB and passes MCP handshake', async () => {
   execFileSync('node', [join(ROOT, 'scripts/build-plugin.mjs')], { cwd: ROOT, stdio: 'pipe' });
 
   const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
@@ -35,45 +85,33 @@ test('build-plugin builds valid mcp-server.mjs and single-file viewer.html under
   assert.ok(existsSync(viewerPath));
   execFileSync('node', ['--check', serverPath]);
 
-  const htmlBytes = readFileSync(viewerPath).byteLength;
+  const htmlText = readFileSync(viewerPath, 'utf8');
+  const htmlBytes = Buffer.byteLength(htmlText, 'utf8');
   assert.ok(htmlBytes > 1000 && htmlBytes < 10 * 1024 * 1024, `viewer.html size=${htmlBytes}`);
+  assert.ok(htmlText.includes('Content-Security-Policy'));
 
-  // Spawn MCP server over stdio and verify initialize, tools/list, resources/list, resources/read
-  const child = spawn('node', [serverPath], { stdio: ['pipe', 'pipe', 'pipe'] });
-  const responses: Array<Record<string, unknown>> = [];
+  const responses = await sendMcpRequests(serverPath, [
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } },
+    { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+    { jsonrpc: '2.0', id: 3, method: 'resources/list', params: {} },
+    { jsonrpc: '2.0', id: 4, method: 'resources/read', params: { uri: 'ui://openscad/viewer.html' } },
+    {
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: {
+        name: 'view_scad_file',
+        arguments: { file: { name: 'demo.scad', resourceUri: 'antigravity-file://123/demo.scad' } },
+      },
+    },
+    {
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: { name: 'render_scad', arguments: { deferredMeshId: 'mesh_missing' } },
+    },
+  ]);
 
-  await new Promise<void>((resolveDone, rejectDone) => {
-    let buffer = '';
-    child.stdout.on('data', (chunk: Buffer) => {
-      buffer += chunk.toString('utf8');
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
-      for (const line of lines) {
-        if (line.trim()) {
-          responses.push(JSON.parse(line) as Record<string, unknown>);
-        }
-      }
-      if (responses.length >= 4) {
-        resolveDone();
-      }
-    });
-    child.on('error', rejectDone);
-
-    const requests = [
-      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } },
-      { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
-      { jsonrpc: '2.0', id: 3, method: 'resources/list', params: {} },
-      { jsonrpc: '2.0', id: 4, method: 'resources/read', params: { uri: 'ui://openscad/viewer.html' } },
-    ];
-    for (const req of requests) {
-      child.stdin.write(`${JSON.stringify(req)}\n`);
-    }
-    setTimeout(() => rejectDone(new Error('Timed out waiting for MCP responses')), 5000);
-  }).finally(() => {
-    child.kill();
-  });
-
-  // 1. initialize
   const initRes = responses.find((r) => r.id === 1)?.result as Record<string, unknown>;
   assert.ok(initRes);
   assert.ok(
@@ -82,8 +120,9 @@ test('build-plugin builds valid mcp-server.mjs and single-file viewer.html under
     ]
   );
 
-  // 2. tools/list — verify aux_pane and file entrypoints
-  const tools = (responses.find((r) => r.id === 2)?.result as { tools: Array<Record<string, unknown>> }).tools;
+  const tools = (
+    responses.find((r) => r.id === 2)?.result as { tools: Array<Record<string, unknown>> }
+  ).tools;
   const previewTool = tools.find((t) => t.name === 'preview_openscad');
   const fileTool = tools.find((t) => t.name === 'view_scad_file');
   const renderTool = tools.find((t) => t.name === 'render_scad');
@@ -97,7 +136,6 @@ test('build-plugin builds valid mcp-server.mjs and single-file viewer.html under
   assert.equal(fileEntrypoints[0].type, 'file');
   assert.deepEqual(fileEntrypoints[0].extensions, ['.scad']);
 
-  // 4. resources/read — verify text/html;profile=mcp-app
   const contents = (
     responses.find((r) => r.id === 4)?.result as {
       contents: Array<{ uri: string; mimeType: string; text: string }>;
@@ -105,4 +143,145 @@ test('build-plugin builds valid mcp-server.mjs and single-file viewer.html under
   ).contents;
   assert.equal(contents[0].mimeType, 'text/html;profile=mcp-app');
   assert.ok(contents[0].text.includes('<!DOCTYPE html>'));
+
+  // 6: deferredMeshId cache miss returns clean isError: true
+  const rMiss = responses.find((r) => r.id === 6)?.result as {
+    isError: boolean;
+    structuredContent: { ok: boolean; error: string };
+  };
+  assert.equal(rMiss.isError, true);
+  assert.equal(rMiss.structuredContent.ok, false);
+});
+
+test('mcp-server live WASM tools/call renders 3D with -D overrides, multi-file include, 2D SVG fallback, STL export, and errors', async (t) => {
+  const hasWasm =
+    existsSync(join(PLUGIN_DIR, 'wasm/openscad.js')) &&
+    existsSync(join(PLUGIN_DIR, 'wasm/openscad.wasm'));
+  if (!hasWasm) {
+    t.skip('Skipping live WASM MCP test because antigravity-plugin/wasm/ is not populated');
+    return;
+  }
+
+  const tmpProj = mkdtempSync(join(tmpdir(), 'scad-mcp-proj-'));
+  try {
+    writeFileSync(join(tmpProj, 'dims.scad'), 'box_h = 15;\n');
+    const mainPath = join(tmpProj, 'main.scad');
+    writeFileSync(mainPath, 'include <dims.scad>\ncube([20, 12, box_h]);\n');
+
+    const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
+    const responses = await sendMcpRequests(serverPath, [
+      {
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'tools/call',
+        params: {
+          name: 'preview_openscad',
+          arguments: {
+            code: 'width = 20; // [10:5:100]\ncolor("blue") cube([width, 10, 5]);',
+            displayName: 'box.scad',
+            overrides: { width: 40 },
+          },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 11,
+        method: 'tools/call',
+        params: {
+          name: 'preview_openscad',
+          arguments: {
+            filePath: mainPath,
+          },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 12,
+        method: 'tools/call',
+        params: {
+          name: 'preview_openscad',
+          arguments: {
+            code: 'circle(r = 12);',
+            displayName: 'disc.scad',
+          },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 13,
+        method: 'tools/call',
+        params: {
+          name: 'render_scad',
+          arguments: {
+            code: 'cube([5, 5, 5]);',
+            exportFormat: 'stl',
+          },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 14,
+        method: 'tools/call',
+        params: {
+          name: 'preview_openscad',
+          arguments: {
+            code: 'cube([10, 10, 10]',
+          },
+        },
+      },
+    ]);
+
+    const r3d = responses.find((r) => r.id === 10)?.result as {
+      isError: boolean;
+      structuredContent: {
+        ok: boolean;
+        mode: string;
+        format: string;
+        bounds: { size: [number, number, number] };
+        triangleCount: number;
+        dataText: string;
+      };
+    };
+    assert.equal(r3d.isError, false);
+    assert.deepEqual(r3d.structuredContent.bounds.size, [40, 10, 5]);
+    assert.equal(r3d.structuredContent.triangleCount, 12);
+
+    const rMulti = responses.find((r) => r.id === 11)?.result as {
+      isError: boolean;
+      structuredContent: {
+        ok: boolean;
+        projectId: string;
+        bounds: { size: [number, number, number] };
+      };
+    };
+    assert.equal(rMulti.isError, false);
+    assert.ok(rMulti.structuredContent.projectId.startsWith('proj_'));
+    assert.deepEqual(rMulti.structuredContent.bounds.size, [20, 12, 15]);
+
+    const r2d = responses.find((r) => r.id === 12)?.result as {
+      isError: boolean;
+      structuredContent: { ok: boolean; mode: string; format: string; dataText: string };
+    };
+    assert.equal(r2d.isError, false);
+    assert.equal(r2d.structuredContent.mode, '2d');
+    assert.equal(r2d.structuredContent.format, 'svg');
+    assert.ok(r2d.structuredContent.dataText.includes('<svg'));
+
+    const rStl = responses.find((r) => r.id === 13)?.result as {
+      isError: boolean;
+      structuredContent: { ok: boolean; format: string; dataBase64: string };
+    };
+    assert.equal(rStl.isError, false);
+    assert.equal(rStl.structuredContent.format, 'stl');
+    assert.ok(rStl.structuredContent.dataBase64.length > 100);
+
+    const rErr = responses.find((r) => r.id === 14)?.result as {
+      isError: boolean;
+      structuredContent: { ok: boolean; error: string };
+    };
+    assert.equal(rErr.isError, true);
+    assert.equal(rErr.structuredContent.ok, false);
+  } finally {
+    rmSync(tmpProj, { recursive: true, force: true });
+  }
 });

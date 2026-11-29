@@ -7,6 +7,13 @@ const FORBIDDEN_SVG_TAGS = new Set([
   'style',
   'link',
   'meta',
+  'animate',
+  'set',
+  'animatemotion',
+  'animatetransform',
+  'a',
+  'base',
+  'use',
 ]);
 
 function sanitizeSvgElement(root: SVGSVGElement): void {
@@ -20,14 +27,15 @@ function sanitizeSvgElement(root: SVGSVGElement): void {
     }
     for (const attr of Array.from(el.attributes)) {
       const name = attr.name.toLowerCase();
-      const val = attr.value.trim().toLowerCase();
-      if (name.startsWith('on')) {
+      // Strip all ASCII control characters & whitespace before checking URI schemes
+      const normalizedVal = attr.value.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+      if (name.startsWith('on') || name === 'style') {
         el.removeAttribute(attr.name);
         continue;
       }
       if (
-        (name === 'href' || name === 'xlink:href') &&
-        (val.startsWith('javascript:') || val.startsWith('data:') || val.startsWith('vbscript:'))
+        (name === 'href' || name === 'xlink:href' || name === 'src') &&
+        !normalizedVal.startsWith('#')
       ) {
         el.removeAttribute(attr.name);
       }

@@ -1,7 +1,7 @@
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseOffMesh } from '../shared/offParser.ts';
 import {
   extractDependencies,
@@ -15,6 +15,7 @@ import type { LogEntry, RenderBackend, WorkspaceFilePayload } from '../shared/pr
 const VIEWER_RESOURCE_URI = 'ui://openscad/viewer.html';
 const SERVER_INFO = { name: 'openscad-preview', version: '0.1.0' };
 const MAX_INLINE_MESH_BYTES = 750 * 1024; // Stay well under Antigravity's 1 MiB trajectory step limit
+const VALID_DEFINE_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -50,14 +51,57 @@ let openscadFactory: OpenScadFactory | null = null;
 let compiledWasmModule: WebAssembly.Module | null = null;
 let cachedWasmPath = '';
 let cachedJsPath = '';
+let loadPromise: Promise<void> | null = null;
+
+interface CachedDeferredAsset {
+  mode: '3d' | '2d';
+  format: 'off' | 'svg';
+  dataText: string;
+}
+
+const deferredMeshCache = new Map<string, CachedDeferredAsset>();
+let deferredCounter = 0;
+
+/** Maps opaque projectId -> model-authorized .scad filePath (prevents arbitrary iframe file reads) */
+const authorizedProjects = new Map<string, string>();
+let projectCounter = 0;
+
+function registerAuthorizedProject(absFilePath: string): string {
+  for (const [id, existing] of authorizedProjects.entries()) {
+    if (existing === absFilePath) {
+      return id;
+    }
+  }
+  const id = `proj_${++projectCounter}`;
+  authorizedProjects.set(id, absFilePath);
+  if (authorizedProjects.size > 20) {
+    const oldest = authorizedProjects.keys().next().value;
+    if (oldest) authorizedProjects.delete(oldest);
+  }
+  return id;
+}
+
+function cacheDeferredAsset(asset: CachedDeferredAsset): string {
+  const id = `mesh_${++deferredCounter}`;
+  deferredMeshCache.set(id, asset);
+  if (deferredMeshCache.size > 5) {
+    const oldest = deferredMeshCache.keys().next().value;
+    if (oldest) deferredMeshCache.delete(oldest);
+  }
+  return id;
+}
 
 const TEXT_EXTENSIONS = new Set(['.scad', '.txt', '.dat', '.svg', '.dxf', '.off', '.csv']);
+
+function getServerDir(): string {
+  return dirname(fileURLToPath(import.meta.url));
+}
 
 function getPluginRoot(): string {
   if (process.env.PLUGIN_ROOT) {
     return resolve(process.env.PLUGIN_ROOT);
   }
-  return resolve(dirname(new URL(import.meta.url).pathname), '..');
+  return resolve(getServerDir(), '..');
 }
 
 function resolveWasmDir(): string {
@@ -79,42 +123,74 @@ async function ensureOpenScadLoaded(): Promise<void> {
   if (openscadFactory && compiledWasmModule) {
     return;
   }
-  const wasmDir = resolveWasmDir();
-  const jsPath = join(wasmDir, 'openscad.js');
-  const wasmPath = join(wasmDir, 'openscad.wasm');
-
-  if (!existsSync(jsPath) || !existsSync(wasmPath)) {
-    throw new Error(
-      `OpenSCAD WebAssembly files not found in ${wasmDir}. ` +
-        `Run "npm run fetch-wasm && npm run build:plugin" to bundle OpenSCAD-2026.11-RC1 WebAssembly.`
-    );
+  if (loadPromise) {
+    return loadPromise;
   }
+  loadPromise = (async () => {
+    try {
+      const wasmDir = resolveWasmDir();
+      const jsPath = join(wasmDir, 'openscad.js');
+      const wasmPath = join(wasmDir, 'openscad.wasm');
 
-  const wasmBytes = readFileSync(wasmPath);
-  compiledWasmModule = await WebAssembly.compile(wasmBytes);
-  cachedWasmPath = wasmPath;
-  cachedJsPath = jsPath;
+      if (!existsSync(jsPath) || !existsSync(wasmPath)) {
+        throw new Error(
+          `OpenSCAD WebAssembly files not found in ${wasmDir}. ` +
+            `Run "npm run fetch-wasm && npm run build:plugin" to bundle OpenSCAD-2026.11-RC1 WebAssembly.`
+        );
+      }
 
-  const mod = (await import(pathToFileURL(jsPath).href)) as {
-    default?: OpenScadFactory;
-    OpenSCAD?: OpenScadFactory;
-  };
-  const factory = mod.default ?? mod.OpenSCAD;
-  if (typeof factory !== 'function') {
-    throw new Error('openscad.js did not export a default OpenSCAD factory function.');
+      const wasmBytes = readFileSync(wasmPath);
+      compiledWasmModule = await WebAssembly.compile(wasmBytes);
+      cachedWasmPath = wasmPath;
+      cachedJsPath = jsPath;
+
+      const mod = (await import(pathToFileURL(jsPath).href)) as {
+        default?: OpenScadFactory;
+        OpenSCAD?: OpenScadFactory;
+      };
+      const factory = mod.default ?? mod.OpenSCAD;
+      if (typeof factory !== 'function') {
+        throw new Error('openscad.js did not export a default OpenSCAD factory function.');
+      }
+      openscadFactory = factory;
+    } finally {
+      loadPromise = null;
+    }
+  })();
+  return loadPromise;
+}
+
+function isWithinRealRoot(realRoot: string, candidatePath: string): string | null {
+  try {
+    const realCand = realpathSync(candidatePath);
+    const rel = relative(realRoot, realCand).replace(/\\/g, '/');
+    if (rel === '..' || rel.startsWith('../') || isAbsolute(rel)) {
+      return null;
+    }
+    return rel;
+  } catch {
+    return null;
   }
-  openscadFactory = factory;
 }
 
 function collectLocalFileBundle(entryFilePath: string): {
+  absEntry: string;
   entryFile: string;
   sourceCode: string;
   files: WorkspaceFilePayload[];
 } {
-  const absEntry = resolve(entryFilePath);
-  const rootDir = dirname(absEntry);
+  const resolvedEntry = resolve(entryFilePath);
+  if (!resolvedEntry.toLowerCase().endsWith('.scad')) {
+    throw new Error(`Entry file must be a .scad file: "${entryFilePath}"`);
+  }
+  if (!existsSync(resolvedEntry) || !statSync(resolvedEntry).isFile()) {
+    throw new Error(`OpenSCAD file not found: "${entryFilePath}"`);
+  }
+
+  const realEntry = realpathSync(resolvedEntry);
+  const realRoot = dirname(realEntry);
   const visited = new Set<string>();
-  const queue: string[] = [absEntry];
+  const queue: string[] = [realEntry];
   const files: WorkspaceFilePayload[] = [];
   let entrySource = '';
 
@@ -123,45 +199,51 @@ function collectLocalFileBundle(entryFilePath: string): {
     if (visited.has(curr) || !existsSync(curr)) {
       continue;
     }
-    visited.add(curr);
 
-    const relPath = relative(rootDir, curr).replace(/\\/g, '/');
-    if (relPath.startsWith('..') || isAbsolute(relPath)) {
+    const relPath = isWithinRealRoot(realRoot, curr);
+    if (!relPath) {
       continue;
     }
+    const realCurr = realpathSync(curr);
+    if (visited.has(realCurr)) {
+      continue;
+    }
+    visited.add(realCurr);
 
     const lower = relPath.toLowerCase();
     const isText = Array.from(TEXT_EXTENSIONS).some((ext) => lower.endsWith(ext));
     let textContent: string | undefined;
     if (isText) {
-      textContent = readFileSync(curr, 'utf8');
-      if (curr === absEntry) {
+      textContent = readFileSync(realCurr, 'utf8');
+      if (realCurr === realEntry) {
         entrySource = textContent;
       }
       files.push({ path: relPath, content: textContent, encoding: 'utf8' });
     } else {
-      const bin = readFileSync(curr);
+      const bin = readFileSync(realCurr);
       files.push({ path: relPath, content: bin.toString('base64'), encoding: 'base64' });
     }
 
     if (textContent !== undefined && lower.endsWith('.scad')) {
       for (const dep of extractDependencies(textContent)) {
-        const candidate = resolve(dirname(curr), dep.path);
-        const relCand = relative(rootDir, candidate).replace(/\\/g, '/');
-        if (
-          !relCand.startsWith('..') &&
-          !isAbsolute(relCand) &&
-          existsSync(candidate) &&
-          statSync(candidate).isFile()
-        ) {
-          queue.push(candidate);
+        const candidates = [resolve(dirname(realCurr), dep.path), resolve(realRoot, dep.path)];
+        for (const candidate of candidates) {
+          if (
+            existsSync(candidate) &&
+            statSync(candidate).isFile() &&
+            isWithinRealRoot(realRoot, candidate)
+          ) {
+            queue.push(candidate);
+            break;
+          }
         }
       }
     }
   }
 
   return {
-    entryFile: relative(rootDir, absEntry).replace(/\\/g, '/'),
+    absEntry: realEntry,
+    entryFile: relative(realRoot, realEntry).replace(/\\/g, '/'),
     sourceCode: entrySource,
     files,
   };
@@ -198,10 +280,12 @@ async function runOpenScad(
   const initFailure = new Promise<never>((_, reject) => {
     rejectInit = reject;
   });
+  initFailure.catch(() => {});
 
   const instancePromise = openscadFactory({
     noInitialRun: true,
-    locateFile: (p: string) => (p.endsWith('.wasm') ? cachedWasmPath : resolve(dirname(cachedJsPath), p)),
+    locateFile: (p: string) =>
+      p.endsWith('.wasm') ? cachedWasmPath : resolve(dirname(cachedJsPath), p),
     instantiateWasm: (imports, successCallback) => {
       WebAssembly.instantiate(wasmModule, imports)
         .then((inst) => successCallback(inst, wasmModule))
@@ -256,9 +340,33 @@ async function runOpenScad(
   }
 }
 
+function sanitizeOverrides(
+  raw: unknown
+): Record<string, number | boolean | string | number[]> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {};
+  }
+  const clean: Record<string, number | boolean | string | number[]> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!VALID_DEFINE_KEY.test(k)) {
+      continue;
+    }
+    if (
+      typeof v === 'number' ||
+      typeof v === 'boolean' ||
+      typeof v === 'string' ||
+      (Array.isArray(v) && v.every((item) => typeof item === 'number'))
+    ) {
+      clean[k] = v as number | boolean | string | number[];
+    }
+  }
+  return clean;
+}
+
 async function evaluateScad(params: {
   code?: string;
   filePath?: string;
+  projectId?: string;
   displayName?: string;
   backend?: RenderBackend;
   overrides?: Record<string, number | boolean | string | number[]>;
@@ -273,124 +381,166 @@ async function evaluateScad(params: {
   let displayName = params.displayName || 'model.scad';
   let sourceCode = params.code ?? '';
   let files: WorkspaceFilePayload[] = [];
+  let projectId: string | undefined = params.projectId;
 
-  if (params.filePath) {
-    const bundle = collectLocalFileBundle(params.filePath);
-    entryFile = bundle.entryFile;
-    sourceCode = bundle.sourceCode;
-    files = bundle.files;
-    displayName = params.displayName || entryFile;
-  } else {
-    files = [{ path: entryFile, content: sourceCode, encoding: 'utf8' }];
-  }
+  try {
+    const resolvedFilePath =
+      params.filePath ?? (projectId ? authorizedProjects.get(projectId) : undefined);
 
-  const parameters = parseCustomizerParameters(sourceCode);
-  const baseArgs = [`--backend=${backend}`];
-  for (const [k, v] of Object.entries(overrides)) {
-    baseArgs.push('-D', `${k}=${formatOpenScadValue(v)}`);
-  }
+    if (projectId && !resolvedFilePath) {
+      throw new Error(`Unknown or expired projectId: "${projectId}"`);
+    }
 
-  const fmt = params.exportFormat ?? 'off';
-  const flagMap = { off: 'off', stl: 'binstl', '3mf': '3mf', svg: 'svg' } as const;
-  let result = await runOpenScad(
-    files,
-    entryFile,
-    [...baseArgs, `--export-format=${flagMap[fmt]}`],
-    `/out/model.${fmt}`
-  );
-  let mode: '3d' | '2d' = fmt === 'svg' ? '2d' : '3d';
-  let actualFormat: 'off' | 'stl' | '3mf' | 'svg' = fmt;
+    if (resolvedFilePath) {
+      const bundle = collectLocalFileBundle(resolvedFilePath);
+      entryFile = bundle.entryFile;
+      sourceCode = bundle.sourceCode;
+      files = bundle.files;
+      displayName = params.displayName || entryFile;
+      projectId = registerAuthorizedProject(bundle.absEntry);
+    } else {
+      files = [{ path: entryFile, content: sourceCode, encoding: 'utf8' }];
+    }
 
-  if (
-    !result.ok &&
-    !params.exportFormat &&
-    result.rawOutput.some((l) => /not a 3D object/i.test(l))
-  ) {
-    result = await runOpenScad(
+    const parameters = parseCustomizerParameters(sourceCode);
+    const baseArgs = [`--backend=${backend}`];
+    for (const [k, v] of Object.entries(overrides)) {
+      if (VALID_DEFINE_KEY.test(k)) {
+        baseArgs.push('-D', `${k}=${formatOpenScadValue(v)}`);
+      }
+    }
+
+    const fmt = params.exportFormat ?? 'off';
+    const flagMap = { off: 'off', stl: 'binstl', '3mf': '3mf', svg: 'svg' } as const;
+    let result = await runOpenScad(
       files,
       entryFile,
-      [...baseArgs, '--export-format=svg'],
-      '/out/model.svg'
+      [...baseArgs, `--export-format=${flagMap[fmt]}`],
+      `/out/model.${fmt}`
     );
-    mode = '2d';
-    actualFormat = 'svg';
-  }
+    let mode: '3d' | '2d' = fmt === 'svg' ? '2d' : '3d';
+    let actualFormat: 'off' | 'stl' | '3mf' | 'svg' = fmt;
 
-  const durationMs = Math.round(performance.now() - start);
-  if (!result.ok || !result.data) {
-    const errText =
-      result.logs.find((l) => l.severity === 'error')?.message ||
-      'OpenSCAD failed to produce geometry.';
+    if (
+      !result.ok &&
+      !params.exportFormat &&
+      result.rawOutput.some((l) => /not a 3D object/i.test(l))
+    ) {
+      result = await runOpenScad(
+        files,
+        entryFile,
+        [...baseArgs, '--export-format=svg'],
+        '/out/model.svg'
+      );
+      mode = '2d';
+      actualFormat = 'svg';
+    }
+
+    const durationMs = Math.round(performance.now() - start);
+    if (!result.ok || !result.data) {
+      const errText =
+        result.logs.find((l) => l.severity === 'error')?.message ||
+        'OpenSCAD failed to produce geometry.';
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `OpenSCAD render failed (${durationMs} ms): ${errText}` }],
+        structuredContent: {
+          ok: false,
+          error: errText,
+          displayName,
+          sourceCode,
+          projectId,
+          parameters,
+          overrides,
+          logs: result.logs,
+          durationMs,
+        },
+      };
+    }
+
+    let summary = `Rendered ${displayName} (${mode.toUpperCase()} ${actualFormat.toUpperCase()}) in ${durationMs} ms.`;
+    let bounds: ReturnType<typeof parseOffMesh>['bounds'] | undefined;
+    let triangleCount: number | undefined;
+    let dataText: string | undefined;
+    let dataBase64: string | undefined;
+    let deferredMeshId: string | undefined;
+
+    if (actualFormat === 'off') {
+      const offStr = Buffer.from(result.data).toString('utf8');
+      const mesh = parseOffMesh(offStr);
+      bounds = mesh.bounds;
+      triangleCount = mesh.triangleCount;
+      const [sx, sy, sz] = mesh.bounds.size;
+      summary =
+        `Rendered ${displayName} in ${durationMs} ms — ` +
+        `${sx.toFixed(1)} × ${sy.toFixed(1)} × ${sz.toFixed(1)} mm, ` +
+        `${mesh.triangleCount.toLocaleString()} triangles.`;
+      if (!params.omitLargeMesh || result.data.byteLength <= MAX_INLINE_MESH_BYTES) {
+        dataText = offStr;
+      } else {
+        deferredMeshId = cacheDeferredAsset({ mode: '3d', format: 'off', dataText: offStr });
+      }
+    } else if (actualFormat === 'svg') {
+      const svgStr = Buffer.from(result.data).toString('utf8');
+      if (!params.omitLargeMesh || result.data.byteLength <= MAX_INLINE_MESH_BYTES) {
+        dataText = svgStr;
+      } else {
+        deferredMeshId = cacheDeferredAsset({ mode: '2d', format: 'svg', dataText: svgStr });
+      }
+    } else {
+      dataBase64 = Buffer.from(result.data).toString('base64');
+    }
+
+    const warnCount = result.logs.filter((l) => l.severity === 'warning').length;
+    if (warnCount > 0) {
+      summary += ` (${warnCount} warning${warnCount === 1 ? '' : 's'})`;
+    }
+
+    return {
+      isError: false,
+      content: [{ type: 'text', text: summary }],
+      structuredContent: {
+        ok: true,
+        mode,
+        format: actualFormat,
+        displayName,
+        sourceCode,
+        projectId,
+        parameters,
+        overrides,
+        bounds,
+        triangleCount,
+        logs: result.logs,
+        durationMs,
+        dataText,
+        dataBase64,
+        meshDeferred: (actualFormat === 'off' || actualFormat === 'svg') && dataText === undefined,
+        deferredMeshId,
+      },
+    };
+  } catch (err) {
+    const durationMs = Math.round(performance.now() - start);
+    const errText = err instanceof Error ? err.message : String(err);
     return {
       isError: true,
-      content: [{ type: 'text', text: `OpenSCAD render failed (${durationMs} ms): ${errText}` }],
+      content: [{ type: 'text', text: `OpenSCAD render error (${durationMs} ms): ${errText}` }],
       structuredContent: {
         ok: false,
         error: errText,
         displayName,
         sourceCode,
-        parameters,
-        logs: result.logs,
+        projectId,
+        parameters: [],
+        overrides,
+        logs: [{ severity: 'error' as const, message: errText }],
         durationMs,
       },
     };
   }
-
-  let summary = `Rendered ${displayName} (${mode.toUpperCase()} ${actualFormat.toUpperCase()}) in ${durationMs} ms.`;
-  let bounds: ReturnType<typeof parseOffMesh>['bounds'] | undefined;
-  let triangleCount: number | undefined;
-  let dataText: string | undefined;
-  let dataBase64: string | undefined;
-
-  if (actualFormat === 'off') {
-    const offStr = Buffer.from(result.data).toString('utf8');
-    const mesh = parseOffMesh(offStr);
-    bounds = mesh.bounds;
-    triangleCount = mesh.triangleCount;
-    const [sx, sy, sz] = mesh.bounds.size;
-    summary =
-      `Rendered ${displayName} in ${durationMs} ms — ` +
-      `${sx.toFixed(1)} × ${sy.toFixed(1)} × ${sz.toFixed(1)} mm, ` +
-      `${mesh.triangleCount.toLocaleString()} triangles.`;
-    if (!params.omitLargeMesh || result.data.byteLength <= MAX_INLINE_MESH_BYTES) {
-      dataText = offStr;
-    }
-  } else if (actualFormat === 'svg') {
-    dataText = Buffer.from(result.data).toString('utf8');
-  } else {
-    dataBase64 = Buffer.from(result.data).toString('base64');
-  }
-
-  const warnCount = result.logs.filter((l) => l.severity === 'warning').length;
-  if (warnCount > 0) {
-    summary += ` (${warnCount} warning${warnCount === 1 ? '' : 's'})`;
-  }
-
-  return {
-    isError: false,
-    content: [{ type: 'text', text: summary }],
-    structuredContent: {
-      ok: true,
-      mode,
-      format: actualFormat,
-      displayName,
-      sourceCode,
-      parameters,
-      overrides,
-      bounds,
-      triangleCount,
-      logs: result.logs,
-      durationMs,
-      dataText,
-      dataBase64,
-      meshDeferred: actualFormat === 'off' && dataText === undefined,
-    },
-  };
 }
 
 function getViewerHtml(): string {
-  const htmlPath = join(dirname(new URL(import.meta.url).pathname), 'viewer.html');
-  return readFileSync(htmlPath, 'utf8');
+  return readFileSync(join(getServerDir(), 'viewer.html'), 'utf8');
 }
 
 const TOOLS = [
@@ -478,11 +628,12 @@ const TOOLS = [
       type: 'object',
       properties: {
         code: { type: 'string' },
-        filePath: { type: 'string' },
+        projectId: { type: 'string' },
         displayName: { type: 'string' },
         backend: { type: 'string', enum: ['manifold', 'cgal'] },
         overrides: { type: 'object' },
         exportFormat: { type: 'string', enum: ['off', 'stl', '3mf', 'svg'] },
+        deferredMeshId: { type: 'string' },
       },
     },
     _meta: {
@@ -497,10 +648,19 @@ function sendJsonRpc(msg: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(msg)}\n`);
 }
 
+let renderMutex: Promise<void> = Promise.resolve();
+function withRenderLock<T>(fn: () => Promise<T>): Promise<T> {
+  const next = renderMutex.then(fn, fn);
+  renderMutex = next.then(
+    () => {},
+    () => {}
+  );
+  return next;
+}
+
 async function handleRequest(req: JsonRpcRequest): Promise<void> {
   const { id, method, params } = req;
 
-  // Notifications have no id and expect no response
   if (id === undefined || id === null) {
     return;
   }
@@ -547,6 +707,14 @@ async function handleRequest(req: JsonRpcRequest): Promise<void> {
                 name: 'OpenSCAD Interactive 3D/2D Viewer',
                 description: 'WebGL2 CAD 3D and 2D SVG viewer for OpenSCAD models.',
                 mimeType: 'text/html;profile=mcp-app',
+                _meta: {
+                  ui: {
+                    csp: {
+                      connectDomains: [],
+                      resourceDomains: [],
+                    },
+                  },
+                },
               },
             ],
           },
@@ -573,6 +741,14 @@ async function handleRequest(req: JsonRpcRequest): Promise<void> {
                 uri: VIEWER_RESOURCE_URI,
                 mimeType: 'text/html;profile=mcp-app',
                 text: getViewerHtml(),
+                _meta: {
+                  ui: {
+                    csp: {
+                      connectDomains: [],
+                      resourceDomains: [],
+                    },
+                  },
+                },
               },
             ],
           },
@@ -599,25 +775,66 @@ async function handleRequest(req: JsonRpcRequest): Promise<void> {
           return;
         }
 
-        if (toolName === 'preview_openscad' || toolName === 'render_scad') {
-          const evalResult = await evaluateScad({
-            code: typeof args.code === 'string' ? args.code : undefined,
-            filePath: typeof args.filePath === 'string' ? args.filePath : undefined,
-            displayName: typeof args.displayName === 'string' ? args.displayName : undefined,
-            backend: args.backend === 'cgal' ? 'cgal' : 'manifold',
-            overrides:
-              typeof args.overrides === 'object' && args.overrides !== null
-                ? (args.overrides as Record<string, number | boolean | string | number[]>)
-                : undefined,
-            exportFormat:
-              args.exportFormat === 'stl' ||
-              args.exportFormat === 'off' ||
-              args.exportFormat === '3mf' ||
-              args.exportFormat === 'svg'
-                ? args.exportFormat
-                : undefined,
-            omitLargeMesh: toolName === 'preview_openscad',
+        if (toolName === 'render_scad' && typeof args.deferredMeshId === 'string') {
+          const cached = deferredMeshCache.get(args.deferredMeshId);
+          if (cached) {
+            sendJsonRpc({
+              jsonrpc: '2.0',
+              id,
+              result: {
+                isError: false,
+                content: [{ type: 'text', text: 'Loaded cached geometry.' }],
+                structuredContent: {
+                  ok: true,
+                  mode: cached.mode,
+                  format: cached.format,
+                  dataText: cached.dataText,
+                },
+              },
+            });
+            return;
+          }
+          sendJsonRpc({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              isError: true,
+              content: [{ type: 'text', text: 'Deferred mesh expired; re-render required.' }],
+              structuredContent: {
+                ok: false,
+                error: 'Deferred mesh expired',
+              },
+            },
           });
+          return;
+        }
+
+        if (toolName === 'preview_openscad' || toolName === 'render_scad') {
+          const evalResult = await withRenderLock(() =>
+            evaluateScad({
+              code: typeof args.code === 'string' ? args.code : undefined,
+              // Only model-facing preview_openscad may supply a raw filePath; iframe render_scad uses opaque projectId
+              filePath:
+                toolName === 'preview_openscad' && typeof args.filePath === 'string'
+                  ? args.filePath
+                  : undefined,
+              projectId:
+                toolName === 'render_scad' && typeof args.projectId === 'string'
+                  ? args.projectId
+                  : undefined,
+              displayName: typeof args.displayName === 'string' ? args.displayName : undefined,
+              backend: args.backend === 'cgal' ? 'cgal' : 'manifold',
+              overrides: sanitizeOverrides(args.overrides),
+              exportFormat:
+                args.exportFormat === 'stl' ||
+                args.exportFormat === 'off' ||
+                args.exportFormat === '3mf' ||
+                args.exportFormat === 'svg'
+                  ? args.exportFormat
+                  : undefined,
+              omitLargeMesh: toolName === 'preview_openscad',
+            })
+          );
           sendJsonRpc({ jsonrpc: '2.0', id, result: evalResult });
           return;
         }
@@ -660,4 +877,7 @@ rl.on('line', (line) => {
   } catch {
     // Ignore malformed stdin lines
   }
+});
+rl.on('close', () => {
+  void renderMutex.finally(() => process.exit(0));
 });

@@ -137,6 +137,7 @@ async function runOpenScadInvocation(
   const wasmInitFailure = new Promise<never>((_, reject) => {
     rejectWasmInit = reject;
   });
+  wasmInitFailure.catch(() => {});
 
   const instancePromise = openscadFactory({
     noInitialRun: true,
