@@ -72,13 +72,13 @@ function triggerBrowserDownload(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function base64ToUint8Array(base64: string): Uint8Array {
+function base64ToArrayBuffer(base64: string): ArrayBuffer {
   const bin = atob(base64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) {
     bytes[i] = bin.charCodeAt(i);
   }
-  return bytes;
+  return bytes.buffer;
 }
 
 // DOM Elements
@@ -568,7 +568,7 @@ async function triggerExport(format: ExportFormat): Promise<void> {
           ? await viewer2d.capturePngBase64()
           : renderer3d.capturePngBase64();
       triggerBrowserDownload(
-        new Blob([base64ToUint8Array(b64)], { type: 'image/png' }),
+        new Blob([base64ToArrayBuffer(b64)], { type: 'image/png' }),
         `${baseName}.png`
       );
     } catch (err) {
@@ -597,7 +597,7 @@ async function triggerExport(format: ExportFormat): Promise<void> {
       svg: 'image/svg+xml',
     };
     const blob = sc.dataBase64
-      ? new Blob([base64ToUint8Array(sc.dataBase64)], { type: mimeMap[format] })
+      ? new Blob([base64ToArrayBuffer(sc.dataBase64)], { type: mimeMap[format] })
       : new Blob([sc.dataText ?? ''], { type: mimeMap[format] });
     triggerBrowserDownload(blob, `${baseName}.${format}`);
   } catch (err) {
@@ -652,7 +652,7 @@ async function loadAntigravityFile(name: string, resourceUri: string): Promise<v
     if (first?.text !== undefined) {
       currentSourceCode = first.text;
     } else if (first?.blob) {
-      currentSourceCode = new TextDecoder('utf-8').decode(base64ToUint8Array(first.blob));
+      currentSourceCode = new TextDecoder('utf-8').decode(base64ToArrayBuffer(first.blob));
     } else {
       throw new Error('File content was empty.');
     }
