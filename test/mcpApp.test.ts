@@ -63,10 +63,10 @@ test('antigravity-plugin manifest, mcp_config, logo, and skill conform to Antigr
   assert.ok(existsSync(join(PLUGIN_DIR, manifest.logo)));
 
   const mcpCfg = JSON.parse(readFileSync(join(PLUGIN_DIR, 'mcp_config.json'), 'utf8'));
-  assert.equal(mcpCfg.mcpServers.openscad.command, 'node');
+  assert.equal(mcpCfg.mcpServers.openscad.command, '/bin/sh');
   assert.ok(
     mcpCfg.mcpServers.openscad.args.some((a: string) =>
-      a.includes('${PLUGIN_ROOT}/scripts/mcp-server.mjs')
+      a.includes('${PLUGIN_ROOT}/scripts/run-mcp-server.sh')
     )
   );
 
@@ -76,14 +76,17 @@ test('antigravity-plugin manifest, mcp_config, logo, and skill conform to Antigr
   assert.match(skillText, /^---\s*\nname:\s*openscad-preview\b/);
 });
 
-test('build-plugin builds valid mcp-server.mjs and CSP-hardened viewer.html under 10 MiB and passes MCP handshake', async () => {
+test('build-plugin builds valid mcp-server.mjs, run-mcp-server.sh, and viewer.html under 10 MiB and passes MCP handshake', async () => {
   execFileSync('node', [join(ROOT, 'scripts/build-plugin.mjs')], { cwd: ROOT, stdio: 'pipe' });
 
   const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
+  const launcherPath = join(PLUGIN_DIR, 'scripts/run-mcp-server.sh');
   const viewerPath = join(PLUGIN_DIR, 'scripts/viewer.html');
   assert.ok(existsSync(serverPath));
+  assert.ok(existsSync(launcherPath));
   assert.ok(existsSync(viewerPath));
   execFileSync('node', ['--check', serverPath]);
+  execFileSync('/bin/sh', ['-n', launcherPath]);
 
   const htmlText = readFileSync(viewerPath, 'utf8');
   const htmlBytes = Buffer.byteLength(htmlText, 'utf8');
