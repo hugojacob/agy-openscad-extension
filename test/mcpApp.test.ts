@@ -156,6 +156,35 @@ test('build-plugin builds valid mcp-server.mjs, run-mcp-server.sh, and viewer.ht
   assert.equal(rMiss.structuredContent.ok, false);
 });
 
+test('mcp-server returns friendly empty state when preview_openscad is launched manually with {}', async () => {
+  const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
+  const responses = await sendMcpRequests(serverPath, [
+    {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26', capabilities: {} },
+    },
+    {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'preview_openscad', arguments: {} },
+    },
+  ]);
+
+  const emptyRes = responses.find((r) => r.id === 2)?.result as {
+    isError: boolean;
+    content: Array<{ type: string; text: string }>;
+    structuredContent: { ok: boolean; empty?: boolean; previewHtmlPath?: string };
+  };
+  assert.equal(emptyRes.isError, false);
+  assert.equal(emptyRes.structuredContent.ok, true);
+  assert.equal(emptyRes.structuredContent.empty, true);
+  assert.equal(emptyRes.structuredContent.previewHtmlPath, undefined);
+  assert.ok(emptyRes.content[0].text.includes('No OpenSCAD file selected'));
+});
+
 test('mcp-server live WASM tools/call renders 3D with -D overrides, multi-file include, text() with Fontconfig, 2D SVG fallback, STL export, and errors', async (t) => {
   const hasWasm =
     existsSync(join(PLUGIN_DIR, 'wasm/openscad.js')) &&

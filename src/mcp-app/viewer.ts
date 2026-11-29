@@ -21,6 +21,7 @@ interface JsonRpcMessage {
 
 interface RenderPayload {
   ok?: boolean;
+  empty?: boolean;
   error?: string;
   mode?: '3d' | '2d';
   format?: 'off' | 'svg' | 'stl' | '3mf';
@@ -440,6 +441,16 @@ function applyRenderResult(
 
   renderConsoleLogs(payload.logs ?? [], payload.error);
 
+  if (payload.empty) {
+    hudFile.textContent = 'OpenSCAD Preview';
+    hudStats.textContent = 'No file selected';
+    showEmptyState(
+      'No OpenSCAD Model Selected',
+      'Open a .scad file in the workspace or ask the agent to preview a .scad file or code snippet.'
+    );
+    return;
+  }
+
   if (!payload.ok) {
     hudStats.textContent = `Error (${Math.round(payload.durationMs ?? 0)} ms)`;
     showEmptyState('Render Failed', payload.error || 'OpenSCAD render failed.');
@@ -838,7 +849,7 @@ if (preloadedPayload && typeof preloadedPayload.ok === 'boolean') {
   void (async () => {
     try {
       const initResult = await rpcRequest('ui/initialize', {
-        appInfo: { name: 'openscad-preview', version: '0.1.4' },
+        appInfo: { name: 'openscad-preview', version: '0.1.5' },
         appCapabilities: { availableDisplayModes: ['inline', 'fullscreen'] },
         protocolVersion: '2026-01-26',
       });
