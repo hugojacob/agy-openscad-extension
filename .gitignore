@@ -2,6 +2,7 @@ node_modules/
 dist/
 antigravity-plugin/wasm/
 antigravity-plugin/scripts/
+antigravity-plugin/fonts/
 *.vsix
 .vscode-test/
 coverage/

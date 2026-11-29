@@ -88,7 +88,6 @@ test('build-plugin builds valid mcp-server.mjs and CSP-hardened viewer.html unde
   const htmlText = readFileSync(viewerPath, 'utf8');
   const htmlBytes = Buffer.byteLength(htmlText, 'utf8');
   assert.ok(htmlBytes > 1000 && htmlBytes < 10 * 1024 * 1024, `viewer.html size=${htmlBytes}`);
-  assert.ok(htmlText.includes('Content-Security-Policy'));
 
   const responses = await sendMcpRequests(serverPath, [
     { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } },
@@ -138,11 +137,12 @@ test('build-plugin builds valid mcp-server.mjs and CSP-hardened viewer.html unde
 
   const contents = (
     responses.find((r) => r.id === 4)?.result as {
-      contents: Array<{ uri: string; mimeType: string; text: string }>;
+      contents: Array<{ uri: string; mimeType: string; text: string; _meta?: { ui?: { csp?: unknown } } }>;
     }
   ).contents;
   assert.equal(contents[0].mimeType, 'text/html;profile=mcp-app');
   assert.ok(contents[0].text.includes('<!DOCTYPE html>'));
+  assert.ok(contents[0]._meta?.ui?.csp);
 
   // 6: deferredMeshId cache miss returns clean isError: true
   const rMiss = responses.find((r) => r.id === 6)?.result as {
@@ -153,7 +153,7 @@ test('build-plugin builds valid mcp-server.mjs and CSP-hardened viewer.html unde
   assert.equal(rMiss.structuredContent.ok, false);
 });
 
-test('mcp-server live WASM tools/call renders 3D with -D overrides, multi-file include, 2D SVG fallback, STL export, and errors', async (t) => {
+test('mcp-server live WASM tools/call renders 3D with -D overrides, multi-file include, text() with Fontconfig, 2D SVG fallback, STL export, and errors', async (t) => {
   const hasWasm =
     existsSync(join(PLUGIN_DIR, 'wasm/openscad.js')) &&
     existsSync(join(PLUGIN_DIR, 'wasm/openscad.wasm'));
@@ -229,6 +229,18 @@ test('mcp-server live WASM tools/call renders 3D with -D overrides, multi-file i
           },
         },
       },
+      {
+        jsonrpc: '2.0',
+        id: 15,
+        method: 'tools/call',
+        params: {
+          name: 'preview_openscad',
+          arguments: {
+            code: 'linear_extrude(5) text("HI", size = 10);',
+            displayName: 'text.scad',
+          },
+        },
+      },
     ]);
 
     const r3d = responses.find((r) => r.id === 10)?.result as {
@@ -281,6 +293,19 @@ test('mcp-server live WASM tools/call renders 3D with -D overrides, multi-file i
     };
     assert.equal(rErr.isError, true);
     assert.equal(rErr.structuredContent.ok, false);
+
+    const rText = responses.find((r) => r.id === 15)?.result as {
+      isError: boolean;
+      structuredContent: {
+        ok: boolean;
+        bounds: { size: [number, number, number] };
+        triangleCount: number;
+      };
+    };
+    assert.equal(rText.isError, false);
+    assert.equal(rText.structuredContent.ok, true);
+    assert.ok(rText.structuredContent.triangleCount > 20, 'text() should produce 3D glyph geometry');
+    assert.ok(Math.abs(rText.structuredContent.bounds.size[2] - 5) < 0.01);
   } finally {
     rmSync(tmpProj, { recursive: true, force: true });
   }

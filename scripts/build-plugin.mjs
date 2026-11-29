@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { createHash } from 'node:crypto';
 import {
   chmodSync,
   copyFileSync,
@@ -110,21 +109,11 @@ async function buildBundles() {
 
   const stylesCss = readFileSync(join(ROOT, 'src/webview/styles.css'), 'utf8');
   const safeViewerJs = viewerJs.replace(/<\/script>/gi, '<\\/script>');
-  const scriptSha256 = createHash('sha256').update(safeViewerJs, 'utf8').digest('base64');
-  const csp = [
-    `default-src 'none'`,
-    `script-src 'sha256-${scriptSha256}'`,
-    `style-src 'unsafe-inline'`,
-    `img-src data: blob:`,
-    `object-src 'none'`,
-    `connect-src 'none'`,
-  ].join('; ');
 
   const viewerHtml = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta http-equiv="Content-Security-Policy" content="${csp}" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>OpenSCAD 3D Preview</title>
   <style>${stylesCss}</style>
@@ -231,6 +220,27 @@ async function buildBundles() {
     copyFileSync(join(wasmSrcDir, 'openscad.wasm'), join(WASM_DST, 'openscad.wasm'));
     writeFileSync(join(WASM_DST, 'package.json'), '{"type":"module"}\n');
     console.log('[build-plugin] Copied dist/wasm/* -> antigravity-plugin/wasm/');
+  }
+
+  // Bundle lightweight DejaVu TTF fonts so OpenSCAD text() works out of the box in WASM
+  const fontsDst = join(PLUGIN_DIR, 'fonts');
+  const systemFontCandidates = [
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf',
+  ];
+  let copiedFonts = 0;
+  for (const fontSrc of systemFontCandidates) {
+    if (existsSync(fontSrc)) {
+      mkdirSync(fontsDst, { recursive: true });
+      const base = fontSrc.slice(fontSrc.lastIndexOf('/') + 1);
+      copyFileSync(fontSrc, join(fontsDst, base));
+      copiedFonts++;
+    }
+  }
+  if (copiedFonts > 0) {
+    console.log(`[build-plugin] Bundled ${copiedFonts} DejaVu TTF fonts -> antigravity-plugin/fonts/`);
   }
 
   const htmlKb = (Buffer.byteLength(viewerHtml, 'utf8') / 1024).toFixed(1);

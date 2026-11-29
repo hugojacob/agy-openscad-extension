@@ -472,11 +472,13 @@ function applyRenderResult(
       const mesh = parseOffMesh(payload.dataText);
       currentBounds = mesh.bounds;
       currentTriangleCount = mesh.triangleCount;
+      renderer3d.resize();
       renderer3d.setMesh(mesh, preserveCamera);
       const [sx, sy, sz] = mesh.bounds.size;
       hudStats.textContent =
         `${sx.toFixed(1)} × ${sy.toFixed(1)} × ${sz.toFixed(1)} mm · ` +
         `${mesh.triangleCount.toLocaleString()} tris · ${Math.round(payload.durationMs ?? 0)} ms`;
+      rpcNotify('ui/notifications/size-changed', { height: 520 });
     } catch (err) {
       showEmptyState('Mesh Parse Error', err instanceof Error ? err.message : String(err));
     }
@@ -789,7 +791,11 @@ window.addEventListener('message', (event: MessageEvent<JsonRpcMessage>) => {
       void loadAntigravityFile(file.name || 'model.scad', file.resourceUri);
     }
   } else if (msg.method === 'ui/notifications/tool-result') {
-    const sc = (msg.params?.structuredContent ?? msg.params) as RenderPayload | undefined;
+    const rawParams = msg.params as Record<string, unknown> | undefined;
+    const nestedResult = rawParams?.result as Record<string, unknown> | undefined;
+    const sc = (rawParams?.structuredContent ??
+      nestedResult?.structuredContent ??
+      rawParams) as RenderPayload | undefined;
     if (sc && typeof sc.ok === 'boolean') {
       renderGeneration++;
       applyRenderResult(sc, false, true);
@@ -810,7 +816,7 @@ void (async () => {
   try {
     const initResult = await rpcRequest('ui/initialize', {
       appInfo: { name: 'openscad-preview', version: '0.1.0' },
-      appCapabilities: {},
+      appCapabilities: { availableDisplayModes: ['inline', 'fullscreen'] },
       protocolVersion: '2026-01-26',
     });
     const hostCaps = (initResult.hostCapabilities ?? {}) as Record<string, unknown>;
@@ -820,6 +826,7 @@ void (async () => {
     const hostCtx = (initResult.hostContext ?? {}) as Record<string, unknown>;
     applyHostContext(hostCtx);
     rpcNotify('ui/notifications/initialized', {});
+    rpcNotify('ui/notifications/size-changed', { height: 520 });
   } catch {
     // Allow standalone browser preview without MCP host
   }

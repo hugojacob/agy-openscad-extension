@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -33,6 +33,7 @@ interface EmscriptenFS {
 
 interface OpenScadModuleInstance {
   FS: EmscriptenFS;
+  ENV: Record<string, string>;
   callMain(args: string[]): number | void;
 }
 
@@ -52,6 +53,92 @@ let compiledWasmModule: WebAssembly.Module | null = null;
 let cachedWasmPath = '';
 let cachedJsPath = '';
 let loadPromise: Promise<void> | null = null;
+let cachedFonts: Array<{ name: string; bytes: Uint8Array }> | null = null;
+
+const FONTS_CONF_XML = `<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+<fontconfig>
+  <dir>/fonts</dir>
+  <cachedir>/tmp/fc-cache</cachedir>
+  <alias>
+    <family>sans-serif</family>
+    <prefer><family>DejaVu Sans</family><family>Arial</family><family>Helvetica</family></prefer>
+  </alias>
+  <alias>
+    <family>Liberation Sans</family>
+    <prefer><family>DejaVu Sans</family></prefer>
+  </alias>
+  <alias>
+    <family>Arial</family>
+    <prefer><family>DejaVu Sans</family></prefer>
+  </alias>
+  <alias>
+    <family>Helvetica</family>
+    <prefer><family>DejaVu Sans</family></prefer>
+  </alias>
+  <alias>
+    <family>serif</family>
+    <prefer><family>DejaVu Serif</family></prefer>
+  </alias>
+  <alias>
+    <family>monospace</family>
+    <prefer><family>DejaVu Sans Mono</family></prefer>
+  </alias>
+</fontconfig>
+`;
+
+function loadAvailableFonts(): Array<{ name: string; bytes: Uint8Array }> {
+  if (cachedFonts !== null) {
+    return cachedFonts;
+  }
+  const found: Array<{ name: string; bytes: Uint8Array }> = [];
+  const seen = new Set<string>();
+
+  const candidateDirs = [
+    join(getPluginRoot(), 'fonts'),
+    '/usr/share/fonts/truetype/dejavu',
+    '/usr/share/fonts/truetype/liberation',
+    '/System/Library/Fonts/Supplemental',
+    '/Library/Fonts',
+  ];
+
+  const preferredNames = new Set([
+    'DejaVuSans.ttf',
+    'DejaVuSans-Bold.ttf',
+    'DejaVuSerif.ttf',
+    'DejaVuSansMono.ttf',
+    'LiberationSans-Regular.ttf',
+    'LiberationSans-Bold.ttf',
+    'Arial.ttf',
+    'Arial Bold.ttf',
+  ]);
+
+  for (const dir of candidateDirs) {
+    if (!existsSync(dir)) continue;
+    try {
+      for (const entry of readdirSync(dir)) {
+        const lower = entry.toLowerCase();
+        if (!lower.endsWith('.ttf') && !lower.endsWith('.otf')) continue;
+        // For bundled plugin fonts dir, load all fonts; for OS dirs, load only preferred lightweight fonts
+        const isBundledDir = dir === join(getPluginRoot(), 'fonts');
+        if (!isBundledDir && !preferredNames.has(entry)) continue;
+        if (seen.has(entry)) continue;
+        const full = join(dir, entry);
+        if (!statSync(full).isFile()) continue;
+        seen.add(entry);
+        found.push({ name: entry, bytes: new Uint8Array(readFileSync(full)) });
+      }
+    } catch {
+      // Ignore unreadable font dirs
+    }
+    if (found.length > 0 && dir === join(getPluginRoot(), 'fonts')) {
+      break;
+    }
+  }
+
+  cachedFonts = found;
+  return found;
+}
 
 interface CachedDeferredAsset {
   mode: '3d' | '2d';
@@ -299,6 +386,20 @@ async function runOpenScad(
   const instance = await Promise.race([instancePromise, initFailure]);
   instance.FS.mkdirTree('/work');
   instance.FS.mkdirTree('/out');
+
+  // Mount Fontconfig + TTF fonts so OpenSCAD text() renders cleanly in WASM
+  const fonts = loadAvailableFonts();
+  if (fonts.length > 0) {
+    instance.FS.mkdirTree('/fonts');
+    instance.FS.mkdirTree('/tmp/fc-cache');
+    instance.FS.writeFile('/fonts/fonts.conf', FONTS_CONF_XML);
+    for (const font of fonts) {
+      instance.FS.writeFile(`/fonts/${font.name}`, font.bytes);
+    }
+    if (instance.ENV) {
+      instance.ENV.FONTCONFIG_FILE = '/fonts/fonts.conf';
+    }
+  }
 
   for (const file of files) {
     const safeRel = normalizeVirtualPath(file.path);
