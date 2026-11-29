@@ -811,23 +811,47 @@ window.addEventListener('unload', () => {
   renderer3d.dispose();
 });
 
-// Perform MCP Apps UI handshake
-void (async () => {
-  try {
-    const initResult = await rpcRequest('ui/initialize', {
-      appInfo: { name: 'openscad-preview', version: '0.1.0' },
-      appCapabilities: { availableDisplayModes: ['inline', 'fullscreen'] },
-      protocolVersion: '2026-01-26',
-    });
-    const hostCaps = (initResult.hostCapabilities ?? {}) as Record<string, unknown>;
-    canUpdateModelContext = Boolean(hostCaps.updateModelContext);
-    btnAttach.classList.toggle('hidden', !canUpdateModelContext);
+// Support standalone HTML preview mode (generated for non-UI / CLI clients)
+const preloadedPayload = (
+  window as unknown as { __OPENSCAD_PRELOADED_PAYLOAD__?: RenderPayload }
+).__OPENSCAD_PRELOADED_PAYLOAD__;
 
-    const hostCtx = (initResult.hostContext ?? {}) as Record<string, unknown>;
-    applyHostContext(hostCtx);
-    rpcNotify('ui/notifications/initialized', {});
-    rpcNotify('ui/notifications/size-changed', { height: 520 });
-  } catch {
-    // Allow standalone browser preview without MCP host
+if (preloadedPayload && typeof preloadedPayload.ok === 'boolean') {
+  const prefersLight =
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-color-scheme: light)').matches;
+  applyHostContext({ theme: prefersLight ? 'light' : 'dark' });
+  btnRender.classList.add('hidden');
+  btnAttach.classList.add('hidden');
+  btnCustomizer.classList.add('hidden');
+  // In standalone mode without an MCP server, keep local PNG export and hide server-side STL/3MF/OFF/SVG re-renders
+  for (const opt of Array.from(exportSelect.options)) {
+    if (opt.value && opt.value !== 'png') {
+      opt.hidden = true;
+      opt.disabled = true;
+    }
   }
-})();
+  renderGeneration++;
+  applyRenderResult(preloadedPayload, false, true);
+} else {
+  // Perform MCP Apps UI handshake
+  void (async () => {
+    try {
+      const initResult = await rpcRequest('ui/initialize', {
+        appInfo: { name: 'openscad-preview', version: '0.1.4' },
+        appCapabilities: { availableDisplayModes: ['inline', 'fullscreen'] },
+        protocolVersion: '2026-01-26',
+      });
+      const hostCaps = (initResult.hostCapabilities ?? {}) as Record<string, unknown>;
+      canUpdateModelContext = Boolean(hostCaps.updateModelContext);
+      btnAttach.classList.toggle('hidden', !canUpdateModelContext);
+
+      const hostCtx = (initResult.hostContext ?? {}) as Record<string, unknown>;
+      applyHostContext(hostCtx);
+      rpcNotify('ui/notifications/initialized', {});
+      rpcNotify('ui/notifications/size-changed', { height: 520 });
+    } catch {
+      // Allow standalone browser preview without MCP host
+    }
+  })();
+}

@@ -21,3 +21,8 @@ description: >-
    file using standard OpenSCAD Customizer comments (`/* [Section] */` and
    `// [min:step:max]`) so the interactive Customizer drawer in the preview UI
    automatically exposes sliders and dropdowns.
+5. In non-UI clients such as Antigravity CLI (`agy`) or CLI Remote Control,
+   `preview_openscad` automatically writes a self-contained interactive WebGL2
+   HTML preview file and reports its path as `Standalone interactive preview HTML: <path>`.
+   Share that path with the user (or pass `outputHtmlPath` to save it into an
+   artifact/output directory so they can open it directly in a browser or artifact viewer).

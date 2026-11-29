@@ -248,6 +248,7 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
       <div id="console-body" class="console-body"></div>
     </section>
   </div>
+  <!--OPENSCAD_PRELOAD-->
   <script>${safeViewerJs}</script>
 </body>
 </html>`;
