@@ -22,7 +22,7 @@ import {
 import type { LogEntry, RenderBackend, WorkspaceFilePayload } from '../shared/protocol.ts';
 
 const VIEWER_RESOURCE_URI = 'ui://openscad/viewer.html';
-const SERVER_INFO = { name: 'openscad-preview', version: '0.1.4' };
+const SERVER_INFO = { name: 'openscad-preview', version: '0.1.5' };
 const MAX_INLINE_MESH_BYTES = 750 * 1024; // Stay well under Antigravity's 1 MiB trajectory step limit
 const VALID_DEFINE_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 let clientSupportsUi = false;
@@ -495,6 +495,28 @@ async function evaluateScad(params: {
   let sourceCode = params.code ?? '';
   let files: WorkspaceFilePayload[] = [];
   let projectId: string | undefined = params.projectId;
+
+  if (!params.filePath && !projectId && !sourceCode.trim()) {
+    return {
+      isError: false,
+      content: [
+        {
+          type: 'text',
+          text: 'No OpenSCAD file selected. Open a .scad file in the workspace or ask the agent to preview a .scad file or OpenSCAD code snippet.',
+        },
+      ],
+      structuredContent: {
+        ok: true,
+        empty: true,
+        displayName: 'OpenSCAD Preview',
+        sourceCode: '',
+        parameters: [],
+        overrides: {},
+        logs: [],
+        durationMs: 0,
+      },
+    };
+  }
 
   try {
     const resolvedFilePath =
