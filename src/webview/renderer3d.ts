@@ -231,9 +231,9 @@ export class Renderer3D {
   public refreshThemeColors(): void {
     const computed = getComputedStyle(document.body);
     const bgStr =
-      computed.getPropertyValue('--vscode-editor-background') ||
-      computed.backgroundColor ||
-      '#1e1e1e';
+      (computed.backgroundColor && computed.backgroundColor !== 'rgba(0, 0, 0, 0)'
+        ? computed.backgroundColor
+        : computed.getPropertyValue('--vscode-editor-background')) || '#1e1e1e';
     this.bgColor = parseCssColorToRgb(bgStr);
     const luminance = 0.2126 * this.bgColor[0] + 0.7152 * this.bgColor[1] + 0.0722 * this.bgColor[2];
     this.isLightTheme = luminance > 0.5;

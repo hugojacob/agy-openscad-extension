@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
   copyFileSync,
@@ -109,10 +110,21 @@ async function buildBundles() {
 
   const stylesCss = readFileSync(join(ROOT, 'src/webview/styles.css'), 'utf8');
   const safeViewerJs = viewerJs.replace(/<\/script>/gi, '<\\/script>');
+  const scriptSha256 = createHash('sha256').update(safeViewerJs, 'utf8').digest('base64');
+  const csp = [
+    `default-src 'none'`,
+    `script-src 'sha256-${scriptSha256}'`,
+    `style-src 'unsafe-inline'`,
+    `img-src data: blob:`,
+    `object-src 'none'`,
+    `connect-src 'none'`,
+  ].join('; ');
+
   const viewerHtml = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="${csp}" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>OpenSCAD 3D Preview</title>
   <style>${stylesCss}</style>
@@ -122,6 +134,7 @@ async function buildBundles() {
     <header id="toolbar" class="toolbar">
       <div class="toolbar-group">
         <button id="btn-render" class="btn primary" title="Re-render">&#9654; Render</button>
+        <button id="btn-attach" class="btn hidden" title="Attach model summary & overrides to chat">Attach</button>
       </div>
       <div class="toolbar-sep"></div>
       <div class="toolbar-group">
@@ -144,6 +157,14 @@ async function buildBundles() {
       </div>
       <div class="toolbar-sep"></div>
       <div class="toolbar-group">
+        <select id="export-select" class="select" title="Export rendered model">
+          <option value="">Export...</option>
+          <option value="stl">Export STL</option>
+          <option value="off">Export OFF</option>
+          <option value="3mf">Export 3MF</option>
+          <option value="svg">Export SVG (2D)</option>
+          <option value="png">Export PNG Snapshot</option>
+        </select>
         <button id="btn-customizer" class="btn toggle">Params</button>
         <button id="btn-console" class="btn toggle">Console <span id="console-badge" class="badge hidden">0</span></button>
       </div>
@@ -202,12 +223,13 @@ async function buildBundles() {
 
   writeFileSync(join(SCRIPTS_DIR, 'viewer.html'), viewerHtml);
 
-  // Copy OpenSCAD WASM assets into antigravity-plugin/wasm/ when present
+  // Copy OpenSCAD WASM assets into antigravity-plugin/wasm/ with explicit ESM package.json
   const wasmSrcDir = join(ROOT, 'dist', 'wasm');
   if (existsSync(join(wasmSrcDir, 'openscad.js')) && existsSync(join(wasmSrcDir, 'openscad.wasm'))) {
     mkdirSync(WASM_DST, { recursive: true });
     copyFileSync(join(wasmSrcDir, 'openscad.js'), join(WASM_DST, 'openscad.js'));
     copyFileSync(join(wasmSrcDir, 'openscad.wasm'), join(WASM_DST, 'openscad.wasm'));
+    writeFileSync(join(WASM_DST, 'package.json'), '{"type":"module"}\n');
     console.log('[build-plugin] Copied dist/wasm/* -> antigravity-plugin/wasm/');
   }
 

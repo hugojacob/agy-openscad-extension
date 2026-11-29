@@ -1,6 +1,12 @@
 import { parseOffMesh } from '../shared/offParser.ts';
 import { applyCustomizerValuesToSource } from '../shared/openscadParser.ts';
-import type { CameraPreset, CustomizerParameter, LogEntry } from '../shared/protocol.ts';
+import type {
+  BoundingBox,
+  CameraPreset,
+  CustomizerParameter,
+  ExportFormat,
+  LogEntry,
+} from '../shared/protocol.ts';
 import { Renderer3D, type MeasurementState } from '../webview/renderer3d.ts';
 import { Viewer2D } from '../webview/viewer2d.ts';
 
@@ -20,13 +26,17 @@ interface RenderPayload {
   format?: 'off' | 'svg' | 'stl' | '3mf';
   displayName?: string;
   sourceCode?: string;
+  projectId?: string;
   parameters?: CustomizerParameter[];
   overrides?: Record<string, number | boolean | string | number[]>;
+  bounds?: BoundingBox;
+  triangleCount?: number;
   logs?: LogEntry[];
   durationMs?: number;
   dataText?: string;
   dataBase64?: string;
   meshDeferred?: boolean;
+  deferredMeshId?: string;
 }
 
 // Lightweight MCP Apps (io.modelcontextprotocol/ui) postMessage JSON-RPC 2.0 client
@@ -36,7 +46,10 @@ const pendingRpc = new Map<
   { resolve: (val: Record<string, unknown>) => void; reject: (err: Error) => void }
 >();
 
-function rpcRequest(method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+function rpcRequest(
+  method: string,
+  params: Record<string, unknown> = {}
+): Promise<Record<string, unknown>> {
   const id = ++rpcId;
   return new Promise((resolve, reject) => {
     pendingRpc.set(id, { resolve, reject });
@@ -48,10 +61,31 @@ function rpcNotify(method: string, params: Record<string, unknown> = {}): void {
   window.parent.postMessage({ jsonrpc: '2.0', method, params }, '*');
 }
 
+function triggerBrowserDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function base64ToUint8Array(base64: string): Uint8Array {
+  const bin = atob(base64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes;
+}
+
 // DOM Elements
 const canvas3d = document.getElementById('canvas3d') as HTMLCanvasElement;
 const viewer2dEl = document.getElementById('viewer2d') as HTMLDivElement;
 const btnRender = document.getElementById('btn-render') as HTMLButtonElement;
+const btnAttach = document.getElementById('btn-attach') as HTMLButtonElement;
 const btnFit = document.getElementById('btn-fit') as HTMLButtonElement;
 const btnProj = document.getElementById('btn-proj') as HTMLButtonElement;
 const btnGrid = document.getElementById('btn-grid') as HTMLButtonElement;
@@ -59,6 +93,7 @@ const btnAxes = document.getElementById('btn-axes') as HTMLButtonElement;
 const btnWireframe = document.getElementById('btn-wireframe') as HTMLButtonElement;
 const btnMeasure = document.getElementById('btn-measure') as HTMLButtonElement;
 const btnMeasureClear = document.getElementById('btn-measure-clear') as HTMLButtonElement;
+const exportSelect = document.getElementById('export-select') as HTMLSelectElement;
 const btnCustomizer = document.getElementById('btn-customizer') as HTMLButtonElement;
 const btnConsole = document.getElementById('btn-console') as HTMLButtonElement;
 const consoleBadge = document.getElementById('console-badge') as HTMLSpanElement;
@@ -84,7 +119,13 @@ let currentMode: '3d' | '2d' = '3d';
 let currentSourceCode = '';
 let currentDisplayName = 'model.scad';
 let currentFileUri: string | null = null;
+let currentProjectId: string | null = null;
+let currentBounds: BoundingBox | null = null;
+let currentTriangleCount = 0;
+let currentMeasurement: MeasurementState = { p1: null, p2: null, distance: null };
+let renderGeneration = 0;
 let canWriteFile = false;
+let canUpdateModelContext = false;
 let showGrid = true;
 let showAxes = true;
 let showWireframe = false;
@@ -96,7 +137,60 @@ let customizerDebounce: ReturnType<typeof setTimeout> | undefined;
 const renderer3d = new Renderer3D(canvas3d, handleMeasurementUpdate);
 const viewer2d = new Viewer2D(viewer2dEl);
 
+function applyHostContext(hostCtx: Record<string, unknown>): void {
+  const rootStyle = document.documentElement.style;
+
+  // Apply base theme defaults first, then overlay specific host CSS variables
+  if (hostCtx.theme === 'light') {
+    rootStyle.setProperty('--vscode-editor-background', '#ffffff');
+    rootStyle.setProperty('--vscode-editor-foreground', '#1e293b');
+    rootStyle.setProperty('--vscode-sideBar-background', '#f8fafc');
+    rootStyle.setProperty('--vscode-editorGroupHeader-tabsBackground', '#f1f5f9');
+    rootStyle.setProperty('--vscode-panel-border', '#cbd5e1');
+  } else if (hostCtx.theme === 'dark') {
+    rootStyle.setProperty('--vscode-editor-background', '#1e1e1e');
+    rootStyle.setProperty('--vscode-editor-foreground', '#d4d4d4');
+    rootStyle.setProperty('--vscode-sideBar-background', '#252526');
+    rootStyle.setProperty('--vscode-editorGroupHeader-tabsBackground', '#252526');
+    rootStyle.setProperty('--vscode-panel-border', '#3c3c3c');
+  }
+
+  const styles = hostCtx.styles as { variables?: Record<string, string> } | undefined;
+  const vars = styles?.variables;
+  if (vars && typeof vars === 'object') {
+    for (const [k, v] of Object.entries(vars)) {
+      if (k.startsWith('--') && typeof v === 'string') {
+        rootStyle.setProperty(k, v);
+      }
+    }
+    if (vars['--color-background-primary']) {
+      rootStyle.setProperty('--vscode-editor-background', vars['--color-background-primary']);
+    }
+    if (vars['--color-background-secondary']) {
+      rootStyle.setProperty('--vscode-sideBar-background', vars['--color-background-secondary']);
+      rootStyle.setProperty(
+        '--vscode-editorGroupHeader-tabsBackground',
+        vars['--color-background-secondary']
+      );
+    }
+    if (vars['--color-text-primary']) {
+      rootStyle.setProperty('--vscode-editor-foreground', vars['--color-text-primary']);
+    }
+    if (vars['--color-border-primary']) {
+      rootStyle.setProperty('--vscode-panel-border', vars['--color-border-primary']);
+    }
+  }
+
+  const agyRes = hostCtx['com.google.antigravity/resources'] as { write?: boolean } | undefined;
+  if (agyRes && typeof agyRes.write === 'boolean') {
+    canWriteFile = agyRes.write;
+    btnCustomizerSave.classList.toggle('hidden', !canWriteFile || !currentFileUri);
+  }
+  renderer3d.refreshThemeColors();
+}
+
 function handleMeasurementUpdate(state: MeasurementState): void {
+  currentMeasurement = state;
   if (!measureMode) {
     hudMeasure.classList.add('hidden');
     return;
@@ -197,6 +291,7 @@ function renderCustomizerUI(parameters: CustomizerParameter[]): void {
       labelRow.className = 'param-label-row';
       const label = document.createElement('label');
       label.textContent = param.name;
+      if (param.description) label.title = param.description;
       labelRow.appendChild(label);
       field.appendChild(labelRow);
 
@@ -253,6 +348,7 @@ function renderCustomizerUI(parameters: CustomizerParameter[]): void {
           const input = document.createElement('input');
           input.type = 'number';
           input.className = 'param-input';
+          if (param.step !== undefined && param.step > 0) input.step = String(param.step);
           input.value = String(numVal);
           input.addEventListener('change', () => {
             const v = Number(input.value);
@@ -264,6 +360,27 @@ function renderCustomizerUI(parameters: CustomizerParameter[]): void {
           });
           field.appendChild(input);
         }
+      } else if (param.type === 'vector' && Array.isArray(val)) {
+        const vecRow = document.createElement('div');
+        vecRow.className = 'param-vector-row';
+        const vec = [...val];
+        vec.forEach((v, idx) => {
+          const input = document.createElement('input');
+          input.type = 'number';
+          input.className = 'param-input';
+          input.value = String(v);
+          if (param.step !== undefined && param.step > 0) input.step = String(param.step);
+          input.addEventListener('change', () => {
+            const parsed = Number(input.value);
+            if (!Number.isNaN(parsed)) {
+              vec[idx] = parsed;
+              customizerOverrides[param.name] = [...vec];
+              scheduleRender();
+            }
+          });
+          vecRow.appendChild(input);
+        });
+        field.appendChild(vecRow);
       } else {
         const input = document.createElement('input');
         input.type = 'text';
@@ -283,7 +400,11 @@ function renderCustomizerUI(parameters: CustomizerParameter[]): void {
   }
 }
 
-function applyRenderResult(payload: RenderPayload, preserveCamera: boolean): void {
+function applyRenderResult(
+  payload: RenderPayload,
+  preserveCamera: boolean,
+  isExternalToolResult = false
+): void {
   setSpinner(false);
   if (payload.displayName) {
     currentDisplayName = payload.displayName;
@@ -292,8 +413,25 @@ function applyRenderResult(payload: RenderPayload, preserveCamera: boolean): voi
   if (typeof payload.sourceCode === 'string') {
     currentSourceCode = payload.sourceCode;
   }
+  if (isExternalToolResult) {
+    currentFileUri = null;
+    currentProjectId = payload.projectId ?? null;
+    if (customizerDebounce) {
+      clearTimeout(customizerDebounce);
+      customizerDebounce = undefined;
+    }
+    customizerOverrides = { ...(payload.overrides ?? {}) };
+    customizerSchemaKey = '';
+  } else if (payload.projectId !== undefined) {
+    currentProjectId = payload.projectId;
+  }
+
   if (payload.parameters) {
-    const key = JSON.stringify({ name: currentDisplayName, params: payload.parameters });
+    const key = JSON.stringify({
+      name: currentDisplayName,
+      proj: currentProjectId,
+      params: payload.parameters,
+    });
     if (key !== customizerSchemaKey) {
       customizerSchemaKey = key;
       renderCustomizerUI(payload.parameters);
@@ -308,43 +446,104 @@ function applyRenderResult(payload: RenderPayload, preserveCamera: boolean): voi
     return;
   }
 
-  if (payload.meshDeferred && currentSourceCode) {
-    void requestServerRender(preserveCamera);
+  if (payload.meshDeferred) {
+    void fetchDeferredMesh(payload, preserveCamera);
     return;
   }
 
   hideEmptyState();
   if (payload.mode === '2d' && payload.dataText) {
     currentMode = '2d';
+    currentBounds = null;
+    currentTriangleCount = 0;
     canvas3d.classList.add('hidden');
     viewer2dEl.classList.remove('hidden');
-    viewer2d.setSvg(payload.dataText, preserveCamera);
-    hudStats.textContent = `2D SVG · ${Math.round(payload.durationMs ?? 0)} ms`;
+    try {
+      viewer2d.setSvg(payload.dataText, preserveCamera);
+      hudStats.textContent = `2D SVG · ${Math.round(payload.durationMs ?? 0)} ms`;
+    } catch (err) {
+      showEmptyState('SVG Parse Error', err instanceof Error ? err.message : String(err));
+    }
   } else if (payload.dataText) {
     currentMode = '3d';
     viewer2dEl.classList.add('hidden');
     canvas3d.classList.remove('hidden');
-    const mesh = parseOffMesh(payload.dataText);
-    renderer3d.setMesh(mesh, preserveCamera);
-    const [sx, sy, sz] = mesh.bounds.size;
-    hudStats.textContent =
-      `${sx.toFixed(1)} × ${sy.toFixed(1)} × ${sz.toFixed(1)} mm · ` +
-      `${mesh.triangleCount.toLocaleString()} tris · ${Math.round(payload.durationMs ?? 0)} ms`;
+    try {
+      const mesh = parseOffMesh(payload.dataText);
+      currentBounds = mesh.bounds;
+      currentTriangleCount = mesh.triangleCount;
+      renderer3d.setMesh(mesh, preserveCamera);
+      const [sx, sy, sz] = mesh.bounds.size;
+      hudStats.textContent =
+        `${sx.toFixed(1)} × ${sy.toFixed(1)} × ${sz.toFixed(1)} mm · ` +
+        `${mesh.triangleCount.toLocaleString()} tris · ${Math.round(payload.durationMs ?? 0)} ms`;
+    } catch (err) {
+      showEmptyState('Mesh Parse Error', err instanceof Error ? err.message : String(err));
+    }
   }
 }
 
+async function fetchDeferredMesh(
+  originPayload: RenderPayload,
+  preserveCamera: boolean
+): Promise<void> {
+  const gen = ++renderGeneration;
+  if (originPayload.deferredMeshId) {
+    setSpinner(true, 'Loading full geometry...');
+    try {
+      const res = await rpcRequest('tools/call', {
+        name: 'render_scad',
+        arguments: { deferredMeshId: originPayload.deferredMeshId },
+      });
+      if (gen !== renderGeneration) return;
+      const sc = res.structuredContent as RenderPayload | undefined;
+      if (sc?.ok && sc.dataText) {
+        // Merge cached geometry back onto originPayload so logs, durationMs, and parameters are preserved
+        applyRenderResult(
+          {
+            ...originPayload,
+            meshDeferred: false,
+            mode: sc.mode ?? originPayload.mode,
+            format: sc.format ?? originPayload.format,
+            dataText: sc.dataText,
+          },
+          preserveCamera
+        );
+        return;
+      }
+    } catch {
+      if (gen !== renderGeneration) return;
+    }
+  }
+  await requestServerRender(preserveCamera);
+}
+
+function buildRenderArgs(exportFormat?: 'off' | 'stl' | '3mf' | 'svg'): Record<string, unknown> {
+  const args: Record<string, unknown> = {
+    displayName: currentDisplayName,
+    overrides: customizerOverrides,
+  };
+  if (currentProjectId) {
+    args.projectId = currentProjectId;
+  } else {
+    args.code = currentSourceCode;
+  }
+  if (exportFormat) {
+    args.exportFormat = exportFormat;
+  }
+  return args;
+}
+
 async function requestServerRender(preserveCamera: boolean): Promise<void> {
-  if (!currentSourceCode) return;
+  if (!currentProjectId && !currentSourceCode) return;
+  const gen = ++renderGeneration;
   setSpinner(true, `Rendering ${currentDisplayName}...`);
   try {
     const res = await rpcRequest('tools/call', {
       name: 'render_scad',
-      arguments: {
-        code: currentSourceCode,
-        displayName: currentDisplayName,
-        overrides: customizerOverrides,
-      },
+      arguments: buildRenderArgs(),
     });
+    if (gen !== renderGeneration) return;
     const sc = res.structuredContent as RenderPayload | undefined;
     if (sc) {
       applyRenderResult(sc, preserveCamera);
@@ -352,34 +551,118 @@ async function requestServerRender(preserveCamera: boolean): Promise<void> {
       setSpinner(false);
     }
   } catch (err) {
+    if (gen !== renderGeneration) return;
     setSpinner(false);
     showEmptyState('Render Error', err instanceof Error ? err.message : String(err));
   }
 }
 
+async function triggerExport(format: ExportFormat): Promise<void> {
+  const baseName = currentDisplayName.replace(/\.scad$/i, '');
+  if (format === 'png') {
+    try {
+      const b64 =
+        currentMode === '2d'
+          ? await viewer2d.capturePngBase64()
+          : renderer3d.capturePngBase64();
+      triggerBrowserDownload(
+        new Blob([base64ToUint8Array(b64)], { type: 'image/png' }),
+        `${baseName}.png`
+      );
+    } catch (err) {
+      renderConsoleLogs([], `PNG export failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return;
+  }
+
+  if (!currentProjectId && !currentSourceCode) return;
+  setSpinner(true, `Exporting ${format.toUpperCase()}...`);
+  try {
+    const res = await rpcRequest('tools/call', {
+      name: 'render_scad',
+      arguments: buildRenderArgs(format),
+    });
+    setSpinner(false);
+    const sc = res.structuredContent as RenderPayload | undefined;
+    if (!sc?.ok) {
+      renderConsoleLogs(sc?.logs ?? [], sc?.error || `Failed to export ${format.toUpperCase()}.`);
+      return;
+    }
+    const mimeMap: Record<'stl' | 'off' | '3mf' | 'svg', string> = {
+      stl: 'model/stl',
+      off: 'text/plain',
+      '3mf': 'model/3mf',
+      svg: 'image/svg+xml',
+    };
+    const blob = sc.dataBase64
+      ? new Blob([base64ToUint8Array(sc.dataBase64)], { type: mimeMap[format] })
+      : new Blob([sc.dataText ?? ''], { type: mimeMap[format] });
+    triggerBrowserDownload(blob, `${baseName}.${format}`);
+  } catch (err) {
+    setSpinner(false);
+    renderConsoleLogs([], `Export failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function attachModelContextToChat(): Promise<void> {
+  if (!canUpdateModelContext) return;
+  const lines = [`OpenSCAD Model: ${currentDisplayName} (${currentMode.toUpperCase()})`];
+  if (currentBounds) {
+    const [sx, sy, sz] = currentBounds.size;
+    lines.push(
+      `Dimensions: ${sx.toFixed(2)} × ${sy.toFixed(2)} × ${sz.toFixed(2)} mm (${currentTriangleCount.toLocaleString()} triangles)`
+    );
+  }
+  const overrideEntries = Object.entries(customizerOverrides);
+  if (overrideEntries.length > 0) {
+    lines.push(
+      `Active Customizer overrides: ${overrideEntries.map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(', ')}`
+    );
+  }
+  if (currentMeasurement.p1 && currentMeasurement.p2 && currentMeasurement.distance !== null) {
+    lines.push(`Measured distance: ${currentMeasurement.distance.toFixed(2)} mm`);
+  }
+  try {
+    await rpcRequest('ui/update-model-context', {
+      content: [{ type: 'text', text: lines.join('\n') }],
+    });
+    btnAttach.textContent = 'Attached ✓';
+    setTimeout(() => {
+      btnAttach.textContent = 'Attach';
+    }, 1500);
+  } catch {
+    // Host does not support updateModelContext
+  }
+}
+
 async function loadAntigravityFile(name: string, resourceUri: string): Promise<void> {
+  const gen = ++renderGeneration;
   currentFileUri = resourceUri;
+  currentProjectId = null;
   currentDisplayName = name;
   hudFile.textContent = name;
   setSpinner(true, `Loading ${name}...`);
   try {
     const res = await rpcRequest('resources/read', { uri: resourceUri });
+    if (gen !== renderGeneration) return;
     const contents = (res.contents as Array<{ text?: string; blob?: string }> | undefined) ?? [];
     const first = contents[0];
     if (first?.text !== undefined) {
       currentSourceCode = first.text;
     } else if (first?.blob) {
-      const bin = atob(first.blob);
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      currentSourceCode = new TextDecoder('utf-8').decode(bytes);
+      currentSourceCode = new TextDecoder('utf-8').decode(base64ToUint8Array(first.blob));
     } else {
       throw new Error('File content was empty.');
+    }
+    if (customizerDebounce) {
+      clearTimeout(customizerDebounce);
+      customizerDebounce = undefined;
     }
     customizerOverrides = {};
     customizerSchemaKey = '';
     await requestServerRender(false);
   } catch (err) {
+    if (gen !== renderGeneration) return;
     setSpinner(false);
     showEmptyState('Failed to Open File', err instanceof Error ? err.message : String(err));
   }
@@ -387,6 +670,8 @@ async function loadAntigravityFile(name: string, resourceUri: string): Promise<v
 
 // Toolbar bindings
 btnRender.addEventListener('click', () => void requestServerRender(true));
+btnAttach.addEventListener('click', () => void attachModelContextToChat());
+
 document.querySelectorAll<HTMLButtonElement>('.preset').forEach((btn) => {
   btn.addEventListener('click', () => {
     const preset = btn.dataset.preset as CameraPreset | undefined;
@@ -425,6 +710,13 @@ btnMeasure.addEventListener('click', () => {
   handleMeasurementUpdate({ p1: null, p2: null, distance: null });
 });
 btnMeasureClear.addEventListener('click', () => renderer3d.clearMeasurement());
+
+exportSelect.addEventListener('change', () => {
+  const fmt = exportSelect.value as ExportFormat | '';
+  exportSelect.value = '';
+  if (fmt) void triggerExport(fmt);
+});
+
 btnCustomizer.addEventListener('click', () => {
   const hidden = customizerDrawer.classList.toggle('hidden');
   btnCustomizer.classList.toggle('active', !hidden);
@@ -440,16 +732,24 @@ btnCustomizerReset.addEventListener('click', () => {
   void requestServerRender(true);
 });
 btnCustomizerSave.addEventListener('click', async () => {
+  if (customizerDebounce) {
+    clearTimeout(customizerDebounce);
+    customizerDebounce = undefined;
+  }
   if (!canWriteFile || !currentFileUri || Object.keys(customizerOverrides).length === 0) return;
-  const updated = applyCustomizerValuesToSource(currentSourceCode, customizerOverrides);
-  await rpcRequest('com.google.antigravity/resources/write', {
-    uri: currentFileUri,
-    text: updated,
-  });
-  currentSourceCode = updated;
-  customizerOverrides = {};
-  customizerSchemaKey = '';
-  await requestServerRender(true);
+  try {
+    const updated = applyCustomizerValuesToSource(currentSourceCode, customizerOverrides);
+    await rpcRequest('com.google.antigravity/resources/write', {
+      uri: currentFileUri,
+      text: updated,
+    });
+    currentSourceCode = updated;
+    customizerOverrides = {};
+    customizerSchemaKey = '';
+    await requestServerRender(true);
+  } catch (err) {
+    renderConsoleLogs([], `Save failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
 });
 btnConsole.addEventListener('click', () => {
   const hidden = consoleDrawer.classList.toggle('hidden');
@@ -466,8 +766,9 @@ btnConsoleClose.addEventListener('click', () => {
   renderer3d.resize();
 });
 
-// Listen for MCP Apps host JSON-RPC messages
+// Listen for MCP Apps host JSON-RPC messages (strictly from window.parent)
 window.addEventListener('message', (event: MessageEvent<JsonRpcMessage>) => {
+  if (event.source !== window.parent) return;
   const msg = event.data;
   if (!msg || msg.jsonrpc !== '2.0') return;
 
@@ -479,7 +780,9 @@ window.addEventListener('message', (event: MessageEvent<JsonRpcMessage>) => {
     return;
   }
 
-  if (msg.method === 'ui/notifications/tool-input') {
+  if (msg.method === 'ui/notifications/host-context-changed' && msg.params) {
+    applyHostContext(msg.params);
+  } else if (msg.method === 'ui/notifications/tool-input') {
     const args = (msg.params?.arguments ?? msg.params ?? {}) as Record<string, unknown>;
     const file = args.file as { name?: string; resourceUri?: string } | undefined;
     if (file?.resourceUri) {
@@ -488,13 +791,19 @@ window.addEventListener('message', (event: MessageEvent<JsonRpcMessage>) => {
   } else if (msg.method === 'ui/notifications/tool-result') {
     const sc = (msg.params?.structuredContent ?? msg.params) as RenderPayload | undefined;
     if (sc && typeof sc.ok === 'boolean') {
-      applyRenderResult(sc, false);
+      renderGeneration++;
+      applyRenderResult(sc, false, true);
     }
   }
 });
 
 const resizeObserver = new ResizeObserver(() => renderer3d.resize());
 resizeObserver.observe(document.getElementById('viewport-container')!);
+
+window.addEventListener('unload', () => {
+  resizeObserver.disconnect();
+  renderer3d.dispose();
+});
 
 // Perform MCP Apps UI handshake
 void (async () => {
@@ -504,11 +813,13 @@ void (async () => {
       appCapabilities: {},
       protocolVersion: '2026-01-26',
     });
+    const hostCaps = (initResult.hostCapabilities ?? {}) as Record<string, unknown>;
+    canUpdateModelContext = Boolean(hostCaps.updateModelContext);
+    btnAttach.classList.toggle('hidden', !canUpdateModelContext);
+
     const hostCtx = (initResult.hostContext ?? {}) as Record<string, unknown>;
-    const agyRes = hostCtx['com.google.antigravity/resources'] as { write?: boolean } | undefined;
-    canWriteFile = Boolean(agyRes?.write);
+    applyHostContext(hostCtx);
     rpcNotify('ui/notifications/initialized', {});
-    renderer3d.refreshThemeColors();
   } catch {
     // Allow standalone browser preview without MCP host
   }

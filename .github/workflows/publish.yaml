@@ -27,9 +27,6 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Run tests
-        run: npm test
-
       - name: Fetch OpenSCAD 2026.11-RC1 WebAssembly build
         run: npm run fetch-wasm
 
@@ -39,8 +36,16 @@ jobs:
       - name: Build Antigravity Plugin & MCP App
         run: npm run build:plugin -- --minify
 
+      - name: Run unit & live WASM integration tests
+        run: npm test
+
       - name: Package VSIX
         run: npm run package
+
+      - name: Package Antigravity Plugin archive
+        run: |
+          TAG="${GITHUB_REF_NAME:-dev}"
+          tar -czf "openscad-preview-antigravity-plugin-${TAG}.tar.gz" antigravity-plugin
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -49,22 +54,33 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           VSIX_FILE="$(ls -1 *.vsix | head -n 1)"
+          PLUGIN_ARCHIVE="openscad-preview-antigravity-plugin-${TAG}.tar.gz"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$VSIX_FILE" --clobber
+            gh release upload "$TAG" "$VSIX_FILE" "$PLUGIN_ARCHIVE" --clobber
           else
-            gh release create "$TAG" "$VSIX_FILE" \
+            gh release create "$TAG" "$VSIX_FILE" "$PLUGIN_ARCHIVE" \
               --title "OpenSCAD Preview (WASM) $TAG" \
               --generate-notes
           fi
 
       - name: Publish to Open VSX Registry
-        if: ${{ env.OVSX_PAT != '' }}
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
-        run: npx --yes ovsx publish *.vsix -p "$OVSX_PAT"
+        run: |
+          if [ -z "${OVSX_PAT:-}" ]; then
+            echo "OVSX_PAT secret not set; skipping Open VSX publish."
+            exit 0
+          fi
+          npx --yes ovsx publish *.vsix -p "$OVSX_PAT"
 
       - name: Publish to Visual Studio Marketplace
-        if: ${{ env.VSCE_PAT != '' }}
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
-        run: npx @vscode/vsce publish --packagePath *.vsix -p "$VSCE_PAT"
+        run: |
+          if [ -z "${VSCE_PAT:-}" ]; then
+            echo "VSCE_PAT secret not set; skipping Visual Studio Marketplace publish."
+            exit 0
+          fi
+          npx @vscode/vsce publish --packagePath *.vsix -p "$VSCE_PAT"
