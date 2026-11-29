@@ -47,6 +47,7 @@ export function tintMesh(
     colors,
     edgePositions: mesh.edgePositions,
     triangleCount: mesh.triangleCount,
+    vertexCount: mesh.vertexCount,
     bounds: mesh.bounds,
   };
 }
