@@ -1,0 +1,744 @@
+import {
+  mat4Multiply,
+  OrbitCamera,
+  raycastMesh,
+  vec3Distance,
+  type Vec3,
+} from '../shared/math3d.ts';
+import type { ParsedMesh } from '../shared/offParser.ts';
+import type { CameraPreset, ProjectionMode } from '../shared/protocol.ts';
+
+export interface MeasurementState {
+  p1: Vec3 | null;
+  p2: Vec3 | null;
+  distance: number | null;
+}
+
+interface VaoResource {
+  vao: WebGLVertexArrayObject;
+  buffers: WebGLBuffer[];
+  vertexCount: number;
+}
+
+const MESH_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPosition;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec4 aColor;
+
+uniform mat4 uViewProj;
+out vec3 vNormal;
+out vec3 vWorldPos;
+out vec4 vColor;
+
+void main() {
+  vWorldPos = aPosition;
+  vNormal = aNormal;
+  vColor = aColor;
+  gl_Position = uViewProj * vec4(aPosition, 1.0);
+}
+`;
+
+const MESH_FS = `#version 300 es
+precision highp float;
+in vec3 vNormal;
+in vec3 vWorldPos;
+in vec4 vColor;
+
+uniform vec3 uCameraPos;
+out vec4 fragColor;
+
+void main() {
+  vec3 N = normalize(vNormal);
+  if (!gl_FrontFacing) {
+    N = -N;
+  }
+  vec3 V = normalize(uCameraPos - vWorldPos);
+
+  // 3-point CAD studio lighting (Z-up)
+  vec3 keyDir = normalize(vec3(0.6, -0.7, 0.9));
+  vec3 fillDir = normalize(vec3(-0.8, 0.5, 0.4));
+  vec3 rimDir = normalize(vec3(0.1, 0.8, -0.5));
+
+  float keyDiff = max(dot(N, keyDir), 0.0);
+  float fillDiff = max(dot(N, fillDir), 0.0);
+  float rimDiff = max(dot(N, rimDir), 0.0);
+
+  // Subtle Blinn-Phong specular highlight for CAD surface readability
+  vec3 H = normalize(keyDir + V);
+  float spec = pow(max(dot(N, H), 0.0), 40.0) * 0.18;
+
+  vec3 lit = vColor.rgb * (0.28 + 0.62 * keyDiff + 0.24 * fillDiff + 0.14 * rimDiff) + vec3(spec);
+  fragColor = vec4(lit, vColor.a);
+}
+`;
+
+const LINE_VS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPosition;
+layout(location = 1) in vec4 aColor;
+
+uniform mat4 uViewProj;
+uniform float uPointSize;
+out vec4 vColor;
+
+void main() {
+  vColor = aColor;
+  gl_Position = uViewProj * vec4(aPosition, 1.0);
+  gl_PointSize = uPointSize;
+}
+`;
+
+const LINE_FS = `#version 300 es
+precision highp float;
+in vec4 vColor;
+out vec4 fragColor;
+
+void main() {
+  fragColor = vColor;
+}
+`;
+
+function compileShader(gl: WebGL2RenderingContext, type: number, source: string): WebGLShader {
+  const shader = gl.createShader(type);
+  if (!shader) {
+    throw new Error('Failed to create WebGL shader');
+  }
+  gl.shaderSource(shader, source);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    const info = gl.getShaderInfoLog(shader) ?? 'Unknown shader error';
+    gl.deleteShader(shader);
+    throw new Error(`Shader compile error: ${info}`);
+  }
+  return shader;
+}
+
+function linkProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string): WebGLProgram {
+  const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
+  const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
+  const prog = gl.createProgram();
+  if (!prog) {
+    throw new Error('Failed to create WebGL program');
+  }
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    const info = gl.getProgramInfoLog(prog) ?? 'Unknown link error';
+    gl.deleteProgram(prog);
+    throw new Error(`Program link error: ${info}`);
+  }
+  return prog;
+}
+
+function parseCssColorToRgb(cssColor: string): [number, number, number] {
+  const trimmed = cssColor.trim();
+  if (trimmed.startsWith('#')) {
+    const hex = trimmed.slice(1);
+    if (hex.length === 3) {
+      return [
+        parseInt(hex[0] + hex[0], 16) / 255,
+        parseInt(hex[1] + hex[1], 16) / 255,
+        parseInt(hex[2] + hex[2], 16) / 255,
+      ];
+    }
+    if (hex.length >= 6) {
+      return [
+        parseInt(hex.slice(0, 2), 16) / 255,
+        parseInt(hex.slice(2, 4), 16) / 255,
+        parseInt(hex.slice(4, 6), 16) / 255,
+      ];
+    }
+  }
+  const rgbMatch = trimmed.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+  if (rgbMatch) {
+    return [
+      parseInt(rgbMatch[1], 10) / 255,
+      parseInt(rgbMatch[2], 10) / 255,
+      parseInt(rgbMatch[3], 10) / 255,
+    ];
+  }
+  return [0.118, 0.118, 0.118]; // VS Code dark default #1e1e1e
+}
+
+export class Renderer3D {
+  private readonly canvas: HTMLCanvasElement;
+  private readonly gl: WebGL2RenderingContext;
+  private readonly camera = new OrbitCamera();
+
+  private readonly meshProgram: WebGLProgram;
+  private readonly lineProgram: WebGLProgram;
+
+  private opaqueMeshRes: VaoResource | null = null;
+  private translucentMeshRes: VaoResource | null = null;
+  private edgeRes: VaoResource | null = null;
+  private gridRes: VaoResource | null = null;
+  private axesRes: VaoResource | null = null;
+  private measureLineRes: VaoResource | null = null;
+  private measurePointRes: VaoResource | null = null;
+
+  private currentMesh: ParsedMesh | null = null;
+  private showGrid = true;
+  private showAxes = true;
+  private showWireframe = false;
+  private measureMode = false;
+  private measurement: MeasurementState = { p1: null, p2: null, distance: null };
+  private onMeasurementChange?: (state: MeasurementState) => void;
+
+  // Pointer interaction state
+  private isDragging = false;
+  private dragButton = 0;
+  private dragMoved = false;
+  private lastPointerX = 0;
+  private lastPointerY = 0;
+  private bgColor: [number, number, number] = [0.118, 0.118, 0.118];
+  private isLightTheme = false;
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    onMeasurementChange?: (state: MeasurementState) => void
+  ) {
+    this.canvas = canvas;
+    this.onMeasurementChange = onMeasurementChange;
+
+    const gl = canvas.getContext('webgl2', {
+      antialias: true,
+      alpha: false,
+      preserveDrawingBuffer: true,
+    });
+    if (!gl) {
+      throw new Error('WebGL2 is not supported in this browser/webview.');
+    }
+    this.gl = gl;
+
+    this.meshProgram = linkProgram(gl, MESH_VS, MESH_FS);
+    this.lineProgram = linkProgram(gl, LINE_VS, LINE_FS);
+
+    this.refreshThemeColors();
+    this.rebuildGridAndAxes(100);
+    this.bindInputEvents();
+    this.resize();
+    this.render();
+  }
+
+  private getAspect(): number {
+    return this.canvas.width / Math.max(1, this.canvas.height);
+  }
+
+  public refreshThemeColors(): void {
+    const computed = getComputedStyle(document.body);
+    const bgStr =
+      computed.getPropertyValue('--vscode-editor-background') ||
+      computed.backgroundColor ||
+      '#1e1e1e';
+    this.bgColor = parseCssColorToRgb(bgStr);
+    const luminance = 0.2126 * this.bgColor[0] + 0.7152 * this.bgColor[1] + 0.0722 * this.bgColor[2];
+    this.isLightTheme = luminance > 0.5;
+    this.rebuildGridAndAxes(
+      this.currentMesh ? Math.max(50, this.currentMesh.bounds.radius * 3) : 100
+    );
+    this.render();
+  }
+
+  public setMesh(mesh: ParsedMesh, preserveCamera: boolean): void {
+    this.currentMesh = mesh;
+    this.uploadMeshBuffers(mesh);
+    this.rebuildGridAndAxes(Math.max(50, mesh.bounds.radius * 3));
+    if (!preserveCamera) {
+      this.camera.setPreset('iso');
+      this.camera.fitToBounds(mesh.bounds, this.getAspect());
+    } else {
+      this.camera.modelRadius = Math.max(mesh.bounds.radius, 1);
+    }
+    this.clearMeasurement();
+    this.render();
+  }
+
+  public setCameraPreset(preset: CameraPreset): void {
+    this.camera.setPreset(preset);
+    if (this.currentMesh) {
+      this.camera.fitToBounds(this.currentMesh.bounds, this.getAspect());
+    }
+    this.render();
+  }
+
+  public fitToModel(): void {
+    if (this.currentMesh) {
+      this.camera.fitToBounds(this.currentMesh.bounds, this.getAspect());
+      this.render();
+    }
+  }
+
+  public setProjection(mode: ProjectionMode): void {
+    this.camera.projection = mode;
+    this.render();
+  }
+
+  public getProjection(): ProjectionMode {
+    return this.camera.projection;
+  }
+
+  public setShowGrid(visible: boolean): void {
+    this.showGrid = visible;
+    this.render();
+  }
+
+  public setShowAxes(visible: boolean): void {
+    this.showAxes = visible;
+    this.render();
+  }
+
+  public setShowWireframe(visible: boolean): void {
+    this.showWireframe = visible;
+    this.render();
+  }
+
+  public setMeasureMode(enabled: boolean): void {
+    this.measureMode = enabled;
+    this.canvas.style.cursor = enabled ? 'crosshair' : 'grab';
+    if (!enabled) {
+      this.clearMeasurement();
+    }
+  }
+
+  public clearMeasurement(): void {
+    this.measurement = { p1: null, p2: null, distance: null };
+    this.rebuildMeasurementBuffers();
+    this.onMeasurementChange?.(this.measurement);
+    this.render();
+  }
+
+  public capturePngBase64(): string {
+    this.render();
+    const dataUrl = this.canvas.toDataURL('image/png');
+    return dataUrl.replace(/^data:image\/png;base64,/, '');
+  }
+
+  public resize(): void {
+    const rect = this.canvas.getBoundingClientRect();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const width = Math.max(1, Math.floor(rect.width * dpr));
+    const height = Math.max(1, Math.floor(rect.height * dpr));
+    if (this.canvas.width !== width || this.canvas.height !== height) {
+      this.canvas.width = width;
+      this.canvas.height = height;
+    }
+    this.gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+    this.render();
+  }
+
+  public render(): void {
+    const gl = this.gl;
+    gl.clearColor(this.bgColor[0], this.bgColor[1], this.bgColor[2], 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.depthMask(true);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+    const aspect = this.getAspect();
+    const viewProj = mat4Multiply(
+      this.camera.getProjectionMatrix(aspect),
+      this.camera.getViewMatrix()
+    );
+
+    // 1. Grid and Axes
+    gl.useProgram(this.lineProgram);
+    const uLineVp = gl.getUniformLocation(this.lineProgram, 'uViewProj');
+    const uPointSize = gl.getUniformLocation(this.lineProgram, 'uPointSize');
+    gl.uniformMatrix4fv(uLineVp, false, viewProj);
+    gl.uniform1f(uPointSize, 1.0);
+
+    if (this.showGrid && this.gridRes && this.gridRes.vertexCount > 0) {
+      gl.bindVertexArray(this.gridRes.vao);
+      gl.drawArrays(gl.LINES, 0, this.gridRes.vertexCount);
+    }
+
+    if (this.showAxes && this.axesRes && this.axesRes.vertexCount > 0) {
+      gl.bindVertexArray(this.axesRes.vao);
+      gl.drawArrays(gl.LINES, 0, this.axesRes.vertexCount);
+    }
+
+    // 2. Solid shaded 3D mesh (opaque pass first, then translucent pass with depthMask(false))
+    if (this.opaqueMeshRes || this.translucentMeshRes) {
+      gl.useProgram(this.meshProgram);
+      gl.uniformMatrix4fv(gl.getUniformLocation(this.meshProgram, 'uViewProj'), false, viewProj);
+      const camPos = this.camera.getPosition();
+      gl.uniform3f(
+        gl.getUniformLocation(this.meshProgram, 'uCameraPos'),
+        camPos[0],
+        camPos[1],
+        camPos[2]
+      );
+      if (this.showWireframe) {
+        gl.enable(gl.POLYGON_OFFSET_FILL);
+        gl.polygonOffset(1.0, 1.0);
+      }
+
+      if (this.opaqueMeshRes && this.opaqueMeshRes.vertexCount > 0) {
+        gl.depthMask(true);
+        gl.bindVertexArray(this.opaqueMeshRes.vao);
+        gl.drawArrays(gl.TRIANGLES, 0, this.opaqueMeshRes.vertexCount);
+      }
+
+      if (this.translucentMeshRes && this.translucentMeshRes.vertexCount > 0) {
+        gl.depthMask(false);
+        gl.bindVertexArray(this.translucentMeshRes.vao);
+        gl.drawArrays(gl.TRIANGLES, 0, this.translucentMeshRes.vertexCount);
+        gl.depthMask(true);
+      }
+
+      if (this.showWireframe) {
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+      }
+    }
+
+    // 3. Optional wireframe / edges overlay
+    if (this.showWireframe && this.edgeRes && this.edgeRes.vertexCount > 0) {
+      gl.useProgram(this.lineProgram);
+      gl.uniformMatrix4fv(uLineVp, false, viewProj);
+      gl.uniform1f(uPointSize, 1.0);
+      gl.bindVertexArray(this.edgeRes.vao);
+      gl.drawArrays(gl.LINES, 0, this.edgeRes.vertexCount);
+    }
+
+    // 4. Measurement overlay (rendered on top of depth buffer so it stays readable)
+    if (this.measurement.p1) {
+      gl.disable(gl.DEPTH_TEST);
+      gl.useProgram(this.lineProgram);
+      gl.uniformMatrix4fv(uLineVp, false, viewProj);
+      if (this.measurement.p2 && this.measureLineRes) {
+        gl.uniform1f(uPointSize, 1.0);
+        gl.bindVertexArray(this.measureLineRes.vao);
+        gl.drawArrays(gl.LINES, 0, this.measureLineRes.vertexCount);
+      }
+      if (this.measurePointRes) {
+        gl.uniform1f(uPointSize, 10.0);
+        gl.bindVertexArray(this.measurePointRes.vao);
+        gl.drawArrays(gl.POINTS, 0, this.measurePointRes.vertexCount);
+      }
+      gl.enable(gl.DEPTH_TEST);
+    }
+
+    gl.bindVertexArray(null);
+  }
+
+  public dispose(): void {
+    const gl = this.gl;
+    this.opaqueMeshRes = this.deleteVaoResource(this.opaqueMeshRes);
+    this.translucentMeshRes = this.deleteVaoResource(this.translucentMeshRes);
+    this.edgeRes = this.deleteVaoResource(this.edgeRes);
+    this.gridRes = this.deleteVaoResource(this.gridRes);
+    this.axesRes = this.deleteVaoResource(this.axesRes);
+    this.measureLineRes = this.deleteVaoResource(this.measureLineRes);
+    this.measurePointRes = this.deleteVaoResource(this.measurePointRes);
+    gl.deleteProgram(this.meshProgram);
+    gl.deleteProgram(this.lineProgram);
+  }
+
+  private deleteVaoResource(res: VaoResource | null): null {
+    if (!res) {
+      return null;
+    }
+    const gl = this.gl;
+    gl.deleteVertexArray(res.vao);
+    for (const buf of res.buffers) {
+      gl.deleteBuffer(buf);
+    }
+    return null;
+  }
+
+  private createMeshVao(
+    positions: Float32Array,
+    normals: Float32Array,
+    colors: Float32Array
+  ): VaoResource {
+    const gl = this.gl;
+    const vao = gl.createVertexArray()!;
+    const buffers: WebGLBuffer[] = [];
+    gl.bindVertexArray(vao);
+
+    const posBuf = gl.createBuffer()!;
+    buffers.push(posBuf);
+    gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, positions, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+
+    const normBuf = gl.createBuffer()!;
+    buffers.push(normBuf);
+    gl.bindBuffer(gl.ARRAY_BUFFER, normBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, normals, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+
+    const colorBuf = gl.createBuffer()!;
+    buffers.push(colorBuf);
+    gl.bindBuffer(gl.ARRAY_BUFFER, colorBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, colors, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 0, 0);
+
+    gl.bindVertexArray(null);
+    return { vao, buffers, vertexCount: positions.length / 3 };
+  }
+
+  private uploadMeshBuffers(mesh: ParsedMesh): void {
+    this.opaqueMeshRes = this.deleteVaoResource(this.opaqueMeshRes);
+    this.translucentMeshRes = this.deleteVaoResource(this.translucentMeshRes);
+    this.edgeRes = this.deleteVaoResource(this.edgeRes);
+
+    // Split opaque vs translucent triangles so alpha < 1 surfaces don't occlude interiors
+    let hasTranslucent = false;
+    for (let i = 3; i < mesh.colors.length; i += 12) {
+      if (mesh.colors[i] < 0.999) {
+        hasTranslucent = true;
+        break;
+      }
+    }
+
+    if (!hasTranslucent) {
+      if (mesh.positions.length > 0) {
+        this.opaqueMeshRes = this.createMeshVao(mesh.positions, mesh.normals, mesh.colors);
+      }
+    } else {
+      const oPos: number[] = [], oNorm: number[] = [], oCol: number[] = [];
+      const tPos: number[] = [], tNorm: number[] = [], tCol: number[] = [];
+      const triCount = mesh.triangleCount;
+      for (let t = 0; t < triCount; t++) {
+        const pBase = t * 9;
+        const cBase = t * 12;
+        const isAlpha = mesh.colors[cBase + 3] < 0.999;
+        const dstPos = isAlpha ? tPos : oPos;
+        const dstNorm = isAlpha ? tNorm : oNorm;
+        const dstCol = isAlpha ? tCol : oCol;
+        for (let k = 0; k < 9; k++) {
+          dstPos.push(mesh.positions[pBase + k]);
+          dstNorm.push(mesh.normals[pBase + k]);
+        }
+        for (let k = 0; k < 12; k++) {
+          dstCol.push(mesh.colors[cBase + k]);
+        }
+      }
+      if (oPos.length > 0) {
+        this.opaqueMeshRes = this.createMeshVao(
+          new Float32Array(oPos),
+          new Float32Array(oNorm),
+          new Float32Array(oCol)
+        );
+      }
+      if (tPos.length > 0) {
+        this.translucentMeshRes = this.createMeshVao(
+          new Float32Array(tPos),
+          new Float32Array(tNorm),
+          new Float32Array(tCol)
+        );
+      }
+    }
+
+    // Edge overlay VAO
+    const edgeVertCount = mesh.edgePositions.length / 3;
+    if (edgeVertCount > 0) {
+      const edgeColors = new Float32Array(edgeVertCount * 4);
+      for (let i = 0; i < edgeVertCount; i++) {
+        edgeColors[i * 4] = 0.08;
+        edgeColors[i * 4 + 1] = 0.08;
+        edgeColors[i * 4 + 2] = 0.1;
+        edgeColors[i * 4 + 3] = 0.65;
+      }
+      this.edgeRes = this.createColoredLineVao(mesh.edgePositions, edgeColors);
+    }
+  }
+
+  private createColoredLineVao(positions: Float32Array, colors: Float32Array): VaoResource {
+    const gl = this.gl;
+    const vao = gl.createVertexArray()!;
+    const buffers: WebGLBuffer[] = [];
+    gl.bindVertexArray(vao);
+
+    const posBuf = gl.createBuffer()!;
+    buffers.push(posBuf);
+    gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, positions, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+
+    const colBuf = gl.createBuffer()!;
+    buffers.push(colBuf);
+    gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, colors, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 0, 0);
+
+    gl.bindVertexArray(null);
+    return { vao, buffers, vertexCount: positions.length / 3 };
+  }
+
+  private rebuildGridAndAxes(extent: number): void {
+    this.gridRes = this.deleteVaoResource(this.gridRes);
+    this.axesRes = this.deleteVaoResource(this.axesRes);
+
+    // Choose clean mm step size (1, 5, 10, 50, 100)
+    const rawStep = extent / 12;
+    const step = rawStep <= 2 ? 1 : rawStep <= 7 ? 5 : rawStep <= 20 ? 10 : rawStep <= 70 ? 50 : 100;
+    const halfCount = Math.max(10, Math.min(40, Math.ceil(extent / step)));
+    const maxCoord = halfCount * step;
+
+    const gPos: number[] = [];
+    const gCol: number[] = [];
+    const minorAlpha = this.isLightTheme ? 0.14 : 0.16;
+    const majorAlpha = this.isLightTheme ? 0.28 : 0.32;
+    const c = this.isLightTheme ? 0.2 : 0.78;
+
+    for (let i = -halfCount; i <= halfCount; i++) {
+      const coord = i * step;
+      const isMajor = i % 5 === 0;
+      const alpha = isMajor ? majorAlpha : minorAlpha;
+      gPos.push(-maxCoord, coord, 0, maxCoord, coord, 0);
+      gCol.push(c, c, c, alpha, c, c, c, alpha);
+      gPos.push(coord, -maxCoord, 0, coord, maxCoord, 0);
+      gCol.push(c, c, c, alpha, c, c, c, alpha);
+    }
+
+    this.gridRes = this.createColoredLineVao(new Float32Array(gPos), new Float32Array(gCol));
+
+    const axisLen = maxCoord;
+    const aPos = new Float32Array([
+      0, 0, 0, axisLen, 0, 0,
+      0, 0, 0, 0, axisLen, 0,
+      0, 0, 0, 0, 0, axisLen,
+    ]);
+    const aCol = new Float32Array([
+      0.95, 0.3, 0.3, 0.95, 0.95, 0.3, 0.3, 0.95,
+      0.25, 0.85, 0.35, 0.95, 0.25, 0.85, 0.35, 0.95,
+      0.3, 0.6, 1.0, 0.95, 0.3, 0.6, 1.0, 0.95,
+    ]);
+    this.axesRes = this.createColoredLineVao(aPos, aCol);
+  }
+
+  private rebuildMeasurementBuffers(): void {
+    this.measureLineRes = this.deleteVaoResource(this.measureLineRes);
+    this.measurePointRes = this.deleteVaoResource(this.measurePointRes);
+
+    const { p1, p2 } = this.measurement;
+    if (!p1) {
+      return;
+    }
+
+    const pts = p2 ? new Float32Array([...p1, ...p2]) : new Float32Array([...p1]);
+    const ptCols = p2
+      ? new Float32Array([0.0, 0.9, 1.0, 1.0, 1.0, 0.55, 0.1, 1.0])
+      : new Float32Array([0.0, 0.9, 1.0, 1.0]);
+    this.measurePointRes = this.createColoredLineVao(pts, ptCols);
+
+    if (p2) {
+      const lineCols = new Float32Array([0.0, 0.9, 1.0, 1.0, 1.0, 0.55, 0.1, 1.0]);
+      this.measureLineRes = this.createColoredLineVao(pts, lineCols);
+    }
+  }
+
+  private handleMeasureClick(clientX: number, clientY: number): void {
+    if (!this.currentMesh) {
+      return;
+    }
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      return;
+    }
+    const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
+    const ndcY = 1 - ((clientY - rect.top) / rect.height) * 2;
+    const ray = this.camera.screenToRay(ndcX, ndcY, this.getAspect());
+    if (!ray) {
+      return;
+    }
+
+    const hit = raycastMesh(ray, this.currentMesh.positions);
+    if (!hit) {
+      return;
+    }
+
+    if (!this.measurement.p1 || this.measurement.p2) {
+      this.measurement = { p1: hit.point, p2: null, distance: null };
+    } else {
+      const dist = vec3Distance(this.measurement.p1, hit.point);
+      this.measurement = { p1: this.measurement.p1, p2: hit.point, distance: dist };
+    }
+
+    this.rebuildMeasurementBuffers();
+    this.onMeasurementChange?.(this.measurement);
+    this.render();
+  }
+
+  private endDrag(pointerId: number): void {
+    this.isDragging = false;
+    if (this.canvas.hasPointerCapture(pointerId)) {
+      this.canvas.releasePointerCapture(pointerId);
+    }
+    this.canvas.style.cursor = this.measureMode ? 'crosshair' : 'grab';
+  }
+
+  private bindInputEvents(): void {
+    this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    this.canvas.addEventListener('pointerdown', (e) => {
+      this.isDragging = true;
+      this.dragButton = e.button;
+      this.dragMoved = false;
+      this.lastPointerX = e.clientX;
+      this.lastPointerY = e.clientY;
+      this.canvas.setPointerCapture(e.pointerId);
+      if (!this.measureMode) {
+        this.canvas.style.cursor = 'grabbing';
+      }
+    });
+
+    this.canvas.addEventListener('pointermove', (e) => {
+      if (!this.isDragging) {
+        return;
+      }
+      const dx = e.clientX - this.lastPointerX;
+      const dy = e.clientY - this.lastPointerY;
+      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+        this.dragMoved = true;
+      }
+      this.lastPointerX = e.clientX;
+      this.lastPointerY = e.clientY;
+
+      const isPan = this.dragButton === 2 || this.dragButton === 1 || e.shiftKey;
+      if (isPan) {
+        const panScale = this.camera.distance * 0.0018;
+        this.camera.pan(dx * panScale, dy * panScale);
+      } else {
+        this.camera.orbit(dx * 0.008, dy * 0.008);
+      }
+      this.render();
+    });
+
+    this.canvas.addEventListener('pointerup', (e) => {
+      const wasClick = !this.dragMoved && e.button === 0;
+      this.endDrag(e.pointerId);
+      if (wasClick && this.measureMode) {
+        this.handleMeasureClick(e.clientX, e.clientY);
+      }
+    });
+
+    this.canvas.addEventListener('pointercancel', (e) => {
+      this.endDrag(e.pointerId);
+    });
+
+    this.canvas.addEventListener(
+      'wheel',
+      (e) => {
+        e.preventDefault();
+        const factor = e.deltaY > 0 ? 1.12 : 1 / 1.12;
+        this.camera.zoom(factor);
+        this.render();
+      },
+      { passive: false }
+    );
+  }
+}

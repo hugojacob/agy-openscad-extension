@@ -1,0 +1,221 @@
+#!/usr/bin/env node
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
+import { dirname, join, resolve } from 'node:path';
+
+const ROOT = resolve(import.meta.dirname, '..');
+const PLUGIN_DIR = join(ROOT, 'antigravity-plugin');
+const SCRIPTS_DIR = join(PLUGIN_DIR, 'scripts');
+const WASM_DST = join(PLUGIN_DIR, 'wasm');
+
+mkdirSync(SCRIPTS_DIR, { recursive: true });
+
+function bundleOffline(entryPath, format, keepNodeBuiltins = false) {
+  const visited = new Set();
+  const ordered = [];
+  const nodeImports = [];
+
+  function collect(filePath) {
+    const abs = resolve(filePath);
+    if (visited.has(abs)) return;
+    visited.add(abs);
+
+    const raw = readFileSync(abs, 'utf8');
+    const js = stripTypeScriptTypes(raw, { mode: 'transform' });
+
+    const importRe = /import\s+(?:type\s+)?([\s\S]*?)\s+from\s+['"]([^'"]+)['"];?/g;
+    let match;
+    while ((match = importRe.exec(js)) !== null) {
+      const spec = match[2];
+      if (spec.startsWith('node:')) {
+        if (keepNodeBuiltins) {
+          nodeImports.push(match[0]);
+        }
+        continue;
+      }
+      if (spec.startsWith('.')) {
+        collect(resolve(dirname(abs), spec));
+      }
+    }
+    ordered.push({ abs, js });
+  }
+
+  collect(entryPath);
+
+  const chunks = [];
+  if (keepNodeBuiltins && nodeImports.length > 0) {
+    chunks.push([...new Set(nodeImports)].join('\n'));
+  }
+
+  for (const mod of ordered) {
+    let code = mod.js;
+    code = code.replace(/^\s*import\s+[\s\S]*?from\s+['"][^'"]+['"];?\s*$/gm, '');
+    code = code.replace(/\bexport\s+(?=(?:async\s+)?(?:function|class|const|let|var)\b)/g, '');
+    code = code.replace(/^\s*export\s*\{[^}]*\};?\s*$/gm, '');
+    chunks.push(`// --- ${mod.abs.replace(ROOT + '/', '')} ---\n${code}`);
+  }
+
+  if (format === 'iife') {
+    return `(() => {\n"use strict";\n${chunks.join('\n\n')}\n})();\n`;
+  }
+  return `#!/usr/bin/env node\n${chunks.join('\n\n')}\n`;
+}
+
+async function buildBundles() {
+  let esbuild;
+  try {
+    esbuild = await import('esbuild');
+  } catch {
+    esbuild = null;
+  }
+
+  let viewerJs = '';
+  if (esbuild) {
+    console.log('[build-plugin] Using esbuild...');
+    await esbuild.build({
+      entryPoints: [join(ROOT, 'src/mcp-app/server.ts')],
+      outfile: join(SCRIPTS_DIR, 'mcp-server.mjs'),
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      target: 'node22',
+      banner: { js: '#!/usr/bin/env node' },
+    });
+    const viewerResult = await esbuild.build({
+      entryPoints: [join(ROOT, 'src/mcp-app/viewer.ts')],
+      bundle: true,
+      write: false,
+      format: 'iife',
+      platform: 'browser',
+      target: 'es2022',
+      minify: process.argv.includes('--minify'),
+    });
+    viewerJs = viewerResult.outputFiles[0].text;
+  } else {
+    console.log('[build-plugin] esbuild not installed; using Node 22 built-in TypeScript bundler...');
+    const serverCode = bundleOffline(join(ROOT, 'src/mcp-app/server.ts'), 'esm', true);
+    writeFileSync(join(SCRIPTS_DIR, 'mcp-server.mjs'), serverCode);
+    viewerJs = bundleOffline(join(ROOT, 'src/mcp-app/viewer.ts'), 'iife', false);
+  }
+
+  chmodSync(join(SCRIPTS_DIR, 'mcp-server.mjs'), 0o755);
+
+  const stylesCss = readFileSync(join(ROOT, 'src/webview/styles.css'), 'utf8');
+  const safeViewerJs = viewerJs.replace(/<\/script>/gi, '<\\/script>');
+  const viewerHtml = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OpenSCAD 3D Preview</title>
+  <style>${stylesCss}</style>
+</head>
+<body>
+  <div id="app">
+    <header id="toolbar" class="toolbar">
+      <div class="toolbar-group">
+        <button id="btn-render" class="btn primary" title="Re-render">&#9654; Render</button>
+      </div>
+      <div class="toolbar-sep"></div>
+      <div class="toolbar-group">
+        <button class="btn preset" data-preset="iso">Iso</button>
+        <button class="btn preset" data-preset="top">Top</button>
+        <button class="btn preset" data-preset="front">Front</button>
+        <button class="btn preset" data-preset="right">Right</button>
+        <button class="btn preset" data-preset="left">Left</button>
+        <button class="btn preset" data-preset="back">Back</button>
+        <button class="btn preset" data-preset="bottom">Bot</button>
+        <button id="btn-fit" class="btn">Fit</button>
+        <button id="btn-proj" class="btn toggle">Persp</button>
+      </div>
+      <div class="toolbar-sep"></div>
+      <div class="toolbar-group">
+        <button id="btn-grid" class="btn toggle active">Grid</button>
+        <button id="btn-axes" class="btn toggle active">Axes</button>
+        <button id="btn-wireframe" class="btn toggle">Edges</button>
+        <button id="btn-measure" class="btn toggle">&#128207; Measure</button>
+      </div>
+      <div class="toolbar-sep"></div>
+      <div class="toolbar-group">
+        <button id="btn-customizer" class="btn toggle">Params</button>
+        <button id="btn-console" class="btn toggle">Console <span id="console-badge" class="badge hidden">0</span></button>
+      </div>
+    </header>
+
+    <main id="workspace" class="workspace">
+      <div id="viewport-container" class="viewport-container">
+        <canvas id="canvas3d"></canvas>
+        <div id="viewer2d" class="viewer2d hidden"></div>
+        <div id="hud-info" class="hud hud-top-left">
+          <span id="hud-file" class="hud-title">OpenSCAD</span>
+          <span id="hud-stats" class="hud-meta">Ready</span>
+        </div>
+        <div id="hud-measure" class="hud hud-top-right hidden">
+          <span id="measure-text">Click first point on mesh...</span>
+          <button id="btn-measure-clear" class="btn-mini">&times;</button>
+        </div>
+        <div id="spinner" class="spinner-overlay hidden">
+          <div class="spinner"></div>
+          <span id="spinner-text">Rendering with OpenSCAD WASM...</span>
+        </div>
+        <div id="empty-state" class="empty-state hidden">
+          <div class="empty-card">
+            <h3 id="empty-title">OpenSCAD Preview</h3>
+            <p id="empty-message">Open a .scad file or invoke preview_openscad to view a 3D model.</p>
+          </div>
+        </div>
+      </div>
+
+      <aside id="customizer-drawer" class="side-drawer hidden">
+        <div class="drawer-header">
+          <span>Customizer</span>
+          <div class="drawer-actions">
+            <button id="btn-customizer-reset" class="btn-mini">Reset</button>
+            <button id="btn-customizer-save" class="btn-mini primary hidden">Save to file</button>
+          </div>
+        </div>
+        <div id="customizer-body" class="drawer-body"></div>
+      </aside>
+    </main>
+
+    <section id="console-drawer" class="console-drawer hidden">
+      <div class="drawer-header">
+        <span>OpenSCAD Console</span>
+        <div class="drawer-actions">
+          <button id="btn-console-clear" class="btn-mini">Clear</button>
+          <button id="btn-console-close" class="btn-mini">&times;</button>
+        </div>
+      </div>
+      <div id="console-body" class="console-body"></div>
+    </section>
+  </div>
+  <script>${safeViewerJs}</script>
+</body>
+</html>`;
+
+  writeFileSync(join(SCRIPTS_DIR, 'viewer.html'), viewerHtml);
+
+  // Copy OpenSCAD WASM assets into antigravity-plugin/wasm/ when present
+  const wasmSrcDir = join(ROOT, 'dist', 'wasm');
+  if (existsSync(join(wasmSrcDir, 'openscad.js')) && existsSync(join(wasmSrcDir, 'openscad.wasm'))) {
+    mkdirSync(WASM_DST, { recursive: true });
+    copyFileSync(join(wasmSrcDir, 'openscad.js'), join(WASM_DST, 'openscad.js'));
+    copyFileSync(join(wasmSrcDir, 'openscad.wasm'), join(WASM_DST, 'openscad.wasm'));
+    console.log('[build-plugin] Copied dist/wasm/* -> antigravity-plugin/wasm/');
+  }
+
+  const htmlKb = (Buffer.byteLength(viewerHtml, 'utf8') / 1024).toFixed(1);
+  console.log(`[build-plugin] Built antigravity-plugin/scripts/mcp-server.mjs and viewer.html (${htmlKb} KB)`);
+}
+
+buildBundles().catch((err) => {
+  console.error('[build-plugin] Error:', err);
+  process.exit(1);
+});

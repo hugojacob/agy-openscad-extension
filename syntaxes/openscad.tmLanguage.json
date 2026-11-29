@@ -1,0 +1,129 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "OpenSCAD",
+  "scopeName": "source.scad",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#includes" },
+    { "include": "#strings" },
+    { "include": "#numbers" },
+    { "include": "#keywords" },
+    { "include": "#special-variables" },
+    { "include": "#builtins" },
+    { "include": "#modifiers" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.scad",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.scad",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "includes": {
+      "patterns": [
+        {
+          "match": "\\b(include|use)\\s*(<[^>]+>)",
+          "captures": {
+            "1": { "name": "keyword.control.import.scad" },
+            "2": { "name": "string.quoted.other.lt-gt.include.scad" }
+          }
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.scad",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.scad",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.scad",
+          "match": "\\b(?:\\d+\\.\\d*|\\.\\d+|\\d+)(?:[eE][+-]?\\d+)?\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.scad",
+          "match": "\\b(if|else|for|intersection_for|let|each|assert|echo)\\b"
+        },
+        {
+          "name": "storage.type.scad",
+          "match": "\\b(module|function)\\b"
+        },
+        {
+          "name": "constant.language.scad",
+          "match": "\\b(true|false|undef|PI)\\b"
+        }
+      ]
+    },
+    "special-variables": {
+      "patterns": [
+        {
+          "name": "variable.language.special.scad",
+          "match": "\\$[A-Za-z_][A-Za-z0-9_]*"
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.function.primitive.3d.scad",
+          "match": "\\b(cube|sphere|cylinder|polyhedron|import|surface)\\b"
+        },
+        {
+          "name": "support.function.primitive.2d.scad",
+          "match": "\\b(circle|square|polygon|text|projection)\\b"
+        },
+        {
+          "name": "support.function.transform.scad",
+          "match": "\\b(translate|rotate|scale|resize|mirror|multmatrix|color|offset|hull|minkowski|linear_extrude|rotate_extrude|render|children)\\b"
+        },
+        {
+          "name": "support.function.boolean.scad",
+          "match": "\\b(union|difference|intersection)\\b"
+        },
+        {
+          "name": "support.function.math.scad",
+          "match": "\\b(abs|sign|sin|cos|tan|acos|asin|atan|atan2|floor|round|ceil|ln|len|log|pow|sqrt|exp|rands|min|max|concat|lookup|str|chr|ord|search|version|version_num|norm|cross|parent_module|is_undef|is_bool|is_num|is_string|is_list|is_function)\\b"
+        }
+      ]
+    },
+    "modifiers": {
+      "patterns": [
+        {
+          "name": "keyword.operator.modifier.scad",
+          "match": "[*!#%](?=\\s*[A-Za-z_])"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.scad",
+          "match": "(==|!=|<=|>=|&&|\\|\\||[+\\-*/%^<>=!?:])"
+        }
+      ]
+    }
+  }
+}
