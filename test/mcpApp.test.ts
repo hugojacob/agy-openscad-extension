@@ -313,3 +313,108 @@ test('mcp-server live WASM tools/call renders 3D with -D overrides, multi-file i
     rmSync(tmpProj, { recursive: true, force: true });
   }
 });
+
+test('mcp-server writes standalone HTML preview in non-UI CLI clients and respects UI capability', async (t) => {
+  const hasWasm =
+    existsSync(join(PLUGIN_DIR, 'wasm/openscad.js')) &&
+    existsSync(join(PLUGIN_DIR, 'wasm/openscad.wasm'));
+  if (!hasWasm) {
+    t.skip('Skipping live WASM CLI HTML fallback test because antigravity-plugin/wasm/ is not populated');
+    return;
+  }
+
+  const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
+  const tmpOut = mkdtempSync(join(tmpdir(), 'scad-html-fallback-'));
+  let autoHtmlPath: string | undefined;
+
+  try {
+    // 1. Non-UI client (no io.modelcontextprotocol/ui extension) -> auto-writes HTML preview
+    const cliResponses = await sendMcpRequests(serverPath, [
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-03-26', capabilities: {} },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'preview_openscad',
+          arguments: {
+            code: '// </script> test\ncube([8, 9, 10]);',
+            displayName: 'cli_cube.scad',
+          },
+        },
+      },
+    ]);
+
+    const cliRes = cliResponses.find((r) => r.id === 2)?.result as {
+      isError: boolean;
+      content: Array<{ type: string; text: string }>;
+      structuredContent: { ok: boolean; previewHtmlPath?: string };
+    };
+    assert.equal(cliRes.isError, false);
+    assert.ok(cliRes.structuredContent.previewHtmlPath, 'non-UI client should receive previewHtmlPath');
+    autoHtmlPath = cliRes.structuredContent.previewHtmlPath;
+    assert.ok(existsSync(autoHtmlPath), 'auto-generated HTML preview file should exist');
+    assert.ok(cliRes.content[0].text.includes(autoHtmlPath));
+
+    const htmlContent = readFileSync(autoHtmlPath, 'utf8');
+    assert.ok(htmlContent.includes('window.__OPENSCAD_PRELOADED_PAYLOAD__'));
+    assert.ok(!htmlContent.includes('// </script> test'), 'script-breaking tags in sourceCode must be escaped');
+
+    // 2. UI client (advertises io.modelcontextprotocol/ui) -> skips auto-write unless outputHtmlPath is provided
+    const explicitPath = join(tmpOut, 'explicit.html');
+    const uiResponses = await sendMcpRequests(serverPath, [
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: { extensions: { 'io.modelcontextprotocol/ui': {} } },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'preview_openscad',
+          arguments: { code: 'cube([4, 4, 4]);', displayName: 'ui_cube.scad' },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'preview_openscad',
+          arguments: {
+            code: 'cube([4, 4, 4]);',
+            displayName: 'ui_cube.scad',
+            outputHtmlPath: explicitPath,
+          },
+        },
+      },
+    ]);
+
+    const uiAuto = uiResponses.find((r) => r.id === 2)?.result as {
+      structuredContent: { previewHtmlPath?: string };
+    };
+    assert.equal(uiAuto.structuredContent.previewHtmlPath, undefined);
+
+    const uiExplicit = uiResponses.find((r) => r.id === 3)?.result as {
+      structuredContent: { previewHtmlPath?: string };
+    };
+    assert.equal(uiExplicit.structuredContent.previewHtmlPath, explicitPath);
+    assert.ok(existsSync(explicitPath));
+  } finally {
+    rmSync(tmpOut, { recursive: true, force: true });
+    if (autoHtmlPath && existsSync(autoHtmlPath)) {
+      rmSync(autoHtmlPath, { force: true });
+    }
+  }
+});

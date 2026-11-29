@@ -1,5 +1,14 @@
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseOffMesh } from '../shared/offParser.ts';
@@ -13,9 +22,10 @@ import {
 import type { LogEntry, RenderBackend, WorkspaceFilePayload } from '../shared/protocol.ts';
 
 const VIEWER_RESOURCE_URI = 'ui://openscad/viewer.html';
-const SERVER_INFO = { name: 'openscad-preview', version: '0.1.0' };
+const SERVER_INFO = { name: 'openscad-preview', version: '0.1.4' };
 const MAX_INLINE_MESH_BYTES = 750 * 1024; // Stay well under Antigravity's 1 MiB trajectory step limit
 const VALID_DEFINE_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
+let clientSupportsUi = false;
 
 interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -473,6 +483,8 @@ async function evaluateScad(params: {
   overrides?: Record<string, number | boolean | string | number[]>;
   exportFormat?: 'off' | 'stl' | '3mf' | 'svg';
   omitLargeMesh?: boolean;
+  writeHtmlPreview?: boolean;
+  outputHtmlPath?: string;
 }) {
   const start = performance.now();
   const backend: RenderBackend = params.backend === 'cgal' ? 'cgal' : 'manifold';
@@ -563,11 +575,13 @@ async function evaluateScad(params: {
     let bounds: ReturnType<typeof parseOffMesh>['bounds'] | undefined;
     let triangleCount: number | undefined;
     let dataText: string | undefined;
+    let fullDataText: string | undefined;
     let dataBase64: string | undefined;
     let deferredMeshId: string | undefined;
 
     if (actualFormat === 'off') {
       const offStr = Buffer.from(result.data).toString('utf8');
+      fullDataText = offStr;
       const mesh = parseOffMesh(offStr);
       bounds = mesh.bounds;
       triangleCount = mesh.triangleCount;
@@ -583,6 +597,7 @@ async function evaluateScad(params: {
       }
     } else if (actualFormat === 'svg') {
       const svgStr = Buffer.from(result.data).toString('utf8');
+      fullDataText = svgStr;
       if (!params.omitLargeMesh || result.data.byteLength <= MAX_INLINE_MESH_BYTES) {
         dataText = svgStr;
       } else {
@@ -597,27 +612,53 @@ async function evaluateScad(params: {
       summary += ` (${warnCount} warning${warnCount === 1 ? '' : 's'})`;
     }
 
+    const structuredContent: Record<string, unknown> = {
+      ok: true,
+      mode,
+      format: actualFormat,
+      displayName,
+      sourceCode,
+      projectId,
+      parameters,
+      overrides,
+      bounds,
+      triangleCount,
+      logs: result.logs,
+      durationMs,
+      dataText,
+      dataBase64,
+      meshDeferred: (actualFormat === 'off' || actualFormat === 'svg') && dataText === undefined,
+      deferredMeshId,
+    };
+
+    if (
+      (params.writeHtmlPreview || params.outputHtmlPath) &&
+      (actualFormat === 'off' || actualFormat === 'svg') &&
+      fullDataText
+    ) {
+      try {
+        const previewHtmlPath = writeStandalonePreviewHtml(
+          {
+            ...structuredContent,
+            dataText: fullDataText,
+            meshDeferred: false,
+            deferredMeshId: undefined,
+          },
+          displayName,
+          params.outputHtmlPath
+        );
+        structuredContent.previewHtmlPath = previewHtmlPath;
+        summary += `\nStandalone interactive preview HTML: ${previewHtmlPath}`;
+      } catch (htmlErr) {
+        const msg = htmlErr instanceof Error ? htmlErr.message : String(htmlErr);
+        summary += `\n(Warning: could not write standalone HTML preview: ${msg})`;
+      }
+    }
+
     return {
       isError: false,
       content: [{ type: 'text', text: summary }],
-      structuredContent: {
-        ok: true,
-        mode,
-        format: actualFormat,
-        displayName,
-        sourceCode,
-        projectId,
-        parameters,
-        overrides,
-        bounds,
-        triangleCount,
-        logs: result.logs,
-        durationMs,
-        dataText,
-        dataBase64,
-        meshDeferred: (actualFormat === 'off' || actualFormat === 'svg') && dataText === undefined,
-        deferredMeshId,
-      },
+      structuredContent,
     };
   } catch (err) {
     const durationMs = Math.round(performance.now() - start);
@@ -644,11 +685,49 @@ function getViewerHtml(): string {
   return readFileSync(join(getServerDir(), 'viewer.html'), 'utf8');
 }
 
+function escapeJsonForScriptTag(json: string): string {
+  return json
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+function writeStandalonePreviewHtml(
+  payload: Record<string, unknown>,
+  displayName: string,
+  requestedPath?: string
+): string {
+  let targetPath: string;
+  if (requestedPath && requestedPath.trim()) {
+    targetPath = resolve(requestedPath.trim());
+  } else {
+    const safeStem =
+      basename(displayName)
+        .replace(/\.scad$/i, '')
+        .replace(/[^A-Za-z0-9._-]+/g, '_')
+        .replace(/^\.+/, '') || 'model';
+    const previewDir = join(tmpdir(), 'openscad-preview');
+    targetPath = join(previewDir, `${safeStem}.preview.html`);
+  }
+
+  mkdirSync(dirname(targetPath), { recursive: true });
+  const template = getViewerHtml();
+  const safeJson = escapeJsonForScriptTag(JSON.stringify(payload));
+  const preloadTag = `<script>window.__OPENSCAD_PRELOADED_PAYLOAD__ = ${safeJson};</script>`;
+  const html = template.includes('<!--OPENSCAD_PRELOAD-->')
+    ? template.replace('<!--OPENSCAD_PRELOAD-->', preloadTag)
+    : template.replace('</body>', `${preloadTag}\n</body>`);
+  writeFileSync(targetPath, html, 'utf8');
+  return targetPath;
+}
+
 const TOOLS = [
   {
     name: 'preview_openscad',
     description:
-      'Render an OpenSCAD (.scad) file or inline code snippet using OpenSCAD WASM (Manifold backend) and display an interactive 3D/2D preview in the Antigravity side panel.',
+      'Render an OpenSCAD (.scad) file or inline code snippet using OpenSCAD WASM (Manifold backend) and display an interactive 3D/2D preview in the Antigravity side panel (or generate a standalone HTML preview in non-UI CLI clients).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -673,6 +752,11 @@ const TOOLS = [
         overrides: {
           type: 'object',
           description: 'Optional Customizer parameter overrides passed as -D key=value.',
+        },
+        outputHtmlPath: {
+          type: 'string',
+          description:
+            'Optional path to write a self-contained interactive HTML 3D/2D preview file. Automatically written to a temporary directory in non-UI clients (such as Antigravity CLI).',
         },
       },
     },
@@ -769,6 +853,10 @@ async function handleRequest(req: JsonRpcRequest): Promise<void> {
   try {
     switch (method) {
       case 'initialize': {
+        const clientCaps = params?.capabilities as
+          | { extensions?: Record<string, unknown> }
+          | undefined;
+        clientSupportsUi = Boolean(clientCaps?.extensions?.['io.modelcontextprotocol/ui']);
         sendJsonRpc({
           jsonrpc: '2.0',
           id,
@@ -934,6 +1022,11 @@ async function handleRequest(req: JsonRpcRequest): Promise<void> {
                   ? args.exportFormat
                   : undefined,
               omitLargeMesh: toolName === 'preview_openscad',
+              writeHtmlPreview: toolName === 'preview_openscad' && !clientSupportsUi,
+              outputHtmlPath:
+                toolName === 'preview_openscad' && typeof args.outputHtmlPath === 'string'
+                  ? args.outputHtmlPath
+                  : undefined,
             })
           );
           sendJsonRpc({ jsonrpc: '2.0', id, result: evalResult });
