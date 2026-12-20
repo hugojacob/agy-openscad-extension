@@ -41,12 +41,13 @@ agy-openscad-extension/
 ├── src/
 │   ├── mcp-app/                     # Node.js MCP server & MCP App UI controller
 │   │   ├── server.ts                # Stdio JSON-RPC 2.0 MCP server + tool dispatch
+│   │   ├── snapshotStore.ts         # PNG validation (magic/IHDR/1 MiB) & FIFO-20 non-repo store
 │   │   ├── wasmEngine.ts            # WasmWorkerPool (timeouts, preemption, cancel) + SHA-256 LRU cache
 │   │   ├── wasmWorker.ts            # Dedicated node:worker_threads OpenSCAD WASM worker
 │   │   ├── wasmWorkerTypes.ts       # Shared worker job contract & multi-pass log deduplication
 │   │   └── viewer.ts                # MCP Apps iframe postMessage client + UI controller
 │   ├── webview/                     # Browser rendering layer (shared with viewer.ts)
-│   │   ├── renderer3d.ts            # Zero-dependency Z-up WebGL2 CAD renderer + diff overlay
+│   │   ├── renderer3d.ts            # Zero-dependency Z-up WebGL2 CAD renderer + diff & pin picking
 │   │   ├── viewer2d.ts              # Sandboxed DOMParser 2D SVG pan/zoom viewer
 │   │   └── styles.css               # Theme-aware stylesheet (bridged via hostContext tokens)
 │   └── shared/                      # Browser + Node isomorphic pure-TS modules (NO node:* imports!)
@@ -54,16 +55,18 @@ agy-openscad-extension/
 │       ├── openscadParser.ts        # Dependency extractor, Customizer parser/updater, log parser
 │       ├── offParser.ts             # ASCII OFF/COFF/NOFF parser, normals, edges, bounds
 │       ├── math3d.ts                # Z-up Mat4/Vec3 math, OrbitCamera, Möller–Trumbore raycast
-│       └── geometryDiff.ts          # Diff mesh tinting, union bounds, Git ref validation, HUD stats
+│       ├── geometryDiff.ts          # Diff mesh tinting, union bounds, Git ref validation, HUD stats
+│       └── spatialPins.ts           # 3D spatial pin math, occlusion, downscaling & prompt formatter
 ├── scripts/
 │   ├── fetch-wasm.mjs               # Downloads & extracts OpenSCAD WASM into dist/wasm/
 │   └── build-plugin.mjs             # Bundles mcp-server.mjs, wasm-worker.mjs & viewer.html (esbuild or Node 22 fallback)
 ├── test/                            # Node 22 native test runner (node --test test/*.test.ts)
 │   ├── geometryDiff.test.ts
 │   ├── math3d.test.ts
-│   ├── mcpApp.test.ts               # Manifest checks, MCP handshake, live WASM/Git/HTML/cancel tests
+│   ├── mcpApp.test.ts               # Manifest checks, MCP handshake, live WASM/Git/HTML/cancel/snapshot tests
 │   ├── offParser.test.ts
 │   ├── openscadParser.test.ts
+│   ├── spatialPins.test.ts          # Spatial pin projection, occlusion, prompt formatting & FIFO-20 store tests
 │   └── wasmEngine.test.ts           # SHA-256 LRU cache, key invalidation & live WasmWorkerPool tests
 └── .github/workflows/
     ├── ci.yml                       # PR/push CI: typecheck, fetch-wasm, build:plugin, test, artifact

@@ -127,33 +127,40 @@ export class Viewer2D {
     this.applyTransform();
   }
 
-  public async capturePngBase64(): Promise<string> {
+  public async capturePngBase64(maxWidth = 1280): Promise<string> {
     const svg = this.svgHost.querySelector('svg');
     if (!svg) {
       throw new Error('No 2D SVG model is currently displayed.');
     }
     const serialized = new XMLSerializer().serializeToString(svg);
     const blob = new Blob([serialized], { type: 'image/svg+xml;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
+    let url: string;
+    try {
+      url = URL.createObjectURL(blob);
+    } catch {
+      throw new Error('SVG snapshot rasterization is blocked by sandbox CSP.');
+    }
     try {
       const img = await new Promise<HTMLImageElement>((resolve, reject) => {
         const image = new Image();
         image.onload = () => resolve(image);
-        image.onerror = () => reject(new Error('Failed to rasterize SVG to PNG.'));
+        image.onerror = () =>
+          reject(new Error('Failed to rasterize SVG to PNG (possibly blocked by sandbox CSP).'));
         image.src = url;
       });
-      const rawW = Math.max(1, img.naturalWidth || 1024);
-      const rawH = Math.max(1, img.naturalHeight || 1024);
+      const safeMax = Math.max(1, Math.round(maxWidth));
+      const rawW = Math.max(1, img.naturalWidth || Math.min(1024, safeMax));
+      const rawH = Math.max(1, img.naturalHeight || Math.min(1024, safeMax));
       const maxDim = Math.max(rawW, rawH);
       const minDim = Math.min(rawW, rawH);
       let scaleFactor = 1;
-      if (maxDim > 4096) {
-        scaleFactor = 4096 / maxDim;
+      if (maxDim > safeMax) {
+        scaleFactor = safeMax / maxDim;
       } else if (maxDim < 256 && minDim > 0) {
-        scaleFactor = Math.min(256 / maxDim, 4096 / maxDim);
+        scaleFactor = Math.min(256 / maxDim, safeMax / maxDim);
       }
-      const width = Math.max(1, Math.round(rawW * scaleFactor));
-      const height = Math.max(1, Math.round(rawH * scaleFactor));
+      const width = Math.max(1, Math.min(safeMax, Math.round(rawW * scaleFactor)));
+      const height = Math.max(1, Math.min(safeMax, Math.round(rawH * scaleFactor)));
       const canvas = document.createElement('canvas');
       canvas.width = width;
       canvas.height = height;
@@ -165,7 +172,11 @@ export class Viewer2D {
       ctx.fillStyle = bg;
       ctx.fillRect(0, 0, width, height);
       ctx.drawImage(img, 0, 0, width, height);
-      return canvas.toDataURL('image/png').replace(/^data:image\/png;base64,/, '');
+      try {
+        return canvas.toDataURL('image/png').replace(/^data:image\/png;base64,/, '');
+      } catch {
+        throw new Error('Canvas PNG export was blocked by sandbox security policy.');
+      }
     } finally {
       URL.revokeObjectURL(url);
     }

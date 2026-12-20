@@ -237,7 +237,9 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
     <header id="toolbar" class="toolbar">
       <div class="toolbar-group">
         <button id="btn-render" class="btn primary" title="Re-render">&#9654; Render</button>
-        <button id="btn-attach" class="btn hidden" title="Attach model summary & overrides to chat">Attach</button>
+        <button id="btn-send-agent" class="btn primary hidden" title="Send pins, coordinates, measurements &amp; annotated snapshot directly to the agent">Send to Agent</button>
+        <button id="btn-send-new-thread" class="btn hidden" title="Send pins &amp; annotated snapshot to a new agent thread">New Thread</button>
+        <button id="btn-attach" class="btn hidden" title="Attach model context, pins, measurements &amp; snapshot to chat">Attach</button>
       </div>
       <div class="toolbar-sep"></div>
       <div class="toolbar-group">
@@ -257,6 +259,7 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
         <button id="btn-axes" class="btn toggle active">Axes</button>
         <button id="btn-wireframe" class="btn toggle">Edges</button>
         <button id="btn-measure" class="btn toggle">&#128207; Measure</button>
+        <button id="btn-pin" class="btn toggle" title="Click 3D surface to drop numbered annotation pins (#1–#8)">&#128205; Pin <span id="pin-count-badge" class="badge hidden">0</span></button>
         <button id="btn-diff" class="btn toggle hidden" title="Visual 3D diff against Git HEAD">&#9680; Diff HEAD</button>
       </div>
       <div class="toolbar-sep"></div>
@@ -278,6 +281,21 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
       <div id="viewport-container" class="viewport-container">
         <canvas id="canvas3d"></canvas>
         <div id="viewer2d" class="viewer2d hidden"></div>
+        <div id="pin-overlay" class="pin-overlay"></div>
+        <div id="pin-popover" class="pin-popover hidden">
+          <div class="pin-popover-header">
+            <span id="pin-popover-title" class="pin-popover-title">Pin #1</span>
+            <span id="pin-popover-face" class="pin-popover-face"></span>
+            <button id="btn-pin-popover-close" class="btn-mini" title="Close">&times;</button>
+          </div>
+          <div id="pin-popover-coords" class="pin-popover-coords"></div>
+          <div id="pin-popover-bounds" class="pin-popover-bounds"></div>
+          <input id="pin-note-input" type="text" class="param-input pin-note-input" placeholder="Note for agent (e.g. add M3 hole here)..." maxlength="300" />
+          <div class="pin-popover-actions">
+            <button id="btn-pin-delete" class="btn-mini danger-text">Delete</button>
+            <button id="btn-pin-done" class="btn-mini primary">Done</button>
+          </div>
+        </div>
         <div id="hud-info" class="hud hud-top-left">
           <span id="hud-file" class="hud-title">OpenSCAD</span>
           <span id="hud-stats" class="hud-meta">Ready</span>
@@ -295,6 +313,10 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
             <button id="btn-diff-head" class="btn-mini diff-mode-btn" data-diff-mode="head">Before</button>
           </div>
           <button id="btn-diff-close" class="btn-mini" title="Exit diff mode">&times;</button>
+        </div>
+        <div id="hud-pins" class="hud hud-bottom-right hidden">
+          <span id="pins-status-text">0 pins</span>
+          <button id="btn-pins-clear" class="btn-mini" title="Clear all pins">Clear</button>
         </div>
         <div id="spinner" class="spinner-overlay hidden">
           <div class="spinner"></div>

@@ -13,7 +13,21 @@ import type {
   ExportFormat,
   LogEntry,
 } from '../shared/protocol.ts';
-import { Renderer3D, type MeasurementState } from '../webview/renderer3d.ts';
+import {
+  classifyCardinalFace,
+  computeBoundsOffsets,
+  formatSpatialPromptPayload,
+  MAX_SPATIAL_PINS,
+  projectWorldToScreen,
+  SNAPSHOT_MAX_WIDTH,
+  type SpatialPin,
+  type VisiblePinCallout,
+} from '../shared/spatialPins.ts';
+import {
+  Renderer3D,
+  type MeasurementState,
+  type SurfacePickResult,
+} from '../webview/renderer3d.ts';
 import { Viewer2D } from '../webview/viewer2d.ts';
 
 interface JsonRpcMessage {
@@ -100,9 +114,12 @@ function base64ToArrayBuffer(base64: string): ArrayBuffer {
 }
 
 // DOM Elements
+const viewportContainer = document.getElementById('viewport-container') as HTMLDivElement;
 const canvas3d = document.getElementById('canvas3d') as HTMLCanvasElement;
 const viewer2dEl = document.getElementById('viewer2d') as HTMLDivElement;
 const btnRender = document.getElementById('btn-render') as HTMLButtonElement;
+const btnSendAgent = document.getElementById('btn-send-agent') as HTMLButtonElement;
+const btnSendNewThread = document.getElementById('btn-send-new-thread') as HTMLButtonElement;
 const btnAttach = document.getElementById('btn-attach') as HTMLButtonElement;
 const btnFit = document.getElementById('btn-fit') as HTMLButtonElement;
 const btnProj = document.getElementById('btn-proj') as HTMLButtonElement;
@@ -111,6 +128,21 @@ const btnAxes = document.getElementById('btn-axes') as HTMLButtonElement;
 const btnWireframe = document.getElementById('btn-wireframe') as HTMLButtonElement;
 const btnMeasure = document.getElementById('btn-measure') as HTMLButtonElement;
 const btnMeasureClear = document.getElementById('btn-measure-clear') as HTMLButtonElement;
+const btnPin = document.getElementById('btn-pin') as HTMLButtonElement;
+const pinCountBadge = document.getElementById('pin-count-badge') as HTMLSpanElement;
+const pinOverlay = document.getElementById('pin-overlay') as HTMLDivElement;
+const pinPopover = document.getElementById('pin-popover') as HTMLDivElement;
+const pinPopoverTitle = document.getElementById('pin-popover-title') as HTMLSpanElement;
+const pinPopoverFace = document.getElementById('pin-popover-face') as HTMLSpanElement;
+const btnPinPopoverClose = document.getElementById('btn-pin-popover-close') as HTMLButtonElement;
+const pinPopoverCoords = document.getElementById('pin-popover-coords') as HTMLDivElement;
+const pinPopoverBounds = document.getElementById('pin-popover-bounds') as HTMLDivElement;
+const pinNoteInput = document.getElementById('pin-note-input') as HTMLInputElement;
+const btnPinDelete = document.getElementById('btn-pin-delete') as HTMLButtonElement;
+const btnPinDone = document.getElementById('btn-pin-done') as HTMLButtonElement;
+const hudPins = document.getElementById('hud-pins') as HTMLDivElement;
+const pinsStatusText = document.getElementById('pins-status-text') as HTMLSpanElement;
+const btnPinsClear = document.getElementById('btn-pins-clear') as HTMLButtonElement;
 const btnDiff = document.getElementById('btn-diff') as HTMLButtonElement;
 const hudDiff = document.getElementById('hud-diff') as HTMLDivElement;
 const diffRefLabel = document.getElementById('diff-ref-label') as HTMLSpanElement;
@@ -145,25 +177,389 @@ let currentFileUri: string | null = null;
 let currentProjectId: string | null = null;
 let currentBounds: BoundingBox | null = null;
 let currentTriangleCount = 0;
+let lastModelIdentity = '';
 let activeDiffStats: DiffStats | null = null;
 let activeDiffRef = 'HEAD';
 let activeDiffMode: DiffDisplayMode = 'overlay';
 let isStandaloneMode = false;
+let isGlobalHostView = false;
 let currentMeasurement: MeasurementState = { p1: null, p2: null, distance: null };
 let renderGeneration = 0;
 let activeRequestKey: string | null = null;
 let canWriteFile = false;
 let canUpdateModelContext = false;
+let canSendMessage = false;
+let canSendNewThread = false;
 let showGrid = true;
 let showAxes = true;
 let showWireframe = false;
 let measureMode = false;
+let pinMode = false;
+let spatialPins: SpatialPin[] = [];
+let selectedPinUid: string | null = null;
+let pinUidCounter = 0;
+let pinRaycastOcclusion = new Map<string, boolean>();
+let isPinRaycastFresh = false;
+let pinRaycastTimer: ReturnType<typeof setTimeout> | undefined;
+let pinLimitNotice: string | null = null;
+let pinLimitTimer: ReturnType<typeof setTimeout> | undefined;
 let customizerOverrides: Record<string, number | boolean | string | number[]> = {};
 let customizerSchemaKey = '';
 let customizerDebounce: ReturnType<typeof setTimeout> | undefined;
 
 const renderer3d = new Renderer3D(canvas3d, handleMeasurementUpdate);
 const viewer2d = new Viewer2D(viewer2dEl);
+
+renderer3d.setOnSurfacePick(handleSurfacePick);
+renderer3d.setOnCameraChange(handleCameraChanged);
+
+function updateAgentDispatchVisibility(): void {
+  const hideDispatch = isStandaloneMode || isGlobalHostView;
+  btnAttach.classList.toggle('hidden', hideDispatch || !canUpdateModelContext);
+  btnSendAgent.classList.toggle('hidden', hideDispatch || !canSendMessage);
+  btnSendNewThread.classList.toggle('hidden', hideDispatch || !canSendNewThread);
+}
+
+function setPinModeEnabled(enabled: boolean): void {
+  const effective = enabled && currentMode === '3d';
+  if (effective && measureMode) {
+    measureMode = false;
+    btnMeasure.classList.remove('active');
+    renderer3d.setMeasureMode(false, false);
+  }
+  pinMode = effective;
+  btnPin.classList.toggle('active', pinMode);
+  renderer3d.setPinMode(pinMode);
+  updatePinHud();
+}
+
+function updatePinBadgeAndButton(): void {
+  const count = spatialPins.length;
+  pinCountBadge.textContent = String(count);
+  pinCountBadge.classList.toggle('hidden', count === 0);
+  const is2d = currentMode === '2d';
+  btnPin.disabled = is2d;
+  btnPin.title = is2d
+    ? '3D surface pins are unavailable in 2D SVG mode'
+    : 'Click 3D surface to drop numbered annotation pins (#1–#8)';
+}
+
+function updatePinHud(): void {
+  updatePinBadgeAndButton();
+  if (currentMode !== '3d') {
+    hudPins.classList.add('hidden');
+    return;
+  }
+
+  const count = spatialPins.length;
+  const hasPriorTurn = count > 0 && spatialPins.every((p) => p.priorTurn);
+  const anyPriorTurn = spatialPins.some((p) => p.priorTurn);
+
+  if (pinLimitNotice) {
+    pinsStatusText.textContent = pinLimitNotice;
+    hudPins.classList.toggle('hud-pins-prior', anyPriorTurn);
+    btnPinsClear.classList.toggle('hidden', count === 0);
+    hudPins.classList.remove('hidden');
+    return;
+  }
+
+  if (count === 0) {
+    if (pinMode) {
+      pinsStatusText.textContent = `Pin mode — click 3D surface (0/${MAX_SPATIAL_PINS})`;
+      hudPins.classList.remove('hud-pins-prior');
+      btnPinsClear.classList.add('hidden');
+      hudPins.classList.remove('hidden');
+    } else {
+      hudPins.classList.add('hidden');
+    }
+    return;
+  }
+
+  btnPinsClear.classList.remove('hidden');
+  hudPins.classList.toggle('hud-pins-prior', anyPriorTurn);
+  if (hasPriorTurn) {
+    pinsStatusText.textContent = `Prior turn (${count} pin${count === 1 ? '' : 's'})`;
+  } else if (anyPriorTurn) {
+    pinsStatusText.textContent = `${count}/${MAX_SPATIAL_PINS} pins (includes prior turn)`;
+  } else {
+    pinsStatusText.textContent =
+      count === 1
+        ? `1/${MAX_SPATIAL_PINS} pin (#1)`
+        : `${count}/${MAX_SPATIAL_PINS} pins (#1–#${count})`;
+  }
+  hudPins.classList.remove('hidden');
+}
+
+function closePinPopover(): void {
+  selectedPinUid = null;
+  pinPopover.classList.add('hidden');
+  pinOverlay.querySelectorAll('.pin-marker-selected').forEach((el) => {
+    el.classList.remove('pin-marker-selected');
+  });
+}
+
+function positionPinPopover(): void {
+  if (!selectedPinUid || pinPopover.classList.contains('hidden')) {
+    return;
+  }
+  const pin = spatialPins.find((p) => p.uid === selectedPinUid);
+  if (!pin || currentMode !== '3d') {
+    closePinPopover();
+    return;
+  }
+  const { width, height } = renderer3d.getViewportCssSize();
+  if (width <= 0 || height <= 0) return;
+
+  const proj = projectWorldToScreen(pin.point, renderer3d.getViewProjectionMatrix(), width, height);
+  if (!proj.inView) {
+    closePinPopover();
+    return;
+  }
+
+  const popW = pinPopover.offsetWidth || 260;
+  const popH = pinPopover.offsetHeight || 150;
+  const margin = 10;
+  let left = proj.x + 16;
+  let top = proj.y - 24;
+  if (left + popW > width - margin) {
+    left = proj.x - popW - 16;
+  }
+  left = Math.max(margin, Math.min(width - popW - margin, left));
+  top = Math.max(margin, Math.min(height - popH - margin, top));
+
+  pinPopover.style.left = `${Math.round(left)}px`;
+  pinPopover.style.top = `${Math.round(top)}px`;
+}
+
+function openPinPopover(uid: string): void {
+  const pin = spatialPins.find((p) => p.uid === uid);
+  if (!pin || currentMode !== '3d') return;
+  selectedPinUid = uid;
+
+  pinPopoverTitle.textContent = pin.priorTurn ? `Pin #${pin.number} (Prior turn)` : `Pin #${pin.number}`;
+  pinPopoverFace.textContent = pin.faceLabel;
+  const [x, y, z] = pin.point;
+  const [nx, ny, nz] = pin.normal;
+  pinPopoverCoords.textContent =
+    `pos [${x.toFixed(2)}, ${y.toFixed(2)}, ${z.toFixed(2)}] mm · n [${nx.toFixed(2)}, ${ny.toFixed(2)}, ${nz.toFixed(2)}]`;
+  if (pin.boundsOffsets) {
+    const o = pin.boundsOffsets;
+    pinPopoverBounds.textContent =
+      `bounds: X +${o.fromMinX.toFixed(1)}/-${o.fromMaxX.toFixed(1)} · ` +
+      `Y +${o.fromMinY.toFixed(1)}/-${o.fromMaxY.toFixed(1)} · ` +
+      `Z +${o.fromMinZ.toFixed(1)}/-${o.fromMaxZ.toFixed(1)} mm`;
+    pinPopoverBounds.classList.remove('hidden');
+  } else {
+    pinPopoverBounds.textContent = '';
+    pinPopoverBounds.classList.add('hidden');
+  }
+
+  pinNoteInput.value = pin.note;
+  pinPopover.classList.remove('hidden');
+  pinOverlay.querySelectorAll<HTMLButtonElement>('.pin-marker').forEach((el) => {
+    el.classList.toggle('pin-marker-selected', el.dataset.pinUid === uid);
+  });
+  positionPinPopover();
+  pinNoteInput.focus();
+}
+
+function runPinIdleRaycastOcclusion(): void {
+  if (currentMode !== '3d' || spatialPins.length === 0) return;
+  for (const pin of spatialPins) {
+    const occluded = renderer3d.isPointOccluded(pin.point, pin.normal, true);
+    pinRaycastOcclusion.set(pin.uid, occluded);
+  }
+  isPinRaycastFresh = true;
+  updatePinOverlayPositions(false);
+}
+
+function schedulePinOcclusionRaycast(): void {
+  isPinRaycastFresh = false;
+  if (pinRaycastTimer) {
+    clearTimeout(pinRaycastTimer);
+  }
+  pinRaycastTimer = setTimeout(() => {
+    pinRaycastTimer = undefined;
+    runPinIdleRaycastOcclusion();
+  }, 120);
+}
+
+function updatePinOverlayPositions(runImmediateRaycast = false): void {
+  if (currentMode !== '3d' || spatialPins.length === 0) {
+    pinOverlay.classList.add('hidden');
+    if (selectedPinUid) closePinPopover();
+    return;
+  }
+
+  pinOverlay.classList.remove('hidden');
+  const { width, height } = renderer3d.getViewportCssSize();
+  if (width <= 0 || height <= 0) return;
+
+  const viewProj = renderer3d.getViewProjectionMatrix();
+  for (const pin of spatialPins) {
+    const marker = pinOverlay.querySelector<HTMLButtonElement>(
+      `.pin-marker[data-pin-uid="${pin.uid}"]`
+    );
+    if (!marker) continue;
+
+    const proj = projectWorldToScreen(pin.point, viewProj, width, height);
+    if (!proj.inView) {
+      marker.classList.add('hidden');
+      continue;
+    }
+
+    marker.classList.remove('hidden');
+    marker.style.left = `${proj.x.toFixed(1)}px`;
+    marker.style.top = `${proj.y.toFixed(1)}px`;
+
+    let occluded: boolean;
+    if (runImmediateRaycast) {
+      occluded = renderer3d.isPointOccluded(pin.point, pin.normal, true);
+      pinRaycastOcclusion.set(pin.uid, occluded);
+    } else if (isPinRaycastFresh && pinRaycastOcclusion.has(pin.uid)) {
+      occluded = Boolean(pinRaycastOcclusion.get(pin.uid));
+    } else {
+      occluded = renderer3d.isPointOccluded(pin.point, pin.normal, false);
+    }
+    marker.classList.toggle('pin-marker-occluded', occluded);
+  }
+
+  if (runImmediateRaycast) {
+    isPinRaycastFresh = true;
+  }
+  if (selectedPinUid) {
+    positionPinPopover();
+  }
+}
+
+function handleCameraChanged(): void {
+  if (spatialPins.length === 0 || currentMode !== '3d') return;
+  updatePinOverlayPositions(false);
+  schedulePinOcclusionRaycast();
+}
+
+function rebuildPinMarkers(): void {
+  pinOverlay.innerHTML = '';
+  for (const pin of spatialPins) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'pin-marker';
+    btn.dataset.pinUid = pin.uid;
+    btn.textContent = String(pin.number);
+    btn.title = pin.note.trim()
+      ? `Pin #${pin.number} (${pin.faceLabel}): ${pin.note.trim()}`
+      : `Pin #${pin.number} (${pin.faceLabel}) — click to add note`;
+    btn.classList.toggle('pin-marker-prior', pin.priorTurn);
+    btn.classList.toggle('pin-marker-selected', pin.uid === selectedPinUid);
+    btn.classList.toggle('pin-marker-has-note', Boolean(pin.note.trim()));
+    btn.addEventListener('pointerdown', (e) => e.stopPropagation());
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openPinPopover(pin.uid);
+    });
+    pinOverlay.appendChild(btn);
+  }
+  updatePinOverlayPositions(true);
+  updatePinHud();
+}
+
+function renumberPins(): void {
+  spatialPins.forEach((pin, idx) => {
+    pin.number = idx + 1;
+  });
+}
+
+function deletePin(uid: string): void {
+  spatialPins = spatialPins.filter((p) => p.uid !== uid);
+  pinRaycastOcclusion.delete(uid);
+  if (selectedPinUid === uid) {
+    closePinPopover();
+  }
+  renumberPins();
+  rebuildPinMarkers();
+}
+
+function clearAllPins(): void {
+  spatialPins = [];
+  pinRaycastOcclusion.clear();
+  isPinRaycastFresh = false;
+  if (pinRaycastTimer) {
+    clearTimeout(pinRaycastTimer);
+    pinRaycastTimer = undefined;
+  }
+  pinLimitNotice = null;
+  if (pinLimitTimer) {
+    clearTimeout(pinLimitTimer);
+    pinLimitTimer = undefined;
+  }
+  closePinPopover();
+  pinOverlay.innerHTML = '';
+  pinOverlay.classList.add('hidden');
+  updatePinHud();
+}
+
+function transitionPinsToPriorTurn(): void {
+  if (spatialPins.length === 0) return;
+  for (const pin of spatialPins) {
+    pin.priorTurn = true;
+  }
+  closePinPopover();
+  rebuildPinMarkers();
+}
+
+function handleSurfacePick(hit: SurfacePickResult): void {
+  if (currentMode !== '3d') return;
+  if (spatialPins.length >= MAX_SPATIAL_PINS) {
+    pinLimitNotice = `Max ${MAX_SPATIAL_PINS} pins reached — delete or clear to add more`;
+    if (pinLimitTimer) clearTimeout(pinLimitTimer);
+    pinLimitTimer = setTimeout(() => {
+      pinLimitNotice = null;
+      pinLimitTimer = undefined;
+      updatePinHud();
+    }, 2600);
+    updatePinHud();
+    return;
+  }
+
+  const uid = `pin_${++pinUidCounter}`;
+  const pin: SpatialPin = {
+    uid,
+    number: spatialPins.length + 1,
+    point: [hit.point[0], hit.point[1], hit.point[2]],
+    normal: [hit.normal[0], hit.normal[1], hit.normal[2]],
+    faceLabel: classifyCardinalFace(hit.normal),
+    boundsOffsets: currentBounds ? computeBoundsOffsets(hit.point, currentBounds) : null,
+    note: '',
+    priorTurn: false,
+  };
+  spatialPins.push(pin);
+  pinRaycastOcclusion.set(uid, false);
+  rebuildPinMarkers();
+  openPinPopover(uid);
+}
+
+function collectVisiblePinCallouts(): VisiblePinCallout[] {
+  if (currentMode !== '3d' || spatialPins.length === 0) {
+    return [];
+  }
+  const viewProj = renderer3d.getViewProjectionMatrix();
+  const callouts: VisiblePinCallout[] = [];
+  for (const pin of spatialPins) {
+    const proj = projectWorldToScreen(pin.point, viewProj, 1, 1);
+    if (!proj.inView) continue;
+    const occluded = renderer3d.isPointOccluded(pin.point, pin.normal, true);
+    pinRaycastOcclusion.set(pin.uid, occluded);
+    if (occluded) continue;
+    callouts.push({
+      number: pin.number,
+      normX: proj.x,
+      normY: proj.y,
+      priorTurn: pin.priorTurn,
+    });
+  }
+  isPinRaycastFresh = true;
+  return callouts;
+}
 
 function applyHostContext(hostCtx: Record<string, unknown>): void {
   const rootStyle = document.documentElement.style;
@@ -214,12 +610,30 @@ function applyHostContext(hostCtx: Record<string, unknown>): void {
     canWriteFile = agyRes.write;
     btnCustomizerSave.classList.toggle('hidden', !canWriteFile || !currentFileUri);
   }
+
+  const agyUi = hostCtx['com.google.antigravity/ui'] as { entrypoint?: string } | undefined;
+  if (
+    hostCtx.entrypoint !== undefined ||
+    agyUi?.entrypoint !== undefined ||
+    hostCtx.displayMode !== undefined
+  ) {
+    isGlobalHostView =
+      hostCtx.entrypoint === 'global' ||
+      agyUi?.entrypoint === 'global' ||
+      hostCtx.displayMode === 'global';
+    updateAgentDispatchVisibility();
+  }
+
   renderer3d.refreshThemeColors();
 }
 
 function handleMeasurementUpdate(state: MeasurementState): void {
   currentMeasurement = state;
-  if (!measureMode) {
+  if (!measureMode && !state.p1) {
+    hudMeasure.classList.add('hidden');
+    return;
+  }
+  if (!measureMode && state.p1 && !state.p2) {
     hudMeasure.classList.add('hidden');
     return;
   }
@@ -444,12 +858,42 @@ function renderCustomizerUI(parameters: CustomizerParameter[]): void {
   }
 }
 
+let pendingExternalPinTransition = false;
+
+function syncPinsAfterRender(wasExternal: boolean, mode: '3d' | '2d'): void {
+  const nextIdentity = currentProjectId || currentFileUri || currentDisplayName || 'model';
+  const switchedModel = Boolean(lastModelIdentity) && nextIdentity !== lastModelIdentity;
+  lastModelIdentity = nextIdentity;
+
+  if (mode === '2d') {
+    setPinModeEnabled(false);
+    pinOverlay.classList.add('hidden');
+    closePinPopover();
+    updatePinHud();
+    return;
+  }
+
+  if (switchedModel) {
+    clearAllPins();
+  } else if (wasExternal && spatialPins.length > 0) {
+    transitionPinsToPriorTurn();
+  } else if (spatialPins.length > 0) {
+    updatePinOverlayPositions(true);
+    updatePinHud();
+  } else {
+    updatePinHud();
+  }
+}
+
 function applyRenderResult(
   payload: RenderPayload,
   preserveCamera: boolean,
   isExternalToolResult = false
 ): void {
   setSpinner(false);
+  if (isExternalToolResult) {
+    pendingExternalPinTransition = true;
+  }
   if (payload.displayName) {
     currentDisplayName = payload.displayName;
     hudFile.textContent = currentDisplayName;
@@ -487,7 +931,10 @@ function applyRenderResult(
   renderConsoleLogs(payload.logs ?? [], payload.error);
 
   if (payload.empty) {
+    pendingExternalPinTransition = false;
     exitDiffMode(false);
+    clearAllPins();
+    setPinModeEnabled(false);
     hudFile.textContent = 'OpenSCAD Preview';
     hudStats.textContent = 'No file selected';
     showEmptyState(
@@ -498,11 +945,13 @@ function applyRenderResult(
   }
 
   if (payload.cancelled) {
+    pendingExternalPinTransition = false;
     hudStats.textContent = 'Render cancelled';
     return;
   }
 
   if (!payload.ok) {
+    pendingExternalPinTransition = false;
     exitDiffMode(false);
     hudStats.textContent = payload.timedOut
       ? `Timed out (${Math.round(payload.durationMs ?? 0)} ms)`
@@ -522,6 +971,9 @@ function applyRenderResult(
     void fetchDeferredMesh(payload, preserveCamera);
     return;
   }
+
+  const wasExternal = pendingExternalPinTransition;
+  pendingExternalPinTransition = false;
 
   hideEmptyState();
   if (payload.isDiff && payload.dataText && payload.headDataText) {
@@ -543,6 +995,7 @@ function applyRenderResult(
       hudDiff.classList.remove('hidden');
       btnDiff.classList.add('active');
       setDiffUiMode('overlay');
+      syncPinsAfterRender(wasExternal, '3d');
       if (!isStandaloneMode) {
         rpcNotify('ui/notifications/size-changed', { height: 520 });
       }
@@ -563,6 +1016,7 @@ function applyRenderResult(
     try {
       viewer2d.setSvg(payload.dataText, preserveCamera);
       hudStats.textContent = `2D SVG · ${Math.round(payload.durationMs ?? 0)} ms${cachedSuffix}`;
+      syncPinsAfterRender(wasExternal, '2d');
     } catch (err) {
       showEmptyState('SVG Parse Error', err instanceof Error ? err.message : String(err));
     }
@@ -580,6 +1034,7 @@ function applyRenderResult(
       hudStats.textContent =
         `${sx.toFixed(1)} × ${sy.toFixed(1)} × ${sz.toFixed(1)} mm · ` +
         `${mesh.triangleCount.toLocaleString()} tris · ${Math.round(payload.durationMs ?? 0)} ms${cachedSuffix}`;
+      syncPinsAfterRender(wasExternal, '3d');
       if (!isStandaloneMode) {
         rpcNotify('ui/notifications/size-changed', { height: 520 });
       }
@@ -769,8 +1224,10 @@ async function triggerExport(format: ExportFormat): Promise<void> {
     try {
       const b64 =
         currentMode === '2d'
-          ? await viewer2d.capturePngBase64()
-          : renderer3d.capturePngBase64();
+          ? await viewer2d.capturePngBase64(SNAPSHOT_MAX_WIDTH)
+          : spatialPins.length > 0
+            ? renderer3d.captureAnnotatedPngBase64(collectVisiblePinCallouts(), SNAPSHOT_MAX_WIDTH)
+            : renderer3d.capturePngBase64(SNAPSHOT_MAX_WIDTH);
       triggerBrowserDownload(
         new Blob([base64ToArrayBuffer(b64)], { type: 'image/png' }),
         `${baseName}.png`
@@ -810,34 +1267,111 @@ async function triggerExport(format: ExportFormat): Promise<void> {
   }
 }
 
-async function attachModelContextToChat(): Promise<void> {
-  if (!canUpdateModelContext) return;
-  const lines = [`OpenSCAD Model: ${currentDisplayName} (${currentMode.toUpperCase()})`];
-  if (currentBounds) {
-    const [sx, sy, sz] = currentBounds.size;
-    lines.push(
-      `Dimensions: ${sx.toFixed(2)} × ${sy.toFixed(2)} × ${sz.toFixed(2)} mm (${currentTriangleCount.toLocaleString()} triangles)`
-    );
-  }
-  const overrideEntries = Object.entries(customizerOverrides);
-  if (overrideEntries.length > 0) {
-    lines.push(
-      `Active Customizer overrides: ${overrideEntries.map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(', ')}`
-    );
-  }
-  if (currentMeasurement.p1 && currentMeasurement.p2 && currentMeasurement.distance !== null) {
-    lines.push(`Measured distance: ${currentMeasurement.distance.toFixed(2)} mm`);
+async function captureAndSaveSnapshot(): Promise<string | null> {
+  if (isStandaloneMode) {
+    return null;
   }
   try {
-    await rpcRequest('ui/update-model-context', {
-      content: [{ type: 'text', text: lines.join('\n') }],
+    const pngBase64 =
+      currentMode === '2d'
+        ? await viewer2d.capturePngBase64(SNAPSHOT_MAX_WIDTH)
+        : renderer3d.captureAnnotatedPngBase64(collectVisiblePinCallouts(), SNAPSHOT_MAX_WIDTH);
+    if (!pngBase64) {
+      return null;
+    }
+    const res = await rpcRequest('tools/call', {
+      name: 'render_scad',
+      arguments: {
+        action: 'save_snapshot',
+        projectId: currentProjectId ?? undefined,
+        displayName: currentDisplayName,
+        pngBase64,
+      },
     });
-    btnAttach.textContent = 'Attached ✓';
-    setTimeout(() => {
-      btnAttach.textContent = 'Attach';
-    }, 1500);
+    const sc = res.structuredContent as { ok?: boolean; snapshotPath?: string } | undefined;
+    if (sc?.ok && typeof sc.snapshotPath === 'string') {
+      return sc.snapshotPath;
+    }
   } catch {
-    // Host does not support updateModelContext
+    // Gracefully fall back to text-only dispatch (e.g. when 2D sandbox CSP blocks blob rasterization)
+  }
+  return null;
+}
+
+function flashButtonLabel(button: HTMLButtonElement, tempText: string, restoreText: string): void {
+  button.textContent = tempText;
+  setTimeout(() => {
+    button.textContent = restoreText;
+  }, 1500);
+}
+
+async function dispatchToAgent(mode: 'attach' | 'message' | 'new_thread'): Promise<void> {
+  if (isStandaloneMode || isGlobalHostView) return;
+  if (mode === 'attach' && !canUpdateModelContext) return;
+  if (mode === 'message' && !canSendMessage) return;
+  if (mode === 'new_thread' && !canSendNewThread) return;
+
+  const button =
+    mode === 'attach'
+      ? btnAttach
+      : mode === 'new_thread'
+        ? btnSendNewThread
+        : btnSendAgent;
+  const idleLabel =
+    mode === 'attach'
+      ? 'Attach'
+      : mode === 'new_thread'
+        ? 'New Thread'
+        : 'Send to Agent';
+
+  button.disabled = true;
+  try {
+    const snapshotPath = await captureAndSaveSnapshot();
+    const promptText = formatSpatialPromptPayload({
+      displayName: currentDisplayName,
+      mode: currentMode,
+      bounds: currentBounds,
+      triangleCount: currentTriangleCount,
+      cameraPose: currentMode === '3d' ? renderer3d.getCameraPoseSummary() : null,
+      pins: spatialPins,
+      overrides: customizerOverrides,
+      measurement: currentMeasurement,
+      snapshotPath,
+    });
+
+    if (mode === 'attach') {
+      await rpcRequest('ui/update-model-context', {
+        content: [{ type: 'text', text: promptText }],
+      });
+      flashButtonLabel(btnAttach, 'Attached ✓', idleLabel);
+      return;
+    }
+
+    const msgParams: Record<string, unknown> = {
+      role: 'user',
+      content: [{ type: 'text', text: promptText }],
+    };
+    if (mode === 'new_thread') {
+      msgParams._meta = {
+        'com.google.antigravity/message': { target: 'new' },
+      };
+    }
+
+    try {
+      await rpcRequest('ui/message', msgParams);
+      flashButtonLabel(button, 'Sent ✓', idleLabel);
+    } catch {
+      if (canUpdateModelContext) {
+        await rpcRequest('ui/update-model-context', {
+          content: [{ type: 'text', text: promptText }],
+        });
+        flashButtonLabel(button, 'Attached ✓', idleLabel);
+      }
+    }
+  } catch {
+    // Host does not support this dispatch method
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -846,6 +1380,8 @@ async function loadAntigravityFile(name: string, resourceUri: string): Promise<v
   currentFileUri = resourceUri;
   currentProjectId = null;
   currentDisplayName = name;
+  clearAllPins();
+  lastModelIdentity = resourceUri;
   hudFile.textContent = name;
   setSpinner(true, `Loading ${name}...`);
   try {
@@ -891,7 +1427,9 @@ btnCancelRender?.addEventListener('click', () => {
     // Ignore cancel transport error if render already completed
   });
 });
-btnAttach.addEventListener('click', () => void attachModelContextToChat());
+btnSendAgent.addEventListener('click', () => void dispatchToAgent('message'));
+btnSendNewThread.addEventListener('click', () => void dispatchToAgent('new_thread'));
+btnAttach.addEventListener('click', () => void dispatchToAgent('attach'));
 
 document.querySelectorAll<HTMLButtonElement>('.preset').forEach((btn) => {
   btn.addEventListener('click', () => {
@@ -926,11 +1464,49 @@ btnWireframe.addEventListener('click', () => {
 });
 btnMeasure.addEventListener('click', () => {
   measureMode = !measureMode;
+  if (measureMode && pinMode) {
+    setPinModeEnabled(false);
+  }
   btnMeasure.classList.toggle('active', measureMode);
   renderer3d.setMeasureMode(measureMode);
   handleMeasurementUpdate({ p1: null, p2: null, distance: null });
 });
 btnMeasureClear.addEventListener('click', () => renderer3d.clearMeasurement());
+
+btnPin.addEventListener('click', () => {
+  if (currentMode === '2d') return;
+  setPinModeEnabled(!pinMode);
+});
+btnPinsClear.addEventListener('click', () => clearAllPins());
+pinPopover.addEventListener('pointerdown', (e) => e.stopPropagation());
+pinNoteInput.addEventListener('input', () => {
+  if (!selectedPinUid) return;
+  const pin = spatialPins.find((p) => p.uid === selectedPinUid);
+  if (!pin) return;
+  pin.note = pinNoteInput.value;
+  const marker = pinOverlay.querySelector<HTMLButtonElement>(
+    `.pin-marker[data-pin-uid="${pin.uid}"]`
+  );
+  if (marker) {
+    marker.classList.toggle('pin-marker-has-note', Boolean(pin.note.trim()));
+    marker.title = pin.note.trim()
+      ? `Pin #${pin.number} (${pin.faceLabel}): ${pin.note.trim()}`
+      : `Pin #${pin.number} (${pin.faceLabel}) — click to add note`;
+  }
+});
+pinNoteInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' || e.key === 'Escape') {
+    e.preventDefault();
+    closePinPopover();
+  }
+});
+btnPinDone.addEventListener('click', () => closePinPopover());
+btnPinPopoverClose.addEventListener('click', () => closePinPopover());
+btnPinDelete.addEventListener('click', () => {
+  if (selectedPinUid) {
+    deletePin(selectedPinUid);
+  }
+});
 
 btnDiff.addEventListener('click', () => {
   if (renderer3d.isDiffMode()) {
@@ -1040,9 +1616,11 @@ window.addEventListener('message', (event: MessageEvent<JsonRpcMessage>) => {
 });
 
 const resizeObserver = new ResizeObserver(() => renderer3d.resize());
-resizeObserver.observe(document.getElementById('viewport-container')!);
+resizeObserver.observe(viewportContainer);
 
 window.addEventListener('unload', () => {
+  if (pinRaycastTimer) clearTimeout(pinRaycastTimer);
+  if (pinLimitTimer) clearTimeout(pinLimitTimer);
   resizeObserver.disconnect();
   renderer3d.dispose();
 });
@@ -1059,6 +1637,8 @@ if (preloadedPayload && typeof preloadedPayload.ok === 'boolean') {
     window.matchMedia('(prefers-color-scheme: light)').matches;
   applyHostContext({ theme: prefersLight ? 'light' : 'dark' });
   btnRender.classList.add('hidden');
+  btnSendAgent.classList.add('hidden');
+  btnSendNewThread.classList.add('hidden');
   btnAttach.classList.add('hidden');
   btnCustomizer.classList.add('hidden');
   btnDiff.classList.add('hidden');
@@ -1088,11 +1668,26 @@ if (preloadedPayload && typeof preloadedPayload.ok === 'boolean') {
         protocolVersion: '2026-01-26',
       });
       const hostCaps = (initResult.hostCapabilities ?? {}) as Record<string, unknown>;
-      canUpdateModelContext = Boolean(hostCaps.updateModelContext);
-      btnAttach.classList.toggle('hidden', !canUpdateModelContext);
-
       const hostCtx = (initResult.hostContext ?? {}) as Record<string, unknown>;
+      const agyUi = hostCtx['com.google.antigravity/ui'] as { entrypoint?: string } | undefined;
+      isGlobalHostView =
+        hostCtx.entrypoint === 'global' ||
+        agyUi?.entrypoint === 'global' ||
+        hostCtx.displayMode === 'global';
+
+      canUpdateModelContext = Boolean(hostCaps.updateModelContext);
+      const hostCapExtensions = (hostCaps.extensions ?? {}) as Record<string, unknown>;
+      const hasMessageCap = Boolean(
+        hostCaps.message ||
+          hostCaps.sendMessage ||
+          hostCaps['com.google.antigravity/message'] ||
+          hostCapExtensions['com.google.antigravity/message']
+      );
+      canSendMessage = hasMessageCap;
+      canSendNewThread = hasMessageCap;
+
       applyHostContext(hostCtx);
+      updateAgentDispatchVisibility();
       rpcNotify('ui/notifications/initialized', {});
       rpcNotify('ui/notifications/size-changed', { height: 520 });
     } catch {

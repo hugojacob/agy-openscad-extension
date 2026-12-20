@@ -20,6 +20,7 @@ import {
   parseCustomizerParameters,
 } from '../shared/openscadParser.ts';
 import type { RenderBackend, WorkspaceFilePayload } from '../shared/protocol.ts';
+import { saveSnapshotPng } from './snapshotStore.ts';
 import {
   WasmWorkerPool,
   computeDepsSha256,
@@ -1160,11 +1161,12 @@ const TOOLS = [
   },
   {
     name: 'render_scad',
-    description: 'App-only helper tool for rendering or cancelling OpenSCAD renders from the MCP App viewer.',
+    description:
+      'App-only helper tool for rendering, cancelling renders, or saving annotated PNG snapshots from the MCP App viewer.',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['render', 'cancel'] },
+        action: { type: 'string', enum: ['render', 'cancel', 'save_snapshot'] },
         code: { type: 'string' },
         projectId: { type: 'string' },
         displayName: { type: 'string' },
@@ -1172,6 +1174,10 @@ const TOOLS = [
         overrides: { type: 'object' },
         exportFormat: { type: 'string', enum: ['off', 'stl', '3mf', 'svg'] },
         deferredMeshId: { type: 'string' },
+        pngBase64: {
+          type: 'string',
+          description: 'Base64-encoded PNG image (<= 1 MiB) when action is save_snapshot.',
+        },
         requestKey: { type: 'string' },
         supersedeKey: { type: 'string' },
         timeoutMs: { type: 'number' },
@@ -1342,6 +1348,65 @@ async function handleRequest(req: JsonRpcRequest): Promise<void> {
               },
             },
           });
+          return;
+        }
+
+        if (toolName === 'render_scad' && args.action === 'save_snapshot') {
+          try {
+            if (typeof args.pngBase64 !== 'string') {
+              throw new Error('Missing required pngBase64 string for save_snapshot.');
+            }
+            const projPath =
+              typeof args.projectId === 'string'
+                ? authorizedProjects.get(args.projectId)
+                : undefined;
+            const snapDisplayName =
+              typeof args.displayName === 'string' && args.displayName.trim()
+                ? args.displayName.trim()
+                : projPath
+                  ? basename(projPath)
+                  : 'model.scad';
+
+            const saved = saveSnapshotPng({
+              pngBase64: args.pngBase64,
+              displayName: snapDisplayName,
+            });
+            sendJsonRpc({
+              jsonrpc: '2.0',
+              id,
+              result: {
+                isError: false,
+                content: [
+                  {
+                    type: 'text',
+                    text: `Saved annotated PNG snapshot (${saved.width}×${saved.height}, ${saved.bytes} bytes): ${saved.path}`,
+                  },
+                ],
+                structuredContent: {
+                  ok: true,
+                  snapshotPath: saved.path,
+                  width: saved.width,
+                  height: saved.height,
+                  bytes: saved.bytes,
+                  prunedCount: saved.prunedCount,
+                },
+              },
+            });
+          } catch (snapErr) {
+            const errMsg = snapErr instanceof Error ? snapErr.message : String(snapErr);
+            sendJsonRpc({
+              jsonrpc: '2.0',
+              id,
+              result: {
+                isError: true,
+                content: [{ type: 'text', text: `Failed to save snapshot: ${errMsg}` }],
+                structuredContent: {
+                  ok: false,
+                  error: errMsg,
+                },
+              },
+            });
+          }
           return;
         }
 
