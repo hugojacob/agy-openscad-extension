@@ -29,6 +29,11 @@ interface RenderPayload {
   ok?: boolean;
   empty?: boolean;
   isDiff?: boolean;
+  cancelled?: boolean;
+  superseded?: boolean;
+  timedOut?: boolean;
+  cacheHit?: boolean;
+  depsSha256?: string;
   headRef?: string;
   error?: string;
   mode?: '3d' | '2d';
@@ -128,6 +133,7 @@ const hudMeasure = document.getElementById('hud-measure') as HTMLDivElement;
 const measureText = document.getElementById('measure-text') as HTMLSpanElement;
 const spinner = document.getElementById('spinner') as HTMLDivElement;
 const spinnerText = document.getElementById('spinner-text') as HTMLSpanElement;
+const btnCancelRender = document.getElementById('btn-cancel-render') as HTMLButtonElement | null;
 const emptyState = document.getElementById('empty-state') as HTMLDivElement;
 const emptyTitle = document.getElementById('empty-title') as HTMLHeadingElement;
 const emptyMessage = document.getElementById('empty-message') as HTMLParagraphElement;
@@ -145,6 +151,7 @@ let activeDiffMode: DiffDisplayMode = 'overlay';
 let isStandaloneMode = false;
 let currentMeasurement: MeasurementState = { p1: null, p2: null, distance: null };
 let renderGeneration = 0;
+let activeRequestKey: string | null = null;
 let canWriteFile = false;
 let canUpdateModelContext = false;
 let showGrid = true;
@@ -232,10 +239,26 @@ function handleMeasurementUpdate(state: MeasurementState): void {
   }
 }
 
-function setSpinner(visible: boolean, text = 'Rendering with OpenSCAD WASM...'): void {
+function getSupersedeKey(prefix = 'render'): string {
+  const identity = currentProjectId || currentFileUri || currentDisplayName || 'model';
+  return `${prefix}:${identity}`;
+}
+
+function setSpinner(
+  visible: boolean,
+  text = 'Rendering with OpenSCAD WASM...',
+  cancellable = false
+): void {
   spinnerText.textContent = text;
   spinner.classList.toggle('hidden', !visible);
   btnRender.disabled = visible;
+  if (btnCancelRender) {
+    btnCancelRender.classList.toggle('hidden', !visible || !cancellable || isStandaloneMode);
+    btnCancelRender.disabled = false;
+  }
+  if (!visible) {
+    activeRequestKey = null;
+  }
 }
 
 function showEmptyState(title: string, msg: string): void {
@@ -474,11 +497,22 @@ function applyRenderResult(
     return;
   }
 
+  if (payload.cancelled) {
+    hudStats.textContent = 'Render cancelled';
+    return;
+  }
+
   if (!payload.ok) {
     exitDiffMode(false);
-    hudStats.textContent = `Error (${Math.round(payload.durationMs ?? 0)} ms)`;
+    hudStats.textContent = payload.timedOut
+      ? `Timed out (${Math.round(payload.durationMs ?? 0)} ms)`
+      : `Error (${Math.round(payload.durationMs ?? 0)} ms)`;
     showEmptyState(
-      payload.isDiff ? 'Diff Unavailable' : 'Render Failed',
+      payload.timedOut
+        ? 'Render Timed Out'
+        : payload.isDiff
+          ? 'Diff Unavailable'
+          : 'Render Failed',
       payload.error || 'OpenSCAD render failed.'
     );
     return;
@@ -519,6 +553,7 @@ function applyRenderResult(
   }
 
   exitDiffMode(false);
+  const cachedSuffix = payload.cacheHit ? ' (cached)' : '';
   if (payload.mode === '2d' && payload.dataText) {
     currentMode = '2d';
     currentBounds = null;
@@ -527,7 +562,7 @@ function applyRenderResult(
     viewer2dEl.classList.remove('hidden');
     try {
       viewer2d.setSvg(payload.dataText, preserveCamera);
-      hudStats.textContent = `2D SVG · ${Math.round(payload.durationMs ?? 0)} ms`;
+      hudStats.textContent = `2D SVG · ${Math.round(payload.durationMs ?? 0)} ms${cachedSuffix}`;
     } catch (err) {
       showEmptyState('SVG Parse Error', err instanceof Error ? err.message : String(err));
     }
@@ -544,7 +579,7 @@ function applyRenderResult(
       const [sx, sy, sz] = mesh.bounds.size;
       hudStats.textContent =
         `${sx.toFixed(1)} × ${sy.toFixed(1)} × ${sz.toFixed(1)} mm · ` +
-        `${mesh.triangleCount.toLocaleString()} tris · ${Math.round(payload.durationMs ?? 0)} ms`;
+        `${mesh.triangleCount.toLocaleString()} tris · ${Math.round(payload.durationMs ?? 0)} ms${cachedSuffix}`;
       if (!isStandaloneMode) {
         rpcNotify('ui/notifications/size-changed', { height: 520 });
       }
@@ -584,7 +619,9 @@ function exitDiffMode(restoreNormal = true): void {
 async function requestServerDiff(): Promise<void> {
   if (!currentProjectId) return;
   const gen = ++renderGeneration;
-  setSpinner(true, `Diffing ${currentDisplayName} vs HEAD...`);
+  const reqKey = `diff_${gen}`;
+  activeRequestKey = reqKey;
+  setSpinner(true, `Diffing ${currentDisplayName} vs HEAD...`, true);
   try {
     const res = await rpcRequest('tools/call', {
       name: 'diff_openscad',
@@ -592,6 +629,8 @@ async function requestServerDiff(): Promise<void> {
         projectId: currentProjectId,
         displayName: currentDisplayName,
         overrides: customizerOverrides,
+        requestKey: reqKey,
+        supersedeKey: getSupersedeKey('diff'),
       },
     });
     if (gen !== renderGeneration) return;
@@ -698,11 +737,17 @@ function buildRenderArgs(exportFormat?: 'off' | 'stl' | '3mf' | 'svg'): Record<s
 async function requestServerRender(preserveCamera: boolean): Promise<void> {
   if (!currentProjectId && !currentSourceCode) return;
   const gen = ++renderGeneration;
-  setSpinner(true, `Rendering ${currentDisplayName}...`);
+  const reqKey = `req_${gen}`;
+  activeRequestKey = reqKey;
+  setSpinner(true, `Rendering ${currentDisplayName}...`, true);
   try {
     const res = await rpcRequest('tools/call', {
       name: 'render_scad',
-      arguments: buildRenderArgs(),
+      arguments: {
+        ...buildRenderArgs(),
+        requestKey: reqKey,
+        supersedeKey: getSupersedeKey('render'),
+      },
     });
     if (gen !== renderGeneration) return;
     const sc = res.structuredContent as RenderPayload | undefined;
@@ -831,6 +876,21 @@ async function loadAntigravityFile(name: string, resourceUri: string): Promise<v
 
 // Toolbar bindings
 btnRender.addEventListener('click', () => void requestServerRender(true));
+btnCancelRender?.addEventListener('click', () => {
+  const keyToCancel = activeRequestKey;
+  renderGeneration++;
+  setSpinner(false);
+  hudStats.textContent = 'Render cancelled';
+  void rpcRequest('tools/call', {
+    name: 'render_scad',
+    arguments: {
+      action: 'cancel',
+      requestKey: keyToCancel ?? undefined,
+    },
+  }).catch(() => {
+    // Ignore cancel transport error if render already completed
+  });
+});
 btnAttach.addEventListener('click', () => void attachModelContextToChat());
 
 document.querySelectorAll<HTMLButtonElement>('.preset').forEach((btn) => {

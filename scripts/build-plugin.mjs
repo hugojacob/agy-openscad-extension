@@ -17,7 +17,66 @@ const WASM_DST = join(PLUGIN_DIR, 'wasm');
 
 mkdirSync(SCRIPTS_DIR, { recursive: true });
 
-function bundleOffline(entryPath, format, keepNodeBuiltins = false) {
+function mergeNodeImports(rawStatements) {
+  const bySpecifier = new Map();
+
+  for (const stmt of rawStatements) {
+    const match = stmt.match(/^\s*import\s+(type\s+)?([\s\S]*?)\s+from\s+['"](node:[^'"]+)['"];?\s*$/);
+    if (!match || match[1]) {
+      continue;
+    }
+    const clause = match[2].trim();
+    const spec = match[3];
+    let entry = bySpecifier.get(spec);
+    if (!entry) {
+      entry = { defaultName: null, namespaceName: null, named: new Set() };
+      bySpecifier.set(spec, entry);
+    }
+
+    if (clause.startsWith('*')) {
+      const nsMatch = clause.match(/^\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)$/);
+      if (nsMatch) {
+        entry.namespaceName = nsMatch[1];
+      }
+      continue;
+    }
+
+    const braceStart = clause.indexOf('{');
+    const braceEnd = clause.lastIndexOf('}');
+    if (braceStart !== -1 && braceEnd > braceStart) {
+      const prefix = clause.slice(0, braceStart).replace(/,\s*$/, '').trim();
+      if (prefix) {
+        entry.defaultName = prefix;
+      }
+      const inside = clause.slice(braceStart + 1, braceEnd);
+      for (const rawItem of inside.split(',')) {
+        const cleaned = rawItem.replace(/\s+/g, ' ').trim();
+        if (!cleaned || cleaned.startsWith('type ')) continue;
+        entry.named.add(cleaned);
+      }
+    } else if (clause) {
+      entry.defaultName = clause;
+    }
+  }
+
+  const lines = [];
+  for (const [spec, entry] of [...bySpecifier.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    if (entry.namespaceName) {
+      lines.push(`import * as ${entry.namespaceName} from '${spec}';`);
+    }
+    const namedList = [...entry.named].sort();
+    if (entry.defaultName && namedList.length > 0) {
+      lines.push(`import ${entry.defaultName}, { ${namedList.join(', ')} } from '${spec}';`);
+    } else if (entry.defaultName) {
+      lines.push(`import ${entry.defaultName} from '${spec}';`);
+    } else if (namedList.length > 0) {
+      lines.push(`import { ${namedList.join(', ')} } from '${spec}';`);
+    }
+  }
+  return lines;
+}
+
+function bundleOffline(entryPath, format, keepNodeBuiltins = false, addShebang = format !== 'iife') {
   const visited = new Set();
   const ordered = [];
   const nodeImports = [];
@@ -51,7 +110,10 @@ function bundleOffline(entryPath, format, keepNodeBuiltins = false) {
 
   const chunks = [];
   if (keepNodeBuiltins && nodeImports.length > 0) {
-    chunks.push([...new Set(nodeImports)].join('\n'));
+    const merged = mergeNodeImports(nodeImports);
+    if (merged.length > 0) {
+      chunks.push(merged.join('\n'));
+    }
   }
 
   for (const mod of ordered) {
@@ -65,7 +127,7 @@ function bundleOffline(entryPath, format, keepNodeBuiltins = false) {
   if (format === 'iife') {
     return `(() => {\n"use strict";\n${chunks.join('\n\n')}\n})();\n`;
   }
-  return `#!/usr/bin/env node\n${chunks.join('\n\n')}\n`;
+  return `${addShebang ? '#!/usr/bin/env node\n' : ''}${chunks.join('\n\n')}\n`;
 }
 
 async function buildBundles() {
@@ -88,6 +150,14 @@ async function buildBundles() {
       target: 'node22',
       banner: { js: '#!/usr/bin/env node' },
     });
+    await esbuild.build({
+      entryPoints: [join(ROOT, 'src/mcp-app/wasmWorker.ts')],
+      outfile: join(SCRIPTS_DIR, 'wasm-worker.mjs'),
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      target: 'node22',
+    });
     const viewerResult = await esbuild.build({
       entryPoints: [join(ROOT, 'src/mcp-app/viewer.ts')],
       bundle: true,
@@ -100,9 +170,11 @@ async function buildBundles() {
     viewerJs = viewerResult.outputFiles[0].text;
   } else {
     console.log('[build-plugin] esbuild not installed; using Node 22 built-in TypeScript bundler...');
-    const serverCode = bundleOffline(join(ROOT, 'src/mcp-app/server.ts'), 'esm', true);
+    const serverCode = bundleOffline(join(ROOT, 'src/mcp-app/server.ts'), 'esm', true, true);
     writeFileSync(join(SCRIPTS_DIR, 'mcp-server.mjs'), serverCode);
-    viewerJs = bundleOffline(join(ROOT, 'src/mcp-app/viewer.ts'), 'iife', false);
+    const workerCode = bundleOffline(join(ROOT, 'src/mcp-app/wasmWorker.ts'), 'esm', true, false);
+    writeFileSync(join(SCRIPTS_DIR, 'wasm-worker.mjs'), workerCode);
+    viewerJs = bundleOffline(join(ROOT, 'src/mcp-app/viewer.ts'), 'iife', false, false);
   }
 
   chmodSync(join(SCRIPTS_DIR, 'mcp-server.mjs'), 0o755);
@@ -227,6 +299,7 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
         <div id="spinner" class="spinner-overlay hidden">
           <div class="spinner"></div>
           <span id="spinner-text">Rendering with OpenSCAD WASM...</span>
+          <button id="btn-cancel-render" class="btn hidden" title="Cancel active render">Cancel</button>
         </div>
         <div id="empty-state" class="empty-state hidden">
           <div class="empty-card">
@@ -298,7 +371,9 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
   }
 
   const htmlKb = (Buffer.byteLength(viewerHtml, 'utf8') / 1024).toFixed(1);
-  console.log(`[build-plugin] Built antigravity-plugin/scripts/mcp-server.mjs and viewer.html (${htmlKb} KB)`);
+  console.log(
+    `[build-plugin] Built antigravity-plugin/scripts/mcp-server.mjs, wasm-worker.mjs, and viewer.html (${htmlKb} KB)`
+  );
 }
 
 buildBundles().catch((err) => {
