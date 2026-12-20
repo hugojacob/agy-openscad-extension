@@ -33,8 +33,8 @@ Download and extract the `openscad-preview-antigravity-plugin-<version>.tar.gz` 
 
 ```bash
 tar -xzf openscad-preview-antigravity-plugin-1.2.1.tar.gz
-agy plugin validate --strict ./antigravity-plugin
-agy plugin install ./antigravity-plugin
+agy plugin validate --strict ./openscad-preview-antigravity-plugin-1.2.1
+agy plugin install ./openscad-preview-antigravity-plugin-1.2.1
 agy plugin list
 ```
 
