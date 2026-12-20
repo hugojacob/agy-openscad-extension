@@ -25,27 +25,16 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Run unit & integration tests
-        run: npm test
-
       - name: Fetch OpenSCAD 2026.11-RC1 WebAssembly build
         run: npm run fetch-wasm
 
-      - name: Build extension & webview bundles
-        run: npm run build -- --minify
-
       - name: Build Antigravity plugin & MCP App
-        run: npm run build:plugin -- --minify
+        run: |
+          sudo apt-get update && sudo apt-get install -y fonts-dejavu-core
+          npm run build:plugin -- --minify
 
-      - name: Package VSIX
-        run: npm run package
-
-      - name: Upload VSIX artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: agy-openscad-extension-vsix
-          path: "*.vsix"
-          retention-days: 30
+      - name: Run unit & live WASM integration tests
+        run: npm test
 
       - name: Upload Antigravity Plugin artifact
         uses: actions/upload-artifact@v4
