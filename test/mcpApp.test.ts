@@ -99,8 +99,13 @@ test('build-plugin builds valid mcp-server.mjs, run-mcp-server.sh, and viewer.ht
   assert.ok(htmlText.includes('id="btn-pin"'));
   assert.ok(htmlText.includes('id="btn-send-agent"'));
   assert.ok(htmlText.includes('id="btn-send-new-thread"'));
+  assert.ok(htmlText.includes('id="pin-leader-svg"'));
   assert.ok(htmlText.includes('id="pin-overlay"'));
   assert.ok(htmlText.includes('id="pin-popover"'));
+  assert.ok(htmlText.includes('id="pin-popover-telemetry"'));
+  assert.ok(htmlText.includes('id="btn-pin-coords-toggle"'));
+  assert.ok(htmlText.includes('id="pin-quick-chips"'));
+  assert.ok(htmlText.includes('id="btn-pin-send"'));
   assert.ok(htmlText.includes('id="hud-pins"'));
 
   const responses = await sendMcpRequests(serverPath, [
