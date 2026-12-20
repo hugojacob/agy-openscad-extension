@@ -32,7 +32,7 @@ A **Google Antigravity Plugin + MCP App** (`openscad-preview`) for rendering, in
 Download and extract the `openscad-preview-antigravity-plugin-<version>.tar.gz` archive from [GitHub Releases](https://github.com/hugojacob/agy-openscad-extension/releases), then install it with the Antigravity CLI:
 
 ```bash
-tar -xzf openscad-preview-antigravity-plugin-1.2.0.tar.gz
+tar -xzf openscad-preview-antigravity-plugin-1.2.1.tar.gz
 agy plugin validate --strict ./antigravity-plugin
 agy plugin install ./antigravity-plugin
 agy plugin list
