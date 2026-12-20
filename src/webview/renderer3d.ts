@@ -9,6 +9,8 @@ import {
   OrbitCamera,
   raycastMesh,
   vec3Distance,
+  vec3Dot,
+  vec3Normalize,
   type Vec3,
 } from '../shared/math3d.ts';
 import type { ParsedMesh } from '../shared/offParser.ts';
@@ -18,11 +20,26 @@ import type {
   DiffDisplayMode,
   ProjectionMode,
 } from '../shared/protocol.ts';
+import {
+  computeDownscaledDimensions,
+  describeCameraPose,
+  isPinBackFacing,
+  isPinOccludedByMesh,
+  SNAPSHOT_MAX_WIDTH,
+  type CameraPoseSummary,
+  type VisiblePinCallout,
+} from '../shared/spatialPins.ts';
 
 export interface MeasurementState {
   p1: Vec3 | null;
   p2: Vec3 | null;
   distance: number | null;
+}
+
+export interface SurfacePickResult {
+  point: Vec3;
+  normal: Vec3;
+  triangleIndex: number;
 }
 
 interface VaoResource {
@@ -202,8 +219,11 @@ export class Renderer3D {
   private showAxes = true;
   private showWireframe = false;
   private measureMode = false;
+  private pinMode = false;
   private measurement: MeasurementState = { p1: null, p2: null, distance: null };
   private onMeasurementChange?: (state: MeasurementState) => void;
+  private onSurfacePick?: (hit: SurfacePickResult) => void;
+  private onCameraChange?: () => void;
 
   // Pointer interaction state
   private isDragging = false;
@@ -247,6 +267,13 @@ export class Renderer3D {
 
   private getActiveBounds(): BoundingBox | null {
     return this.diffCombinedBounds ?? this.currentMesh?.bounds ?? null;
+  }
+
+  private getActivePickMesh(): ParsedMesh | null {
+    if (this.isDiffMode()) {
+      return this.diffDisplayMode === 'head' ? this.diffHeadMesh : this.diffCurrentMesh;
+    }
+    return this.currentMesh;
   }
 
   public refreshThemeColors(): void {
@@ -424,10 +451,23 @@ export class Renderer3D {
     this.render();
   }
 
-  public setMeasureMode(enabled: boolean): void {
+  public setOnSurfacePick(cb: ((hit: SurfacePickResult) => void) | undefined): void {
+    this.onSurfacePick = cb;
+  }
+
+  public setOnCameraChange(cb: (() => void) | undefined): void {
+    this.onCameraChange = cb;
+  }
+
+  public setPinMode(enabled: boolean): void {
+    this.pinMode = enabled;
+    this.canvas.style.cursor = this.measureMode || this.pinMode ? 'crosshair' : 'grab';
+  }
+
+  public setMeasureMode(enabled: boolean, clearExisting = true): void {
     this.measureMode = enabled;
-    this.canvas.style.cursor = enabled ? 'crosshair' : 'grab';
-    if (!enabled) {
+    this.canvas.style.cursor = this.measureMode || this.pinMode ? 'crosshair' : 'grab';
+    if (!enabled && clearExisting) {
       this.clearMeasurement();
     }
   }
@@ -439,10 +479,161 @@ export class Renderer3D {
     this.render();
   }
 
-  public capturePngBase64(): string {
+  public getViewProjectionMatrix(): Float32Array {
+    return mat4Multiply(
+      this.camera.getProjectionMatrix(this.getAspect()),
+      this.camera.getViewMatrix()
+    );
+  }
+
+  public getCameraPosition(): Vec3 {
+    return this.camera.getPosition();
+  }
+
+  public getCameraPoseSummary(): CameraPoseSummary {
+    return describeCameraPose(
+      this.camera.getPosition(),
+      this.camera.target,
+      this.camera.projection
+    );
+  }
+
+  public getViewportCssSize(): { width: number; height: number } {
+    const rect = this.canvas.getBoundingClientRect();
+    return { width: rect.width, height: rect.height };
+  }
+
+  public pickSurface(clientX: number, clientY: number): SurfacePickResult | null {
+    const mesh = this.getActivePickMesh();
+    if (!mesh) {
+      return null;
+    }
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      return null;
+    }
+    const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
+    const ndcY = 1 - ((clientY - rect.top) / rect.height) * 2;
+    const ray = this.camera.screenToRay(ndcX, ndcY, this.getAspect());
+    if (!ray) {
+      return null;
+    }
+
+    const hit = raycastMesh(ray, mesh.positions);
+    if (!hit) {
+      return null;
+    }
+
+    const base = hit.triangleIndex * 9;
+    let normal: Vec3 = vec3Normalize([
+      mesh.normals[base] ?? 0,
+      mesh.normals[base + 1] ?? 0,
+      mesh.normals[base + 2] ?? 1,
+    ]);
+    // Ensure outward normal points toward the picking camera (matching double-sided shader)
+    if (vec3Dot(normal, ray.direction) > 0) {
+      normal = [-normal[0], -normal[1], -normal[2]];
+    }
+
+    return {
+      point: hit.point,
+      normal,
+      triangleIndex: hit.triangleIndex,
+    };
+  }
+
+  public isPointOccluded(point: Vec3, normal: Vec3, runRaycast = true): boolean {
+    const camPos = this.camera.getPosition();
+    const mesh = this.getActivePickMesh();
+    if (runRaycast && mesh) {
+      return isPinOccludedByMesh(
+        point,
+        normal,
+        camPos,
+        mesh.positions,
+        this.camera.projection,
+        this.camera.target
+      );
+    }
+    return isPinBackFacing(
+      normal,
+      camPos,
+      point,
+      this.camera.projection,
+      this.camera.target
+    );
+  }
+
+  public capturePngBase64(maxWidth?: number): string {
+    if (maxWidth && maxWidth > 0) {
+      return this.captureAnnotatedPngBase64([], maxWidth);
+    }
     this.render();
     const dataUrl = this.canvas.toDataURL('image/png');
     return dataUrl.replace(/^data:image\/png;base64,/, '');
+  }
+
+  /**
+   * Downscales HiDPI canvases to <= maxWidth (default 1280 px) on an offscreen 2D canvas
+   * and composites crisp numbered callout badges for front-visible pins before PNG encoding.
+   */
+  public captureAnnotatedPngBase64(
+    callouts: VisiblePinCallout[],
+    maxWidth = SNAPSHOT_MAX_WIDTH
+  ): string {
+    this.render();
+    const srcW = Math.max(1, this.canvas.width);
+    const srcH = Math.max(1, this.canvas.height);
+    const { width, height } = computeDownscaledDimensions(srcW, srcH, maxWidth);
+
+    const offscreen = document.createElement('canvas');
+    offscreen.width = width;
+    offscreen.height = height;
+    const ctx = offscreen.getContext('2d');
+    if (!ctx) {
+      return this.canvas.toDataURL('image/png').replace(/^data:image\/png;base64,/, '');
+    }
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(this.canvas, 0, 0, width, height);
+
+    if (callouts.length > 0) {
+      const radius = Math.max(12, Math.min(18, Math.round(width * 0.015)));
+      const fontPx = Math.max(12, Math.round(radius * 1.1));
+      ctx.font = `700 ${fontPx}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+
+      for (const pin of callouts) {
+        const rawX = pin.normX * width;
+        const rawY = pin.normY * height;
+        const cx = Math.max(radius + 3, Math.min(width - radius - 3, rawX));
+        const cy = Math.max(radius + 3, Math.min(height - radius - 3, rawY));
+
+        ctx.save();
+        ctx.globalAlpha = pin.priorTurn ? 0.72 : 1.0;
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+        ctx.shadowBlur = 4;
+        ctx.shadowOffsetY = 1;
+
+        ctx.beginPath();
+        ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+        ctx.fillStyle = pin.priorTurn ? '#64748b' : '#f97316';
+        ctx.fill();
+
+        ctx.shadowColor = 'transparent';
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#ffffff';
+        ctx.stroke();
+
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(String(pin.number), cx, cy + 0.5);
+        ctx.restore();
+      }
+    }
+
+    return offscreen.toDataURL('image/png').replace(/^data:image\/png;base64,/, '');
   }
 
   public resize(): void {
@@ -576,6 +767,7 @@ export class Renderer3D {
     }
 
     gl.bindVertexArray(null);
+    this.onCameraChange?.();
   }
 
   public dispose(): void {
@@ -794,21 +986,7 @@ export class Renderer3D {
   }
 
   private handleMeasureClick(clientX: number, clientY: number): void {
-    if (!this.currentMesh) {
-      return;
-    }
-    const rect = this.canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) {
-      return;
-    }
-    const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
-    const ndcY = 1 - ((clientY - rect.top) / rect.height) * 2;
-    const ray = this.camera.screenToRay(ndcX, ndcY, this.getAspect());
-    if (!ray) {
-      return;
-    }
-
-    const hit = raycastMesh(ray, this.currentMesh.positions);
+    const hit = this.pickSurface(clientX, clientY);
     if (!hit) {
       return;
     }
@@ -830,7 +1008,7 @@ export class Renderer3D {
     if (this.canvas.hasPointerCapture(pointerId)) {
       this.canvas.releasePointerCapture(pointerId);
     }
-    this.canvas.style.cursor = this.measureMode ? 'crosshair' : 'grab';
+    this.canvas.style.cursor = this.measureMode || this.pinMode ? 'crosshair' : 'grab';
   }
 
   private bindInputEvents(): void {
@@ -843,7 +1021,7 @@ export class Renderer3D {
       this.lastPointerX = e.clientX;
       this.lastPointerY = e.clientY;
       this.canvas.setPointerCapture(e.pointerId);
-      if (!this.measureMode) {
+      if (!this.measureMode && !this.pinMode) {
         this.canvas.style.cursor = 'grabbing';
       }
     });
@@ -873,8 +1051,15 @@ export class Renderer3D {
     this.canvas.addEventListener('pointerup', (e) => {
       const wasClick = !this.dragMoved && e.button === 0;
       this.endDrag(e.pointerId);
-      if (wasClick && this.measureMode) {
-        this.handleMeasureClick(e.clientX, e.clientY);
+      if (wasClick) {
+        if (this.pinMode) {
+          const hit = this.pickSurface(e.clientX, e.clientY);
+          if (hit) {
+            this.onSurfacePick?.(hit);
+          }
+        } else if (this.measureMode) {
+          this.handleMeasureClick(e.clientX, e.clientY);
+        }
       }
     });
 

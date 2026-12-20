@@ -430,3 +430,132 @@ body {
   font-family: inherit;
   font-size: 11px;
 }
+
+/* Spatial 3D Pin-to-Prompt Overlay */
+.hud-bottom-right {
+  bottom: 10px;
+  right: 10px;
+  z-index: 6;
+}
+
+.hud-pins-prior {
+  border-color: rgba(251, 191, 36, 0.6);
+}
+
+.pin-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 4;
+}
+
+.pin-marker {
+  position: absolute;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: #f97316;
+  color: #ffffff;
+  border: 2px solid #ffffff;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 20px;
+  text-align: center;
+  padding: 0;
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+  cursor: pointer;
+  user-select: none;
+  transition: opacity 0.14s ease, transform 0.14s ease, background-color 0.14s ease;
+}
+
+.pin-marker:hover,
+.pin-marker-selected {
+  transform: translate(-50%, -50%) scale(1.16);
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.55), 0 3px 10px rgba(0, 0, 0, 0.5);
+  z-index: 5;
+}
+
+.pin-marker-prior {
+  background: #64748b;
+  opacity: 0.75;
+}
+
+.pin-marker-occluded {
+  opacity: 0.22;
+  filter: saturate(0.35);
+}
+
+.pin-marker-has-note::after {
+  content: '';
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #38bdf8;
+  border: 1px solid #ffffff;
+}
+
+.pin-popover {
+  position: absolute;
+  z-index: 8;
+  width: 260px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--vscode-editorWidget-background, #252526);
+  color: var(--vscode-editor-foreground, #d4d4d4);
+  border: 1px solid var(--vscode-panel-border, #3c3c3c);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.pin-popover-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pin-popover-title {
+  font-weight: 700;
+  color: #fb923c;
+}
+
+.pin-popover-face {
+  flex: 1;
+  font-size: 11px;
+  opacity: 0.85;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pin-popover-coords,
+.pin-popover-bounds {
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 10px;
+  opacity: 0.82;
+  line-height: 1.35;
+}
+
+.pin-note-input {
+  margin-top: 2px;
+}
+
+.pin-popover-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 2px;
+}
+
+.btn-mini.danger-text {
+  color: #f87171;
+  border-color: rgba(248, 113, 113, 0.35);
+}
+

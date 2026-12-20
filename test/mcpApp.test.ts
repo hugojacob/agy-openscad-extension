@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -11,11 +11,12 @@ const PLUGIN_DIR = join(ROOT, 'antigravity-plugin');
 async function sendMcpRequests(
   serverPath: string,
   requests: Array<Record<string, unknown>>,
-  timeoutMs = 15000
+  timeoutMs = 15000,
+  extraEnv: NodeJS.ProcessEnv = {}
 ): Promise<Array<Record<string, unknown>>> {
   const child = spawn('node', [serverPath], {
     stdio: ['pipe', 'pipe', 'pipe'],
-    env: { ...process.env, PLUGIN_ROOT: PLUGIN_DIR },
+    env: { ...process.env, PLUGIN_ROOT: PLUGIN_DIR, ...extraEnv },
   });
   const responses: Array<Record<string, unknown>> = [];
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -95,6 +96,12 @@ test('build-plugin builds valid mcp-server.mjs, run-mcp-server.sh, and viewer.ht
   const htmlBytes = Buffer.byteLength(htmlText, 'utf8');
   assert.ok(htmlBytes > 1000 && htmlBytes < 10 * 1024 * 1024, `viewer.html size=${htmlBytes}`);
   assert.ok(htmlText.includes('id="btn-cancel-render"'));
+  assert.ok(htmlText.includes('id="btn-pin"'));
+  assert.ok(htmlText.includes('id="btn-send-agent"'));
+  assert.ok(htmlText.includes('id="btn-send-new-thread"'));
+  assert.ok(htmlText.includes('id="pin-overlay"'));
+  assert.ok(htmlText.includes('id="pin-popover"'));
+  assert.ok(htmlText.includes('id="hud-pins"'));
 
   const responses = await sendMcpRequests(serverPath, [
     { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } },
@@ -133,8 +140,9 @@ test('build-plugin builds valid mcp-server.mjs, run-mcp-server.sh, and viewer.ht
   const fileTool = tools.find((t) => t.name === 'view_scad_file');
   const renderTool = tools.find((t) => t.name === 'render_scad');
   assert.ok(previewTool && fileTool && renderTool);
-  const renderProps = (renderTool.inputSchema as { properties: Record<string, unknown> }).properties;
-  assert.ok(renderProps.action && renderProps.requestKey && renderProps.supersedeKey);
+  const renderProps = (renderTool.inputSchema as { properties: Record<string, { enum?: string[] }> }).properties;
+  assert.ok(renderProps.action && renderProps.requestKey && renderProps.supersedeKey && renderProps.pngBase64);
+  assert.ok(renderProps.action.enum?.includes('save_snapshot'));
 
   const fileMeta = fileTool._meta as Record<string, Record<string, unknown>>;
   const fileEntrypoints = fileMeta['com.google.antigravity/ui'].entrypoints as Array<{
@@ -830,3 +838,122 @@ test('mcp-server worker engine stays non-blocking on ping, handles cancel, super
     }
   }
 });
+
+test('mcp-server render_scad save_snapshot validates PNG magic/IHDR/1 MiB cap, writes under PLUGIN_DATA/snapshots, and enforces FIFO-20', async () => {
+  const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
+  const tmpPluginData = mkdtempSync(join(tmpdir(), 'openscad-mcp-snap-'));
+  const expectedSnapDir = join(tmpPluginData, 'snapshots');
+
+  const makePng = (width: number, height: number, extraBytes = 0): string => {
+    const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const ihdrLen = Buffer.alloc(4);
+    ihdrLen.writeUInt32BE(13, 0);
+    const ihdrType = Buffer.from('IHDR', 'ascii');
+    const ihdrData = Buffer.alloc(13);
+    ihdrData.writeUInt32BE(width, 0);
+    ihdrData.writeUInt32BE(height, 4);
+    ihdrData[8] = 8;
+    ihdrData[9] = 6;
+    const ihdrCrc = Buffer.alloc(4);
+    const iend = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
+    const parts = [sig, ihdrLen, ihdrType, ihdrData, ihdrCrc];
+    if (extraBytes > 0) parts.push(Buffer.alloc(extraBytes));
+    parts.push(iend);
+    return Buffer.concat(parts).toString('base64');
+  };
+
+  try {
+    const validPngB64 = makePng(1280, 720);
+    const oversizedPngB64 = makePng(1280, 720, 1024 * 1024);
+    const badMagicB64 = Buffer.from('<html>not a png image at all 1234567890</html>').toString('base64');
+
+    const requests: Array<Record<string, unknown>> = [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } },
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'render_scad',
+          arguments: { action: 'save_snapshot', displayName: 'bad.scad', pngBase64: badMagicB64 },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'render_scad',
+          arguments: { action: 'save_snapshot', displayName: 'huge.scad', pngBase64: oversizedPngB64 },
+        },
+      },
+    ];
+
+    // Queue 22 valid snapshots to trigger FIFO-20 pruning over live stdio MCP
+    for (let i = 1; i <= 22; i++) {
+      requests.push({
+        jsonrpc: '2.0',
+        id: 100 + i,
+        method: 'tools/call',
+        params: {
+          name: 'render_scad',
+          arguments: {
+            action: 'save_snapshot',
+            displayName: `pin_shot_${i}.scad`,
+            pngBase64: validPngB64,
+          },
+        },
+      });
+    }
+
+    const responses = await sendMcpRequests(serverPath, requests, 15000, {
+      PLUGIN_DATA: tmpPluginData,
+    });
+
+    const badRes = responses.find((r) => r.id === 2)?.result as {
+      isError: boolean;
+      structuredContent: { ok: boolean; error: string };
+    };
+    assert.equal(badRes.isError, true);
+    assert.equal(badRes.structuredContent.ok, false);
+    assert.match(badRes.structuredContent.error, /magic signature/i);
+
+    const hugeRes = responses.find((r) => r.id === 3)?.result as {
+      isError: boolean;
+      structuredContent: { ok: boolean; error: string };
+    };
+    assert.equal(hugeRes.isError, true);
+    assert.equal(hugeRes.structuredContent.ok, false);
+    assert.match(hugeRes.structuredContent.error, /1 MiB/i);
+
+    const savedPaths: string[] = [];
+    for (let i = 1; i <= 22; i++) {
+      const okRes = responses.find((r) => r.id === 100 + i)?.result as {
+        isError: boolean;
+        structuredContent: {
+          ok: boolean;
+          snapshotPath: string;
+          width: number;
+          height: number;
+          bytes: number;
+        };
+      };
+      assert.equal(okRes.isError, false);
+      assert.equal(okRes.structuredContent.ok, true);
+      assert.equal(okRes.structuredContent.width, 1280);
+      assert.equal(okRes.structuredContent.height, 720);
+      assert.ok(okRes.structuredContent.snapshotPath.startsWith(expectedSnapDir));
+      savedPaths.push(okRes.structuredContent.snapshotPath);
+    }
+
+    const remainingPngs = readdirSync(expectedSnapDir).filter((f) => f.endsWith('.png'));
+    assert.equal(remainingPngs.length, 20);
+    assert.equal(existsSync(savedPaths[0]), false, 'oldest snapshot #1 should be evicted');
+    assert.equal(existsSync(savedPaths[1]), false, 'oldest snapshot #2 should be evicted');
+    assert.equal(existsSync(savedPaths[2]), true, 'snapshot #3 should remain');
+    assert.equal(existsSync(savedPaths[21]), true, 'newest snapshot #22 should remain');
+  } finally {
+    rmSync(tmpPluginData, { recursive: true, force: true });
+  }
+});
+
