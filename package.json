@@ -2,7 +2,7 @@
   "name": "agy-openscad-extension",
   "displayName": "OpenSCAD Preview (WASM)",
   "description": "Interactive 3D/2D OpenSCAD preview, visual Git 3D diff overlay, Customizer, and measurement tool for Google Antigravity powered by OpenSCAD 2026.11 WebAssembly + Manifold.",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "license": "MIT",
   "repository": {
     "type": "git",
