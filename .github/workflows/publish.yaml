@@ -41,7 +41,21 @@ jobs:
       - name: Package Antigravity Plugin archive
         run: |
           TAG="${GITHUB_REF_NAME:-dev}"
-          tar -czf "openscad-preview-antigravity-plugin-${TAG}.tar.gz" antigravity-plugin
+          SAFE_TAG="${TAG//\//-}"
+          ARCHIVE_DIR="openscad-preview-antigravity-plugin-${SAFE_TAG}"
+          rm -rf "$ARCHIVE_DIR"
+          cp -a antigravity-plugin "$ARCHIVE_DIR"
+          tar -czf "${ARCHIVE_DIR}.tar.gz" "$ARCHIVE_DIR"
+          rm -rf "$ARCHIVE_DIR"
+          ARCHIVE_LIST="$(tar -tzf "${ARCHIVE_DIR}.tar.gz")"
+          printf '%s\n' "$ARCHIVE_LIST"
+          if ! awk -v prefix="${ARCHIVE_DIR}/" 'index($0, prefix) != 1 { print "Unexpected entry: " $0; bad=1 } END { exit bad }' <<< "$ARCHIVE_LIST"; then
+            exit 1
+          fi
+          if ! grep -Fxq "${ARCHIVE_DIR}/plugin.json" <<< "$ARCHIVE_LIST"; then
+            echo "Missing ${ARCHIVE_DIR}/plugin.json in archive"
+            exit 1
+          fi
 
       - name: Create GitHub Release
         if: github.ref_type == 'tag'

@@ -179,7 +179,7 @@ agy plugin install ./antigravity-plugin
   2. `npm run fetch-wasm` (downloads OpenSCAD `2026.11-RC1` WASM)
   3. Installs `fonts-dejavu-core` and runs `npm run build:plugin -- --minify`
   4. Runs `npm test` (unit + live OpenSCAD WASM integration tests)
-  5. Packages `openscad-preview-antigravity-plugin-${TAG}.tar.gz` containing `antigravity-plugin/` (with bundled `scripts/`, `wasm/`, `fonts/`, `skills/`, `assets/`, manifests)
+  5. Packages `openscad-preview-antigravity-plugin-${TAG}.tar.gz` extracting into a top-level `openscad-preview-antigravity-plugin-${TAG}/` directory (containing the built plugin files: `plugin.json`, `mcp_config.json`, `scripts/`, `wasm/`, `fonts/`, `skills/`, `assets/`, `README.md`)
   6. Uploads `openscad-preview-antigravity-plugin-${TAG}.tar.gz` to the GitHub Release for `${TAG}` (or creates the release if it does not yet exist).
 - **Cutting a new release**:
   1. Bump the 4 version fields above on a branch, pass CI, and merge into `master`.
