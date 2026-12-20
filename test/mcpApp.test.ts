@@ -145,6 +145,7 @@ test('build-plugin builds valid mcp-server.mjs, run-mcp-server.sh, and viewer.ht
   ).contents;
   assert.equal(contents[0].mimeType, 'text/html;profile=mcp-app');
   assert.ok(contents[0].text.includes('<!DOCTYPE html>'));
+  assert.ok(contents[0].text.includes('id="export-select" class="select" disabled'));
   assert.ok(contents[0]._meta?.ui?.csp);
 
   // 6: deferredMeshId cache miss returns clean isError: true
