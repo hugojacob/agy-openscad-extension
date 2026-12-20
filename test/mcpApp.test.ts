@@ -80,17 +80,21 @@ test('build-plugin builds valid mcp-server.mjs, run-mcp-server.sh, and viewer.ht
   execFileSync('node', [join(ROOT, 'scripts/build-plugin.mjs')], { cwd: ROOT, stdio: 'pipe' });
 
   const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
+  const workerPath = join(PLUGIN_DIR, 'scripts/wasm-worker.mjs');
   const launcherPath = join(PLUGIN_DIR, 'scripts/run-mcp-server.sh');
   const viewerPath = join(PLUGIN_DIR, 'scripts/viewer.html');
   assert.ok(existsSync(serverPath));
+  assert.ok(existsSync(workerPath));
   assert.ok(existsSync(launcherPath));
   assert.ok(existsSync(viewerPath));
   execFileSync('node', ['--check', serverPath]);
+  execFileSync('node', ['--check', workerPath]);
   execFileSync('/bin/sh', ['-n', launcherPath]);
 
   const htmlText = readFileSync(viewerPath, 'utf8');
   const htmlBytes = Buffer.byteLength(htmlText, 'utf8');
   assert.ok(htmlBytes > 1000 && htmlBytes < 10 * 1024 * 1024, `viewer.html size=${htmlBytes}`);
+  assert.ok(htmlText.includes('id="btn-cancel-render"'));
 
   const responses = await sendMcpRequests(serverPath, [
     { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } },
@@ -129,6 +133,8 @@ test('build-plugin builds valid mcp-server.mjs, run-mcp-server.sh, and viewer.ht
   const fileTool = tools.find((t) => t.name === 'view_scad_file');
   const renderTool = tools.find((t) => t.name === 'render_scad');
   assert.ok(previewTool && fileTool && renderTool);
+  const renderProps = (renderTool.inputSchema as { properties: Record<string, unknown> }).properties;
+  assert.ok(renderProps.action && renderProps.requestKey && renderProps.supersedeKey);
 
   const fileMeta = fileTool._meta as Record<string, Record<string, unknown>>;
   const fileEntrypoints = fileMeta['com.google.antigravity/ui'].entrypoints as Array<{
@@ -562,5 +568,265 @@ test('mcp-server diff_openscad renders visual 3D diff for inline snippets, Git H
     assert.ok(untrackedDiff.content[0].text.toLowerCase().includes('untracked'));
   } finally {
     rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test('mcp-server worker engine stays non-blocking on ping, handles cancel, supersedeKey, notifications/cancelled, timeout recovery, SHA-256 cache hits, and clean close teardown', async (t) => {
+  const hasWasm =
+    existsSync(join(PLUGIN_DIR, 'wasm/openscad.js')) &&
+    existsSync(join(PLUGIN_DIR, 'wasm/openscad.wasm'));
+  if (!hasWasm) {
+    t.skip('Skipping live worker MCP test because antigravity-plugin/wasm/ is not populated');
+    return;
+  }
+
+  const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
+  const heavyCode = 'minkowski() { sphere(r=10, $fn=44); sphere(r=3, $fn=24); }';
+
+  const child = spawn('node', [serverPath], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      PLUGIN_ROOT: PLUGIN_DIR,
+      OPENSCAD_RENDER_TIMEOUT_MS: '250',
+    },
+  });
+
+  const pendingWaiters = new Map<number, (msg: Record<string, unknown>) => void>();
+  const received = new Map<number, Record<string, unknown>>();
+  let buffer = '';
+
+  child.stdout.on('data', (chunk: Buffer) => {
+    buffer += chunk.toString('utf8');
+    const lines = buffer.split('\n');
+    buffer = lines.pop() ?? '';
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const parsed = JSON.parse(line) as Record<string, unknown>;
+      const id = parsed.id as number | undefined;
+      if (id !== undefined) {
+        const waiter = pendingWaiters.get(id);
+        if (waiter) {
+          pendingWaiters.delete(id);
+          waiter(parsed);
+        } else {
+          received.set(id, parsed);
+        }
+      }
+    }
+  });
+
+  const send = (msg: Record<string, unknown>): void => {
+    child.stdin.write(`${JSON.stringify(msg)}\n`);
+  };
+
+  const waitForId = (id: number, timeoutMs = 15_000): Promise<Record<string, unknown>> => {
+    const existing = received.get(id);
+    if (existing) {
+      received.delete(id);
+      return Promise.resolve(existing);
+    }
+    return new Promise((resolveDone, rejectDone) => {
+      const timer = setTimeout(() => {
+        pendingWaiters.delete(id);
+        rejectDone(new Error(`Timed out waiting for JSON-RPC response id=${id}`));
+      }, timeoutMs);
+      pendingWaiters.set(id, (msg) => {
+        clearTimeout(timer);
+        resolveDone(msg);
+      });
+    });
+  };
+
+  try {
+    // Initialize as UI host so preview_openscad skips HTML file writes
+    send({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2025-03-26',
+        capabilities: { extensions: { 'io.modelcontextprotocol/ui': {} } },
+      },
+    });
+    await waitForId(1);
+
+    // Warm worker & verify cache miss -> <10 ms cache hit
+    send({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'preview_openscad',
+        arguments: { code: 'cube([6, 7, 8]);', displayName: 'cached.scad', timeoutMs: 10_000 },
+      },
+    });
+    const rFirst = (await waitForId(2)).result as {
+      isError: boolean;
+      structuredContent: { ok: boolean; cacheHit: boolean; depsSha256: string };
+    };
+    assert.equal(rFirst.isError, false);
+    assert.equal(rFirst.structuredContent.ok, true);
+    assert.equal(rFirst.structuredContent.cacheHit, false);
+    assert.match(rFirst.structuredContent.depsSha256, /^[0-9a-f]{64}$/);
+
+    const tCache = performance.now();
+    send({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'preview_openscad',
+        arguments: { code: 'cube([6, 7, 8]);', displayName: 'cached.scad', timeoutMs: 10_000 },
+      },
+    });
+    const rSecond = (await waitForId(3)).result as {
+      isError: boolean;
+      structuredContent: { ok: boolean; cacheHit: boolean; depsSha256: string; durationMs: number };
+    };
+    const cacheRoundTripMs = performance.now() - tCache;
+    assert.equal(rSecond.isError, false);
+    assert.equal(rSecond.structuredContent.cacheHit, true);
+    assert.equal(rSecond.structuredContent.depsSha256, rFirst.structuredContent.depsSha256);
+    assert.ok(
+      rSecond.structuredContent.durationMs < 10,
+      `Expected <10 ms server cache hit, got ${rSecond.structuredContent.durationMs} ms (roundtrip ${cacheRoundTripMs.toFixed(1)} ms)`
+    );
+
+    // 1. Heavy render does NOT block ping, and render_scad({ action: 'cancel' }) aborts it cleanly
+    send({
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'tools/call',
+      params: {
+        name: 'render_scad',
+        arguments: {
+          code: heavyCode,
+          requestKey: 'req_heavy_cancel',
+          timeoutMs: 15_000,
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 60));
+
+    const tPing = performance.now();
+    send({ jsonrpc: '2.0', id: 11, method: 'ping', params: {} });
+    await waitForId(11, 2000);
+    const pingMs = performance.now() - tPing;
+    assert.ok(pingMs < 250, `Expected non-blocking ping <250 ms during heavy render, got ${pingMs.toFixed(1)} ms`);
+
+    send({
+      jsonrpc: '2.0',
+      id: 12,
+      method: 'tools/call',
+      params: {
+        name: 'render_scad',
+        arguments: { action: 'cancel', requestKey: 'req_heavy_cancel' },
+      },
+    });
+    const [cancelAck, cancelledRender] = await Promise.all([waitForId(12), waitForId(10)]);
+    assert.equal((cancelAck.result as { structuredContent: { cancelled: boolean } }).structuredContent.cancelled, true);
+    assert.equal(
+      (cancelledRender.result as { structuredContent: { cancelled: boolean } }).structuredContent.cancelled,
+      true
+    );
+
+    // 2. Preemptive supersedeKey aborts slow render and finishes fast replacement
+    send({
+      jsonrpc: '2.0',
+      id: 20,
+      method: 'tools/call',
+      params: {
+        name: 'render_scad',
+        arguments: { code: heavyCode, supersedeKey: 'slider_proj', timeoutMs: 15_000 },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    send({
+      jsonrpc: '2.0',
+      id: 21,
+      method: 'tools/call',
+      params: {
+        name: 'render_scad',
+        arguments: { code: 'cube([9, 9, 9]);', supersedeKey: 'slider_proj', timeoutMs: 10_000 },
+      },
+    });
+    const [supersededRes, winnerRes] = await Promise.all([waitForId(20), waitForId(21)]);
+    assert.equal(
+      (supersededRes.result as { structuredContent: { superseded: boolean } }).structuredContent.superseded,
+      true
+    );
+    assert.equal((winnerRes.result as { structuredContent: { ok: boolean } }).structuredContent.ok, true);
+
+    // 3. MCP notifications/cancelled cancels matching in-flight JSON-RPC id
+    send({
+      jsonrpc: '2.0',
+      id: 30,
+      method: 'tools/call',
+      params: {
+        name: 'preview_openscad',
+        arguments: { code: heavyCode, timeoutMs: 15_000 },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    send({
+      jsonrpc: '2.0',
+      method: 'notifications/cancelled',
+      params: { requestId: 30, reason: 'User aborted' },
+    });
+    const notifCancelled = (await waitForId(30)).result as {
+      structuredContent: { cancelled: boolean };
+    };
+    assert.equal(notifCancelled.structuredContent.cancelled, true);
+
+    // 4. Default OPENSCAD_RENDER_TIMEOUT_MS (250 ms) aborts heavy render and recovers for next render
+    send({
+      jsonrpc: '2.0',
+      id: 40,
+      method: 'tools/call',
+      params: {
+        name: 'preview_openscad',
+        arguments: { code: heavyCode },
+      },
+    });
+    const timedOutRes = (await waitForId(40)).result as {
+      isError: boolean;
+      structuredContent: { ok: boolean; timedOut: boolean };
+    };
+    assert.equal(timedOutRes.isError, true);
+    assert.equal(timedOutRes.structuredContent.ok, false);
+    assert.equal(timedOutRes.structuredContent.timedOut, true);
+
+    send({
+      jsonrpc: '2.0',
+      id: 41,
+      method: 'tools/call',
+      params: {
+        name: 'preview_openscad',
+        arguments: { code: 'cube([12, 12, 12]);', timeoutMs: 10_000 },
+      },
+    });
+    const recoveryRes = (await waitForId(41)).result as {
+      isError: boolean;
+      structuredContent: { ok: boolean; bounds: { size: [number, number, number] } };
+    };
+    assert.equal(recoveryRes.isError, false);
+    assert.equal(recoveryRes.structuredContent.ok, true);
+    assert.deepEqual(recoveryRes.structuredContent.bounds.size, [12, 12, 12]);
+
+    // 5. Closing stdin tears down all worker threads and exits cleanly with code 0
+    const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
+      const timer = setTimeout(() => rejectExit(new Error('MCP server did not exit cleanly on stdin close')), 3000);
+      child.once('exit', (code) => {
+        clearTimeout(timer);
+        resolveExit(code);
+      });
+      child.stdin.end();
+    });
+    assert.equal(exitCode, 0);
+  } finally {
+    if (child.exitCode === null) {
+      child.kill();
+    }
   }
 });
