@@ -202,12 +202,14 @@ test('formatSpatialPromptPayload includes pins, face normals, bounds offsets, ca
       p2: [10, 5, 12],
       distance: Math.hypot(10, 5, 12),
     },
+    xrayMode: true,
     snapshotPath: '/tmp/plugin-data/snapshots/snap-1234-bracket.png',
   });
 
   assert.ok(text.includes('OpenSCAD Model: bracket.scad (3D)'));
   assert.ok(text.includes('40.00 × 20.00 × 12.00 mm'));
   assert.ok(text.includes('Camera:'));
+  assert.ok(text.includes('Render mode: X-Ray'));
   assert.ok(text.includes('wall=3.2, holes=true'));
   assert.ok(text.includes('P1=[0.00, 0.00, 0.00] mm → P2=[10.00, 5.00, 12.00] mm'));
   assert.ok(text.includes('ΔXYZ=(+10.00, +5.00, +12.00) mm'));
@@ -215,6 +217,19 @@ test('formatSpatialPromptPayload includes pins, face normals, bounds offsets, ca
   assert.ok(text.includes('"Add M3 countersink hole here"'));
   assert.ok(text.includes('Pin #2 [prior turn]: pos=[40.00, 5.00, 6.00] mm'));
   assert.ok(text.includes('Annotated Snapshot: /tmp/plugin-data/snapshots/snap-1234-bracket.png'));
+
+  const solidText = formatSpatialPromptPayload({
+    displayName: 'bracket.scad',
+    mode: '3d',
+    bounds,
+    triangleCount: 1248,
+    cameraPose,
+    pins: [],
+    overrides: {},
+    measurement: null,
+    xrayMode: false,
+  });
+  assert.ok(!solidText.includes('Render mode: X-Ray'));
 });
 
 test('snapshotStore validates PNG magic/IHDR/1 MiB cap, stores outside repo, and enforces FIFO-20 retention', () => {

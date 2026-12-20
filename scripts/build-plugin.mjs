@@ -255,9 +255,32 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
       </div>
       <div class="toolbar-sep"></div>
       <div class="toolbar-group">
-        <button id="btn-grid" class="btn toggle active">Grid</button>
-        <button id="btn-axes" class="btn toggle active">Axes</button>
-        <button id="btn-wireframe" class="btn toggle">Edges</button>
+        <div id="display-menu-wrap" class="dropdown-wrap">
+          <button id="btn-display" type="button" class="btn toggle" aria-haspopup="true" aria-expanded="false" title="Display options: Grid (G), Axes (A), Edges (E), X-Ray (X)">Display <span id="display-xray-dot" class="status-dot hidden" aria-hidden="true"></span>&#9662;</button>
+          <div id="display-popover" class="display-popover hidden" role="menu">
+            <button id="btn-grid" type="button" class="display-item active" role="menuitemcheckbox" aria-checked="true">
+              <span class="display-check">&#10003;</span>
+              <span class="display-label">Grid</span>
+              <kbd class="display-kbd">G</kbd>
+            </button>
+            <button id="btn-axes" type="button" class="display-item active" role="menuitemcheckbox" aria-checked="true">
+              <span class="display-check">&#10003;</span>
+              <span class="display-label">Axes</span>
+              <kbd class="display-kbd">A</kbd>
+            </button>
+            <button id="btn-wireframe" type="button" class="display-item" role="menuitemcheckbox" aria-checked="false">
+              <span class="display-check">&#10003;</span>
+              <span class="display-label">Edges</span>
+              <kbd class="display-kbd">E</kbd>
+            </button>
+            <div class="display-sep"></div>
+            <button id="btn-xray" type="button" class="display-item" role="menuitemcheckbox" aria-checked="false">
+              <span class="display-check">&#10003;</span>
+              <span class="display-label">X-Ray</span>
+              <kbd class="display-kbd">X</kbd>
+            </button>
+          </div>
+        </div>
         <button id="btn-measure" class="btn toggle">&#128207; Measure</button>
         <button id="btn-pin" class="btn toggle" title="Click 3D surface to drop numbered annotation pins (#1–#8)">&#128205; Pin <span id="pin-count-badge" class="badge hidden">0</span></button>
         <button id="btn-diff" class="btn toggle hidden" title="Visual 3D diff against Git HEAD">&#9680; Diff HEAD</button>

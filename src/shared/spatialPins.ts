@@ -88,6 +88,7 @@ export interface PinPromptContext {
   pins: SpatialPin[];
   overrides: Record<string, number | boolean | string | number[]>;
   measurement: SpatialMeasurementVector | null;
+  xrayMode?: boolean;
   snapshotPath?: string | null;
   userPrompt?: string;
 }
@@ -335,6 +336,10 @@ export function formatSpatialPromptPayload(ctx: PinPromptContext): string {
       `Camera: ${c.viewLabel}, ${c.projection}, pos=${formatVec3Mm(c.position)} mm, ` +
         `target=${formatVec3Mm(c.target)} mm (az=${c.azimuthDeg}°, el=${c.elevationDeg}°, dist=${c.distance.toFixed(1)} mm)`
     );
+  }
+
+  if (ctx.xrayMode) {
+    lines.push('Render mode: X-Ray');
   }
 
   const overrideEntries = Object.entries(ctx.overrides);

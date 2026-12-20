@@ -11,6 +11,7 @@ import {
   vec3Distance,
   vec3Dot,
   vec3Normalize,
+  vec3Sub,
   type Vec3,
 } from '../shared/math3d.ts';
 import type { ParsedMesh } from '../shared/offParser.ts';
@@ -30,6 +31,7 @@ import {
   type CameraPoseSummary,
   type VisiblePinCallout,
 } from '../shared/spatialPins.ts';
+import { computeThemeEdgeColor, computeXRayPalette } from '../shared/viewerTheme.ts';
 
 export interface MeasurementState {
   p1: Vec3 | null;
@@ -47,6 +49,24 @@ interface VaoResource {
   vao: WebGLVertexArrayObject;
   buffers: WebGLBuffer[];
   vertexCount: number;
+}
+
+interface MeshUniformLocations {
+  uViewProj: WebGLUniformLocation | null;
+  uCameraPos: WebGLUniformLocation | null;
+  uViewDir: WebGLUniformLocation | null;
+  uIsOrtho: WebGLUniformLocation | null;
+  uXRayMode: WebGLUniformLocation | null;
+  uPassMode: WebGLUniformLocation | null;
+  uOverhangMode: WebGLUniformLocation | null;
+  uXRayRimColor: WebGLUniformLocation | null;
+  uXRayAlpha: WebGLUniformLocation | null;
+}
+
+interface LineUniformLocations {
+  uViewProj: WebGLUniformLocation | null;
+  uPointSize: WebGLUniformLocation | null;
+  uColorOverride: WebGLUniformLocation | null;
 }
 
 const MESH_VS = `#version 300 es
@@ -75,6 +95,13 @@ in vec3 vWorldPos;
 in vec4 vColor;
 
 uniform vec3 uCameraPos;
+uniform vec3 uViewDir;
+uniform int uIsOrtho;
+uniform int uXRayMode;
+uniform int uPassMode;
+uniform int uOverhangMode;
+uniform vec3 uXRayRimColor;
+uniform float uXRayAlpha;
 out vec4 fragColor;
 
 void main() {
@@ -82,7 +109,12 @@ void main() {
   if (!gl_FrontFacing) {
     N = -N;
   }
-  vec3 V = normalize(uCameraPos - vWorldPos);
+
+  // Stage 5: Ortho-exact view vector (target-to-eye unit vector matching perspective V)
+  vec3 toCam = uCameraPos - vWorldPos;
+  float toCamLen = length(toCam);
+  vec3 perspV = (toCamLen > 1e-6) ? (toCam / toCamLen) : uViewDir;
+  vec3 V = (uIsOrtho != 0) ? uViewDir : perspV;
 
   // 3-point CAD studio lighting (Z-up)
   vec3 keyDir = normalize(vec3(0.6, -0.7, 0.9));
@@ -93,12 +125,23 @@ void main() {
   float fillDiff = max(dot(N, fillDir), 0.0);
   float rimDiff = max(dot(N, rimDir), 0.0);
 
-  // Subtle Blinn-Phong specular highlight for CAD surface readability
-  vec3 H = normalize(keyDir + V);
+  // Subtle Blinn-Phong specular highlight (guarded against half-vector singularity)
+  vec3 halfVec = keyDir + V;
+  float halfLen = length(halfVec);
+  vec3 H = (halfLen > 1e-6) ? (halfVec / halfLen) : N;
   float spec = pow(max(dot(N, H), 0.0), 40.0) * 0.18;
 
   vec3 lit = vColor.rgb * (0.28 + 0.62 * keyDiff + 0.24 * fillDiff + 0.14 * rimDiff) + vec3(spec);
-  fragColor = vec4(lit, vColor.a);
+  float baseAlpha = vColor.a;
+
+  // Stage 6: Clamped Fresnel X-Ray mode (auto-muted in Diff Overlay or Overhang heatmap)
+  if (uXRayMode != 0 && uPassMode == 0 && uOverhangMode == 0) {
+    float fresnel = pow(clamp(1.0 - abs(dot(N, V)), 0.0, 1.0), 2.2);
+    lit = mix(lit * 0.55, uXRayRimColor, fresnel * 0.85);
+    baseAlpha = clamp(uXRayAlpha + fresnel * 0.55, 0.14, 0.88);
+  }
+
+  fragColor = vec4(lit, baseAlpha);
 }
 `;
 
@@ -121,10 +164,11 @@ void main() {
 const LINE_FS = `#version 300 es
 precision highp float;
 in vec4 vColor;
+uniform vec4 uColorOverride;
 out vec4 fragColor;
 
 void main() {
-  fragColor = vColor;
+  fragColor = (uColorOverride.a > 0.0) ? uColorOverride : vColor;
 }
 `;
 
@@ -200,6 +244,8 @@ export class Renderer3D {
 
   private readonly meshProgram: WebGLProgram;
   private readonly lineProgram: WebGLProgram;
+  private readonly meshUniforms: MeshUniformLocations;
+  private readonly lineUniforms: LineUniformLocations;
 
   private opaqueMeshRes: VaoResource | null = null;
   private translucentMeshRes: VaoResource | null = null;
@@ -219,6 +265,7 @@ export class Renderer3D {
   private showGrid = true;
   private showAxes = true;
   private showWireframe = false;
+  private xrayMode = false;
   private measureMode = false;
   private pinMode = false;
   private measurement: MeasurementState = { p1: null, p2: null, distance: null };
@@ -233,6 +280,9 @@ export class Renderer3D {
   private lastPointerX = 0;
   private lastPointerY = 0;
   private bgColor: [number, number, number] = [0.118, 0.118, 0.118];
+  private edgeColor: [number, number, number, number] = computeThemeEdgeColor(false);
+  private xrayRimColor: [number, number, number] = computeXRayPalette(false).rimColor;
+  private xrayAlpha = computeXRayPalette(false).baseAlpha;
   private isLightTheme = false;
 
   constructor(
@@ -254,6 +304,24 @@ export class Renderer3D {
 
     this.meshProgram = linkProgram(gl, MESH_VS, MESH_FS);
     this.lineProgram = linkProgram(gl, LINE_VS, LINE_FS);
+
+    // Cache all uniform locations once at link time (zero per-frame lookups)
+    this.meshUniforms = {
+      uViewProj: gl.getUniformLocation(this.meshProgram, 'uViewProj'),
+      uCameraPos: gl.getUniformLocation(this.meshProgram, 'uCameraPos'),
+      uViewDir: gl.getUniformLocation(this.meshProgram, 'uViewDir'),
+      uIsOrtho: gl.getUniformLocation(this.meshProgram, 'uIsOrtho'),
+      uXRayMode: gl.getUniformLocation(this.meshProgram, 'uXRayMode'),
+      uPassMode: gl.getUniformLocation(this.meshProgram, 'uPassMode'),
+      uOverhangMode: gl.getUniformLocation(this.meshProgram, 'uOverhangMode'),
+      uXRayRimColor: gl.getUniformLocation(this.meshProgram, 'uXRayRimColor'),
+      uXRayAlpha: gl.getUniformLocation(this.meshProgram, 'uXRayAlpha'),
+    };
+    this.lineUniforms = {
+      uViewProj: gl.getUniformLocation(this.lineProgram, 'uViewProj'),
+      uPointSize: gl.getUniformLocation(this.lineProgram, 'uPointSize'),
+      uColorOverride: gl.getUniformLocation(this.lineProgram, 'uColorOverride'),
+    };
 
     this.refreshThemeColors();
     this.rebuildGridAndAxes(100);
@@ -286,6 +354,11 @@ export class Renderer3D {
     this.bgColor = parseCssColorToRgb(bgStr);
     const luminance = 0.2126 * this.bgColor[0] + 0.7152 * this.bgColor[1] + 0.0722 * this.bgColor[2];
     this.isLightTheme = luminance > 0.5;
+    // Zero-allocation theme swap for wireframe edges and X-Ray rim palette
+    this.edgeColor = computeThemeEdgeColor(this.isLightTheme);
+    const xrayPalette = computeXRayPalette(this.isLightTheme);
+    this.xrayRimColor = xrayPalette.rimColor;
+    this.xrayAlpha = xrayPalette.baseAlpha;
     const bounds = this.getActiveBounds();
     this.rebuildGridAndAxes(bounds ? Math.max(50, bounds.radius * 3) : 100);
     this.render();
@@ -450,6 +523,23 @@ export class Renderer3D {
   public setShowWireframe(visible: boolean): void {
     this.showWireframe = visible;
     this.render();
+  }
+
+  public setXRayMode(enabled: boolean): void {
+    this.xrayMode = enabled;
+    this.render();
+  }
+
+  public isXRayMode(): boolean {
+    return this.xrayMode;
+  }
+
+  public isXRayActive(): boolean {
+    return (
+      this.xrayMode &&
+      this.diffOverlayCurrentRes === null &&
+      this.diffOverlayHeadRes === null
+    );
   }
 
   public setOnSurfacePick(cb: ((hit: SurfacePickResult) => void) | undefined): void {
@@ -723,12 +813,11 @@ export class Renderer3D {
       this.camera.getViewMatrix()
     );
 
-    // 1. Grid and Axes
+    // 1. Grid and Axes (preserve per-vertex colors via uColorOverride.a = 0)
     gl.useProgram(this.lineProgram);
-    const uLineVp = gl.getUniformLocation(this.lineProgram, 'uViewProj');
-    const uPointSize = gl.getUniformLocation(this.lineProgram, 'uPointSize');
-    gl.uniformMatrix4fv(uLineVp, false, viewProj);
-    gl.uniform1f(uPointSize, 1.0);
+    gl.uniformMatrix4fv(this.lineUniforms.uViewProj, false, viewProj);
+    gl.uniform1f(this.lineUniforms.uPointSize, 1.0);
+    gl.uniform4f(this.lineUniforms.uColorOverride, 0.0, 0.0, 0.0, 0.0);
 
     if (this.showGrid && this.gridRes && this.gridRes.vertexCount > 0) {
       gl.bindVertexArray(this.gridRes.vao);
@@ -740,7 +829,7 @@ export class Renderer3D {
       gl.drawArrays(gl.LINES, 0, this.axesRes.vertexCount);
     }
 
-    // 2. Solid shaded 3D mesh (opaque pass first, then translucent pass with depthMask(false))
+    // 2. Solid / X-Ray / Diff 3D mesh pass
     if (
       this.opaqueMeshRes ||
       this.translucentMeshRes ||
@@ -748,23 +837,40 @@ export class Renderer3D {
       this.diffOverlayHeadRes
     ) {
       gl.useProgram(this.meshProgram);
-      gl.uniformMatrix4fv(gl.getUniformLocation(this.meshProgram, 'uViewProj'), false, viewProj);
+      gl.uniformMatrix4fv(this.meshUniforms.uViewProj, false, viewProj);
       const camPos = this.camera.getPosition();
+      const viewDir = vec3Normalize(vec3Sub(camPos, this.camera.target));
+      const isOrtho = this.camera.projection === 'orthographic' ? 1 : 0;
+      const isDiffOverlayPass =
+        this.diffOverlayCurrentRes !== null || this.diffOverlayHeadRes !== null;
+      const activeXRay = this.xrayMode && !isDiffOverlayPass;
+
+      gl.uniform3f(this.meshUniforms.uCameraPos, camPos[0], camPos[1], camPos[2]);
+      gl.uniform3f(this.meshUniforms.uViewDir, viewDir[0], viewDir[1], viewDir[2]);
+      gl.uniform1i(this.meshUniforms.uIsOrtho, isOrtho);
+      gl.uniform1i(this.meshUniforms.uPassMode, isDiffOverlayPass ? 1 : 0);
+      gl.uniform1i(this.meshUniforms.uOverhangMode, 0);
+      gl.uniform1i(this.meshUniforms.uXRayMode, activeXRay ? 1 : 0);
       gl.uniform3f(
-        gl.getUniformLocation(this.meshProgram, 'uCameraPos'),
-        camPos[0],
-        camPos[1],
-        camPos[2]
+        this.meshUniforms.uXRayRimColor,
+        this.xrayRimColor[0],
+        this.xrayRimColor[1],
+        this.xrayRimColor[2]
       );
+      gl.uniform1f(this.meshUniforms.uXRayAlpha, this.xrayAlpha);
+
       if (this.showWireframe) {
         gl.enable(gl.POLYGON_OFFSET_FILL);
         gl.polygonOffset(1.0, 1.0);
       }
 
       if (this.opaqueMeshRes && this.opaqueMeshRes.vertexCount > 0) {
-        gl.depthMask(true);
+        gl.depthMask(!activeXRay);
         gl.bindVertexArray(this.opaqueMeshRes.vao);
         gl.drawArrays(gl.TRIANGLES, 0, this.opaqueMeshRes.vertexCount);
+        if (activeXRay) {
+          gl.depthMask(true);
+        }
       }
 
       if (this.translucentMeshRes && this.translucentMeshRes.vertexCount > 0) {
@@ -797,27 +903,35 @@ export class Renderer3D {
       }
     }
 
-    // 3. Optional wireframe / edges overlay
+    // 3. Optional theme-adaptive wireframe / edges overlay (zero VBO reallocation via uColorOverride)
     if (this.showWireframe && this.edgeRes && this.edgeRes.vertexCount > 0) {
       gl.useProgram(this.lineProgram);
-      gl.uniformMatrix4fv(uLineVp, false, viewProj);
-      gl.uniform1f(uPointSize, 1.0);
+      gl.uniformMatrix4fv(this.lineUniforms.uViewProj, false, viewProj);
+      gl.uniform1f(this.lineUniforms.uPointSize, 1.0);
+      gl.uniform4f(
+        this.lineUniforms.uColorOverride,
+        this.edgeColor[0],
+        this.edgeColor[1],
+        this.edgeColor[2],
+        this.edgeColor[3]
+      );
       gl.bindVertexArray(this.edgeRes.vao);
       gl.drawArrays(gl.LINES, 0, this.edgeRes.vertexCount);
     }
 
-    // 4. Measurement overlay (rendered on top of depth buffer so it stays readable)
+    // 4. Measurement overlay (rendered on top of depth buffer with per-vertex colors)
     if (this.measurement.p1) {
       gl.disable(gl.DEPTH_TEST);
       gl.useProgram(this.lineProgram);
-      gl.uniformMatrix4fv(uLineVp, false, viewProj);
+      gl.uniformMatrix4fv(this.lineUniforms.uViewProj, false, viewProj);
+      gl.uniform4f(this.lineUniforms.uColorOverride, 0.0, 0.0, 0.0, 0.0);
       if (this.measurement.p2 && this.measureLineRes) {
-        gl.uniform1f(uPointSize, 1.0);
+        gl.uniform1f(this.lineUniforms.uPointSize, 1.0);
         gl.bindVertexArray(this.measureLineRes.vao);
         gl.drawArrays(gl.LINES, 0, this.measureLineRes.vertexCount);
       }
       if (this.measurePointRes) {
-        gl.uniform1f(uPointSize, 10.0);
+        gl.uniform1f(this.lineUniforms.uPointSize, 10.0);
         gl.bindVertexArray(this.measurePointRes.vao);
         gl.drawArrays(gl.POINTS, 0, this.measurePointRes.vertexCount);
       }

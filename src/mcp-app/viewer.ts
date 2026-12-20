@@ -26,6 +26,7 @@ import {
   type SpatialPin,
   type VisiblePinCallout,
 } from '../shared/spatialPins.ts';
+import { resolveHostThemeCssVars } from '../shared/viewerTheme.ts';
 import {
   Renderer3D,
   type MeasurementState,
@@ -126,9 +127,14 @@ const btnSendNewThread = document.getElementById('btn-send-new-thread') as HTMLB
 const btnAttach = document.getElementById('btn-attach') as HTMLButtonElement;
 const btnFit = document.getElementById('btn-fit') as HTMLButtonElement;
 const btnProj = document.getElementById('btn-proj') as HTMLButtonElement;
+const displayMenuWrap = document.getElementById('display-menu-wrap') as HTMLDivElement;
+const btnDisplay = document.getElementById('btn-display') as HTMLButtonElement;
+const displayPopover = document.getElementById('display-popover') as HTMLDivElement;
+const displayXRayDot = document.getElementById('display-xray-dot') as HTMLSpanElement;
 const btnGrid = document.getElementById('btn-grid') as HTMLButtonElement;
 const btnAxes = document.getElementById('btn-axes') as HTMLButtonElement;
 const btnWireframe = document.getElementById('btn-wireframe') as HTMLButtonElement;
+const btnXRay = document.getElementById('btn-xray') as HTMLButtonElement;
 const btnMeasure = document.getElementById('btn-measure') as HTMLButtonElement;
 const btnMeasureClear = document.getElementById('btn-measure-clear') as HTMLButtonElement;
 const btnPin = document.getElementById('btn-pin') as HTMLButtonElement;
@@ -200,6 +206,7 @@ let canSendNewThread = false;
 let showGrid = true;
 let showAxes = true;
 let showWireframe = false;
+let xrayMode = false;
 let measureMode = false;
 let pinMode = false;
 let spatialPins: SpatialPin[] = [];
@@ -254,6 +261,27 @@ function setPinModeEnabled(enabled: boolean): void {
   updatePinHud();
 }
 
+function updateDisplayPopoverUi(): void {
+  const is2d = currentMode === '2d';
+  btnDisplay.disabled = is2d;
+  if (is2d) {
+    displayPopover.classList.add('hidden');
+    btnDisplay.setAttribute('aria-expanded', 'false');
+  }
+  const menuOpen = !displayPopover.classList.contains('hidden');
+  displayXRayDot.classList.toggle('hidden', !xrayMode || is2d);
+  btnDisplay.classList.toggle('active', !is2d && (xrayMode || menuOpen));
+
+  btnGrid.classList.toggle('active', showGrid);
+  btnGrid.setAttribute('aria-checked', String(showGrid));
+  btnAxes.classList.toggle('active', showAxes);
+  btnAxes.setAttribute('aria-checked', String(showAxes));
+  btnWireframe.classList.toggle('active', showWireframe);
+  btnWireframe.setAttribute('aria-checked', String(showWireframe));
+  btnXRay.classList.toggle('active', xrayMode);
+  btnXRay.setAttribute('aria-checked', String(xrayMode));
+}
+
 function updatePinBadgeAndButton(): void {
   const count = spatialPins.length;
   pinCountBadge.textContent = String(count);
@@ -263,6 +291,7 @@ function updatePinBadgeAndButton(): void {
   btnPin.title = is2d
     ? '3D surface pins are unavailable in 2D SVG mode'
     : 'Click 3D surface to drop numbered annotation pins (#1–#8)';
+  updateDisplayPopoverUi();
 }
 
 function updatePinHud(): void {
@@ -740,46 +769,11 @@ function collectVisiblePinCallouts(): VisiblePinCallout[] {
 
 function applyHostContext(hostCtx: Record<string, unknown>): void {
   const rootStyle = document.documentElement.style;
-
-  // Apply base theme defaults first, then overlay specific host CSS variables
-  if (hostCtx.theme === 'light') {
-    rootStyle.setProperty('--vscode-editor-background', '#ffffff');
-    rootStyle.setProperty('--vscode-editor-foreground', '#1e293b');
-    rootStyle.setProperty('--vscode-sideBar-background', '#f8fafc');
-    rootStyle.setProperty('--vscode-editorGroupHeader-tabsBackground', '#f1f5f9');
-    rootStyle.setProperty('--vscode-panel-border', '#cbd5e1');
-  } else if (hostCtx.theme === 'dark') {
-    rootStyle.setProperty('--vscode-editor-background', '#1e1e1e');
-    rootStyle.setProperty('--vscode-editor-foreground', '#d4d4d4');
-    rootStyle.setProperty('--vscode-sideBar-background', '#252526');
-    rootStyle.setProperty('--vscode-editorGroupHeader-tabsBackground', '#252526');
-    rootStyle.setProperty('--vscode-panel-border', '#3c3c3c');
-  }
-
   const styles = hostCtx.styles as { variables?: Record<string, string> } | undefined;
-  const vars = styles?.variables;
-  if (vars && typeof vars === 'object') {
-    for (const [k, v] of Object.entries(vars)) {
-      if (k.startsWith('--') && typeof v === 'string') {
-        rootStyle.setProperty(k, v);
-      }
-    }
-    if (vars['--color-background-primary']) {
-      rootStyle.setProperty('--vscode-editor-background', vars['--color-background-primary']);
-    }
-    if (vars['--color-background-secondary']) {
-      rootStyle.setProperty('--vscode-sideBar-background', vars['--color-background-secondary']);
-      rootStyle.setProperty(
-        '--vscode-editorGroupHeader-tabsBackground',
-        vars['--color-background-secondary']
-      );
-    }
-    if (vars['--color-text-primary']) {
-      rootStyle.setProperty('--vscode-editor-foreground', vars['--color-text-primary']);
-    }
-    if (vars['--color-border-primary']) {
-      rootStyle.setProperty('--vscode-panel-border', vars['--color-border-primary']);
-    }
+  const resolvedVars = resolveHostThemeCssVars(hostCtx.theme, styles?.variables);
+
+  for (const [k, v] of Object.entries(resolvedVars)) {
+    rootStyle.setProperty(k, v);
   }
 
   const agyRes = hostCtx['com.google.antigravity/resources'] as { write?: boolean } | undefined;
@@ -1575,6 +1569,7 @@ async function dispatchToAgent(
       pins: spatialPins,
       overrides: customizerOverrides,
       measurement: currentMeasurement,
+      xrayMode: currentMode === '3d' && renderer3d.isXRayActive(),
       snapshotPath,
     });
 
@@ -1738,20 +1733,91 @@ btnProj.addEventListener('click', () => {
   btnProj.textContent = next === 'orthographic' ? 'Ortho' : 'Persp';
   btnProj.classList.toggle('active', next === 'orthographic');
 });
-btnGrid.addEventListener('click', () => {
+
+function toggleGridDisplay(): void {
+  if (currentMode !== '3d') return;
   showGrid = !showGrid;
-  btnGrid.classList.toggle('active', showGrid);
   renderer3d.setShowGrid(showGrid);
-});
-btnAxes.addEventListener('click', () => {
+  updateDisplayPopoverUi();
+}
+
+function toggleAxesDisplay(): void {
+  if (currentMode !== '3d') return;
   showAxes = !showAxes;
-  btnAxes.classList.toggle('active', showAxes);
   renderer3d.setShowAxes(showAxes);
-});
-btnWireframe.addEventListener('click', () => {
+  updateDisplayPopoverUi();
+}
+
+function toggleWireframeDisplay(): void {
+  if (currentMode !== '3d') return;
   showWireframe = !showWireframe;
-  btnWireframe.classList.toggle('active', showWireframe);
   renderer3d.setShowWireframe(showWireframe);
+  updateDisplayPopoverUi();
+}
+
+function toggleXRayDisplay(): void {
+  if (currentMode !== '3d') return;
+  xrayMode = !xrayMode;
+  renderer3d.setXRayMode(xrayMode);
+  updateDisplayPopoverUi();
+}
+
+function setDisplayPopoverOpen(open: boolean): void {
+  if (currentMode !== '3d') open = false;
+  displayPopover.classList.toggle('hidden', !open);
+  btnDisplay.setAttribute('aria-expanded', String(open));
+  updateDisplayPopoverUi();
+}
+
+btnDisplay.addEventListener('click', (e) => {
+  e.stopPropagation();
+  setDisplayPopoverOpen(displayPopover.classList.contains('hidden'));
+});
+btnGrid.addEventListener('click', () => toggleGridDisplay());
+btnAxes.addEventListener('click', () => toggleAxesDisplay());
+btnWireframe.addEventListener('click', () => toggleWireframeDisplay());
+btnXRay.addEventListener('click', () => toggleXRayDisplay());
+
+document.addEventListener('pointerdown', (e) => {
+  if (
+    !displayPopover.classList.contains('hidden') &&
+    e.target instanceof Node &&
+    !displayMenuWrap.contains(e.target)
+  ) {
+    setDisplayPopoverOpen(false);
+  }
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !displayPopover.classList.contains('hidden')) {
+    setDisplayPopoverOpen(false);
+    return;
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey || currentMode !== '3d') return;
+  const target = e.target as HTMLElement | null;
+  if (
+    target &&
+    (target.tagName === 'INPUT' ||
+      target.tagName === 'TEXTAREA' ||
+      target.tagName === 'SELECT' ||
+      target.isContentEditable)
+  ) {
+    return;
+  }
+  const key = e.key.toLowerCase();
+  if (key === 'g') {
+    e.preventDefault();
+    toggleGridDisplay();
+  } else if (key === 'a') {
+    e.preventDefault();
+    toggleAxesDisplay();
+  } else if (key === 'e') {
+    e.preventDefault();
+    toggleWireframeDisplay();
+  } else if (key === 'x') {
+    e.preventDefault();
+    toggleXRayDisplay();
+  }
 });
 btnMeasure.addEventListener('click', () => {
   measureMode = !measureMode;

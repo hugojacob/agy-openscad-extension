@@ -96,6 +96,13 @@ test('build-plugin builds valid mcp-server.mjs, run-mcp-server.sh, and viewer.ht
   const htmlBytes = Buffer.byteLength(htmlText, 'utf8');
   assert.ok(htmlBytes > 1000 && htmlBytes < 10 * 1024 * 1024, `viewer.html size=${htmlBytes}`);
   assert.ok(htmlText.includes('id="btn-cancel-render"'));
+  assert.ok(htmlText.includes('id="btn-display"'));
+  assert.ok(htmlText.includes('id="display-popover"'));
+  assert.ok(htmlText.includes('id="display-xray-dot"'));
+  assert.ok(htmlText.includes('id="btn-xray"'));
+  assert.ok(htmlText.includes('uViewDir'));
+  assert.ok(htmlText.includes('uXRayMode'));
+  assert.ok(htmlText.includes('uColorOverride'));
   assert.ok(htmlText.includes('id="btn-pin"'));
   assert.ok(htmlText.includes('id="btn-send-agent"'));
   assert.ok(htmlText.includes('id="btn-send-new-thread"'));

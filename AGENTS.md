@@ -56,7 +56,8 @@ agy-openscad-extension/
 │       ├── offParser.ts             # ASCII OFF/COFF/NOFF parser, normals, edges, bounds
 │       ├── math3d.ts                # Z-up Mat4/Vec3 math, OrbitCamera, Möller–Trumbore raycast
 │       ├── geometryDiff.ts          # Diff mesh tinting, union bounds, Git ref validation, HUD stats
-│       └── spatialPins.ts           # 3D spatial pin math, occlusion, downscaling & prompt formatter
+│       ├── spatialPins.ts           # 3D spatial pin math, occlusion, downscaling & prompt formatter
+│       └── viewerTheme.ts           # 13-token Light/Dark host theme bridge, edge contrast & Fresnel math
 ├── scripts/
 │   ├── fetch-wasm.mjs               # Downloads & extracts OpenSCAD WASM into dist/wasm/
 │   └── build-plugin.mjs             # Bundles mcp-server.mjs, wasm-worker.mjs & viewer.html (esbuild or Node 22 fallback)
@@ -67,6 +68,7 @@ agy-openscad-extension/
 │   ├── offParser.test.ts
 │   ├── openscadParser.test.ts
 │   ├── spatialPins.test.ts          # Spatial pin projection, occlusion, prompt formatting & FIFO-20 store tests
+│   ├── viewerTheme.test.ts          # 13-token Light/Dark bridge, edge contrast & clamped Fresnel tests
 │   └── wasmEngine.test.ts           # SHA-256 LRU cache, key invalidation & live WasmWorkerPool tests
 └── .github/workflows/
     ├── ci.yml                       # PR/push CI: typecheck, fetch-wasm, build:plugin, test, artifact
