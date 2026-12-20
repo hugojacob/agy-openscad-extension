@@ -22,6 +22,7 @@ import type {
 } from '../shared/protocol.ts';
 import {
   computeDownscaledDimensions,
+  computeIdlePinTagOffset,
   describeCameraPose,
   isPinBackFacing,
   isPinOccludedByMesh,
@@ -575,7 +576,7 @@ export class Renderer3D {
 
   /**
    * Downscales HiDPI canvases to <= maxWidth (default 1280 px) on an offscreen 2D canvas
-   * and composites crisp numbered callout badges for front-visible pins before PNG encoding.
+   * and composites unobstructed target rings with dotted leaders to offset `#1`–`#8` badges.
    */
   public captureAnnotatedPngBase64(
     callouts: VisiblePinCallout[],
@@ -599,27 +600,84 @@ export class Renderer3D {
     ctx.drawImage(this.canvas, 0, 0, width, height);
 
     if (callouts.length > 0) {
-      const radius = Math.max(12, Math.min(18, Math.round(width * 0.015)));
-      const fontPx = Math.max(12, Math.round(radius * 1.1));
+      const ringRadius = Math.max(7, Math.min(10, Math.round(width * 0.008)));
+      const badgeRadius = Math.max(11, Math.min(16, Math.round(width * 0.013)));
+      const stemLen = Math.max(26, Math.round(badgeRadius * 2.2));
+      const fontPx = Math.max(11, Math.round(badgeRadius * 1.15));
       ctx.font = `700 ${fontPx}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
 
       for (const pin of callouts) {
-        const rawX = pin.normX * width;
-        const rawY = pin.normY * height;
-        const cx = Math.max(radius + 3, Math.min(width - radius - 3, rawX));
-        const cy = Math.max(radius + 3, Math.min(height - radius - 3, rawY));
+        const px = Math.max(ringRadius + 2, Math.min(width - ringRadius - 2, pin.normX * width));
+        const py = Math.max(ringRadius + 2, Math.min(height - ringRadius - 2, pin.normY * height));
+        const tag = computeIdlePinTagOffset(
+          pin.number - 1,
+          px,
+          py,
+          width,
+          height,
+          stemLen,
+          badgeRadius + 4
+        );
+        const accent = pin.priorTurn ? '#64748b' : '#f97316';
 
         ctx.save();
-        ctx.globalAlpha = pin.priorTurn ? 0.72 : 1.0;
+        ctx.globalAlpha = pin.priorTurn ? 0.75 : 1.0;
+
+        // 1. Dotted leader stem from surface ring perimeter to offset badge
+        const dx = tag.x - px;
+        const dy = tag.y - py;
+        const dist = Math.hypot(dx, dy);
+        if (dist > ringRadius + badgeRadius * 0.5) {
+          const sx = px + (dx / dist) * ringRadius;
+          const sy = py + (dy / dist) * ringRadius;
+          const ex = tag.x - (dx / dist) * badgeRadius;
+          const ey = tag.y - (dy / dist) * badgeRadius;
+
+          ctx.lineCap = 'round';
+          ctx.setLineDash([2, 5]);
+          ctx.beginPath();
+          ctx.moveTo(sx, sy);
+          ctx.lineTo(ex, ey);
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
+          ctx.lineWidth = 3.5;
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.moveTo(sx, sy);
+          ctx.lineTo(ex, ey);
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 2;
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+
+        // 2. Unobstructed hollow target ring + precision center dot at exact click point
+        ctx.beginPath();
+        ctx.arc(px, py, ringRadius, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+        ctx.lineWidth = 4;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(px, py, ringRadius, 0, Math.PI * 2);
+        ctx.strokeStyle = accent;
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(px, py, 2, 0, Math.PI * 2);
+        ctx.fillStyle = accent;
+        ctx.fill();
+
+        // 3. Offset numbered badge pill
         ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
         ctx.shadowBlur = 4;
         ctx.shadowOffsetY = 1;
-
         ctx.beginPath();
-        ctx.arc(cx, cy, radius, 0, Math.PI * 2);
-        ctx.fillStyle = pin.priorTurn ? '#64748b' : '#f97316';
+        ctx.arc(tag.x, tag.y, badgeRadius, 0, Math.PI * 2);
+        ctx.fillStyle = accent;
         ctx.fill();
 
         ctx.shadowColor = 'transparent';
@@ -628,7 +686,7 @@ export class Renderer3D {
         ctx.stroke();
 
         ctx.fillStyle = '#ffffff';
-        ctx.fillText(String(pin.number), cx, cy + 0.5);
+        ctx.fillText(String(pin.number), tag.x, tag.y + 0.5);
         ctx.restore();
       }
     }

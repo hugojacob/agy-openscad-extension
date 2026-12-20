@@ -395,3 +395,134 @@ export function formatSpatialPromptPayload(ctx: PinPromptContext): string {
 
   return lines.join('\n');
 }
+
+export interface CalloutLeaderGeometry {
+  startX: number;
+  startY: number;
+  endX: number;
+  endY: number;
+  visible: boolean;
+}
+
+export interface UserVisiblePinMessageContext {
+  displayName: string;
+  pins: SpatialPin[];
+  measurement?: SpatialMeasurementVector | null;
+  snapshotPath?: string | null;
+  includeSnapshotPathFallback?: boolean;
+}
+
+const IDLE_PIN_TAG_ANGLES: ReadonlyArray<number> = [
+  (-135 * Math.PI) / 180,
+  (-45 * Math.PI) / 180,
+  (135 * Math.PI) / 180,
+  (45 * Math.PI) / 180,
+  (-160 * Math.PI) / 180,
+  (-20 * Math.PI) / 180,
+  (160 * Math.PI) / 180,
+  (20 * Math.PI) / 180,
+];
+
+/**
+ * Computes an edge-safe offset position for an idle pin's `#N` badge connected by a short
+ * dotted leader stem from the exact surface target ring, keeping the clicked feature unobstructed.
+ */
+export function computeIdlePinTagOffset(
+  pinIndex: number,
+  pinX: number,
+  pinY: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  stemLength = 26,
+  margin = 14
+): { x: number; y: number } {
+  const angle = IDLE_PIN_TAG_ANGLES[Math.abs(pinIndex) % IDLE_PIN_TAG_ANGLES.length];
+  let dx = Math.cos(angle) * stemLength;
+  let dy = Math.sin(angle) * stemLength;
+
+  if (pinX + dx < margin || pinX + dx > viewportWidth - margin) {
+    dx = -dx;
+  }
+  if (pinY + dy < margin || pinY + dy > viewportHeight - margin) {
+    dy = -dy;
+  }
+
+  return {
+    x: Math.max(margin, Math.min(Math.max(margin, viewportWidth - margin), pinX + dx)),
+    y: Math.max(margin, Math.min(Math.max(margin, viewportHeight - margin), pinY + dy)),
+  };
+}
+
+/**
+ * Computes the straight dotted leader segment from the outer perimeter of the surface target
+ * ring at (pinX, pinY) to the cleanest anchor edge on the floating callout card.
+ */
+export function computeCalloutLeaderGeometry(
+  pinX: number,
+  pinY: number,
+  ringRadius: number,
+  cardRect: { left: number; top: number; width: number; height: number }
+): CalloutLeaderGeometry {
+  const right = cardRect.left + cardRect.width;
+  const bottom = cardRect.top + cardRect.height;
+  const headerAnchorY = cardRect.top + Math.min(22, Math.max(12, cardRect.height * 0.2));
+
+  let endX: number;
+  let endY: number;
+
+  if (pinX < cardRect.left) {
+    endX = cardRect.left;
+    endY = headerAnchorY;
+  } else if (pinX > right) {
+    endX = right;
+    endY = headerAnchorY;
+  } else if (pinY < cardRect.top) {
+    endX = Math.max(cardRect.left + 16, Math.min(right - 16, pinX));
+    endY = cardRect.top;
+  } else {
+    endX = Math.max(cardRect.left + 16, Math.min(right - 16, pinX));
+    endY = bottom;
+  }
+
+  const dx = endX - pinX;
+  const dy = endY - pinY;
+  const dist = Math.hypot(dx, dy);
+  if (dist <= ringRadius + 4) {
+    return { startX: pinX, startY: pinY, endX, endY, visible: false };
+  }
+
+  return {
+    startX: pinX + (dx / dist) * ringRadius,
+    startY: pinY + (dy / dist) * ringRadius,
+    endX,
+    endY,
+    visible: true,
+  };
+}
+
+/**
+ * Formats the concise, user-facing Antigravity chat message body containing ONLY the
+ * pin annotations (no raw coordinate/camera telemetry, which is injected silently via
+ * ui/update-model-context).
+ */
+export function formatUserVisiblePinMessage(ctx: UserVisiblePinMessageContext): string {
+  const lines: string[] = [];
+
+  if (ctx.pins.length > 0) {
+    for (const pin of ctx.pins) {
+      const note = pin.note.trim();
+      lines.push(note ? `#${pin.number}: ${note}` : `#${pin.number} (${pin.faceLabel})`);
+    }
+  } else if (ctx.measurement?.p1 && ctx.measurement?.p2 && ctx.measurement.distance !== null) {
+    lines.push(`${ctx.displayName} — Measured ${ctx.measurement.distance.toFixed(2)} mm`);
+  } else {
+    lines.push(ctx.displayName);
+  }
+
+  if (ctx.includeSnapshotPathFallback && ctx.snapshotPath) {
+    lines.push(`Snapshot: ${ctx.snapshotPath}`);
+  }
+
+  return lines.join('\n');
+}
+

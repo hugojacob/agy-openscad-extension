@@ -281,19 +281,33 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
       <div id="viewport-container" class="viewport-container">
         <canvas id="canvas3d"></canvas>
         <div id="viewer2d" class="viewer2d hidden"></div>
+        <svg id="pin-leader-svg" class="pin-leader-svg" aria-hidden="true"></svg>
         <div id="pin-overlay" class="pin-overlay"></div>
         <div id="pin-popover" class="pin-popover hidden">
           <div class="pin-popover-header">
-            <span id="pin-popover-title" class="pin-popover-title">Pin #1</span>
+            <span id="pin-popover-badge" class="pin-popover-badge">1</span>
             <span id="pin-popover-face" class="pin-popover-face"></span>
-            <button id="btn-pin-popover-close" class="btn-mini" title="Close">&times;</button>
+            <button id="btn-pin-coords-toggle" type="button" class="btn-mini pin-coords-toggle" title="Toggle exact 3D coordinates &amp; bounds">&#9432; coords</button>
+            <button id="btn-pin-popover-close" type="button" class="btn-mini" title="Close">&times;</button>
           </div>
-          <div id="pin-popover-coords" class="pin-popover-coords"></div>
-          <div id="pin-popover-bounds" class="pin-popover-bounds"></div>
-          <input id="pin-note-input" type="text" class="param-input pin-note-input" placeholder="Note for agent (e.g. add M3 hole here)..." maxlength="300" />
+          <div id="pin-popover-telemetry" class="pin-popover-telemetry hidden">
+            <div id="pin-popover-coords" class="pin-popover-coords"></div>
+            <div id="pin-popover-bounds" class="pin-popover-bounds"></div>
+          </div>
+          <div id="pin-quick-chips" class="pin-quick-chips">
+            <button type="button" class="pin-chip" data-template="Add M3 hole here">Hole</button>
+            <button type="button" class="pin-chip" data-template="Add 2 mm fillet along this edge">Fillet</button>
+            <button type="button" class="pin-chip" data-template="Widen this feature by 2 mm">Resize</button>
+            <button type="button" class="pin-chip" data-template="Increase wall thickness here to 3 mm">Thicken</button>
+            <button type="button" class="pin-chip" data-template="Add cutout here">Cutout</button>
+          </div>
+          <textarea id="pin-note-input" rows="2" class="param-input pin-note-input" placeholder="Describe edit at this point... (⌘/Ctrl+Enter to send)" maxlength="400"></textarea>
           <div class="pin-popover-actions">
-            <button id="btn-pin-delete" class="btn-mini danger-text">Delete</button>
-            <button id="btn-pin-done" class="btn-mini primary">Done</button>
+            <button id="btn-pin-delete" type="button" class="btn-mini danger-text">Delete</button>
+            <div class="pin-popover-actions-right">
+              <button id="btn-pin-done" type="button" class="btn-mini">Keep</button>
+              <button id="btn-pin-send" type="button" class="btn-mini primary hidden" title="Send annotated snapshot &amp; pins directly to the agent (⌘/Ctrl+Enter)">Send to Agent &#8629;</button>
+            </div>
           </div>
         </div>
         <div id="hud-info" class="hud hud-top-left">

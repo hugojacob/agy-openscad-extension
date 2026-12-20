@@ -17,9 +17,12 @@ import {
   SNAPSHOT_MAX_WIDTH,
   classifyCardinalFace,
   computeBoundsOffsets,
+  computeCalloutLeaderGeometry,
   computeDownscaledDimensions,
+  computeIdlePinTagOffset,
   describeCameraPose,
   formatSpatialPromptPayload,
+  formatUserVisiblePinMessage,
   isPinBackFacing,
   isPinOccludedByMesh,
   projectWorldToScreen,
@@ -281,3 +284,98 @@ test('snapshotStore validates PNG magic/IHDR/1 MiB cap, stores outside repo, and
     rmSync(tmpPluginData, { recursive: true, force: true });
   }
 });
+
+test('computeIdlePinTagOffset offsets badges away from click point and flips safely inside viewport bounds', () => {
+  const centerTag = computeIdlePinTagOffset(0, 400, 300, 800, 600, 28, 14);
+  const dist = Math.hypot(centerTag.x - 400, centerTag.y - 300);
+  assert.ok(Math.abs(dist - 28) < 1e-3, `Expected stem distance 28, got ${dist}`);
+
+  // Pin near top-left corner should flip inward instead of clipping negative
+  const cornerTag = computeIdlePinTagOffset(0, 10, 10, 800, 600, 28, 14);
+  assert.ok(cornerTag.x >= 14 && cornerTag.x <= 786);
+  assert.ok(cornerTag.y >= 14 && cornerTag.y <= 586);
+  assert.ok(cornerTag.x > 10 && cornerTag.y > 10, 'Top-left corner pin must flip inward');
+});
+
+test('computeCalloutLeaderGeometry connects ring perimeter to nearest floating card edge', () => {
+  const card = { left: 260, top: 80, width: 274, height: 170 };
+
+  // Pin to the left of the floating card -> anchors on card left edge at header height
+  const leftLeader = computeCalloutLeaderGeometry(160, 110, 7.5, card);
+  assert.equal(leftLeader.visible, true);
+  assert.equal(leftLeader.endX, 260);
+  assert.equal(leftLeader.endY, 102);
+  const startDist = Math.hypot(leftLeader.startX - 160, leftLeader.startY - 110);
+  assert.ok(Math.abs(startDist - 7.5) < 1e-3, `Leader should start on ring edge (dist=${startDist})`);
+
+  // Pin to the right of the floating card -> anchors on card right edge
+  const rightLeader = computeCalloutLeaderGeometry(600, 120, 7.5, card);
+  assert.equal(rightLeader.visible, true);
+  assert.equal(rightLeader.endX, 260 + 274);
+  assert.equal(rightLeader.endY, 102);
+
+  // Pin right on top of the card edge -> hides overlapping degenerate leader
+  const overlapLeader = computeCalloutLeaderGeometry(258, 102, 7.5, card);
+  assert.equal(overlapLeader.visible, false);
+});
+
+test('formatUserVisiblePinMessage renders only clean pin notes without raw CAD telemetry', () => {
+  const pins: SpatialPin[] = [
+    {
+      uid: 'pin_1',
+      number: 1,
+      point: [12.4, 8.2, 12.0],
+      normal: [0, 0, 1],
+      faceLabel: '+Z top',
+      boundsOffsets: null,
+      note: 'Add M3 countersink hole here',
+      priorTurn: false,
+    },
+    {
+      uid: 'pin_2',
+      number: 2,
+      point: [40, 5, 6],
+      normal: [1, 0, 0],
+      faceLabel: '+X right',
+      boundsOffsets: null,
+      note: '   ',
+      priorTurn: false,
+    },
+  ];
+
+  const clean = formatUserVisiblePinMessage({
+    displayName: 'bracket.scad',
+    pins,
+    snapshotPath: '/tmp/snapshots/snap-1.png',
+    includeSnapshotPathFallback: false,
+  });
+
+  assert.equal(clean, '#1: Add M3 countersink hole here\n#2 (+X right)');
+  assert.ok(!clean.includes('pos='));
+  assert.ok(!clean.includes('normal='));
+  assert.ok(!clean.includes('Dimensions:'));
+  assert.ok(!clean.includes('Camera:'));
+  assert.ok(!clean.includes('/tmp/snapshots/snap-1.png'));
+
+  const withFallbackPath = formatUserVisiblePinMessage({
+    displayName: 'bracket.scad',
+    pins,
+    snapshotPath: '/tmp/snapshots/snap-1.png',
+    includeSnapshotPathFallback: true,
+  });
+  assert.equal(
+    withFallbackPath,
+    '#1: Add M3 countersink hole here\n#2 (+X right)\nSnapshot: /tmp/snapshots/snap-1.png'
+  );
+
+  // When no pins exist, falls back cleanly to measurement or displayName
+  assert.equal(
+    formatUserVisiblePinMessage({
+      displayName: 'bracket.scad',
+      pins: [],
+      measurement: { p1: [0, 0, 0], p2: [3, 4, 0], distance: 5 },
+    }),
+    'bracket.scad — Measured 5.00 mm'
+  );
+});
+
