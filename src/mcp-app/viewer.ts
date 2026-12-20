@@ -1002,7 +1002,12 @@ if (preloadedPayload && typeof preloadedPayload.ok === 'boolean') {
   btnAttach.classList.add('hidden');
   btnCustomizer.classList.add('hidden');
   btnDiff.classList.add('hidden');
-  // In standalone mode without an MCP server, keep local PNG export and hide server-side STL/3MF/OFF/SVG re-renders
+  // In standalone browser mode outside Antigravity's sandboxed iframe, local PNG download works
+  exportSelect.disabled = false;
+  exportSelect.title = 'Export PNG snapshot';
+  if (exportSelect.options[0]) {
+    exportSelect.options[0].textContent = 'Export...';
+  }
   for (const opt of Array.from(exportSelect.options)) {
     if (opt.value && opt.value !== 'png') {
       opt.hidden = true;
@@ -1012,11 +1017,15 @@ if (preloadedPayload && typeof preloadedPayload.ok === 'boolean') {
   renderGeneration++;
   applyRenderResult(preloadedPayload, false, true);
 } else {
+  // Antigravity MCP App iframes sandbox downloads and lack a native save dialog, so keep export disabled
+  exportSelect.disabled = true;
+  exportSelect.title = 'File export is unavailable inside Antigravity sandboxed views';
+
   // Perform MCP Apps UI handshake
   void (async () => {
     try {
       const initResult = await rpcRequest('ui/initialize', {
-        appInfo: { name: 'openscad-preview', version: '0.2.0' },
+        appInfo: { name: 'openscad-preview', version: '0.2.1' },
         appCapabilities: { availableDisplayModes: ['inline', 'fullscreen'] },
         protocolVersion: '2026-01-26',
       });

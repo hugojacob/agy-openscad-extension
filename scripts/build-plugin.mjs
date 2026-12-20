@@ -189,8 +189,8 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
       </div>
       <div class="toolbar-sep"></div>
       <div class="toolbar-group">
-        <select id="export-select" class="select" title="Export rendered model">
-          <option value="">Export...</option>
+        <select id="export-select" class="select" disabled title="File export is unavailable inside Antigravity sandboxed views">
+          <option value="">Export (Unavailable)</option>
           <option value="stl">Export STL</option>
           <option value="off">Export OFF</option>
           <option value="3mf">Export 3MF</option>

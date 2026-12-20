@@ -64,14 +64,15 @@ body {
   line-height: 1.4;
 }
 
-.btn:hover,
-.select:hover {
+.btn:hover:not(:disabled),
+.select:hover:not(:disabled) {
   background: var(--vscode-button-secondaryHoverBackground, #45494e);
 }
 
-.btn:disabled {
-  opacity: 0.5;
-  cursor: default;
+.btn:disabled,
+.select:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .btn.primary {

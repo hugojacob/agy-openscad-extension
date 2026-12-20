@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "openscad-preview",
   "displayName": "OpenSCAD 3D Preview",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Interactive 3D/2D OpenSCAD file viewer, visual Git 3D diff overlay, Customizer, measurement tool, and Manifold WASM renderer for Antigravity.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
