@@ -1663,7 +1663,7 @@ if (preloadedPayload && typeof preloadedPayload.ok === 'boolean') {
   void (async () => {
     try {
       const initResult = await rpcRequest('ui/initialize', {
-        appInfo: { name: 'openscad-preview', version: '1.1.0' },
+        appInfo: { name: 'openscad-preview', version: '1.2.0' },
         appCapabilities: { availableDisplayModes: ['inline', 'fullscreen'] },
         protocolVersion: '2026-01-26',
       });
