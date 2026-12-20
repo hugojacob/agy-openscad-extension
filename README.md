@@ -1,3 +1,9 @@
+<!--
+  Copyright (c) 2026 Hugo Drumond Jacob
+  SPDX-License-Identifier: MIT
+  Licensed under the MIT License. See LICENSE for details.
+-->
+
 # OpenSCAD 3D Preview for Google Antigravity
 
 A **Google Antigravity Plugin + MCP App** (`openscad-preview`) for rendering, inspecting, diffing, and customizing `.scad` models directly inside Google Antigravity (App and CLI), powered by the official **OpenSCAD 2026.11-RC1 WebAssembly** build (`OpenSCAD-2026.11-RC1-WebAssembly-web.zip`) with the **Manifold** geometry backend.
@@ -98,3 +104,7 @@ npm test
 - `src/shared/` — Shared OFF mesh parser, OpenSCAD Customizer/dependency/log parser, 3D math/camera/raycasting, geometry diff utilities, and protocol types.
 - `scripts/` — WASM fetcher (`fetch-wasm.mjs`) and plugin bundler (`build-plugin.mjs`).
 - `test/` — Unit and live OpenSCAD WASM + MCP server integration test suite (`node --test`).
+
+## License
+
+Licensed under the [MIT License](LICENSE). Copyright (c) 2026 Hugo Drumond Jacob.

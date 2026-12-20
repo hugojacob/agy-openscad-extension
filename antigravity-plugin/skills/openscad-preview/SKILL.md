@@ -7,6 +7,12 @@ description: >-
   parametric OpenSCAD design.
 ---
 
+<!--
+  Copyright (c) 2026 Hugo Drumond Jacob
+  SPDX-License-Identifier: MIT
+  Licensed under the MIT License. See LICENSE for details.
+-->
+
 ## Instructions
 
 1. When the user wants to visualize or validate an OpenSCAD model, call the
