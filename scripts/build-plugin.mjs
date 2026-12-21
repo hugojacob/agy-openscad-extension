@@ -362,10 +362,10 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
           <button id="btn-measure-clear" class="btn-mini">&times;</button>
         </div>
         <div id="hud-diff" class="hud hud-bottom-left diff-bar hidden">
-          <span class="diff-legend"><span class="diff-swatch diff-swatch-added"></span>Working</span>
+          <span class="diff-legend"><span class="diff-swatch diff-swatch-added"></span>Added</span>
           <span class="diff-legend"><span class="diff-swatch diff-swatch-removed"></span><span id="diff-ref-label">HEAD</span></span>
           <div class="diff-modes">
-            <button id="btn-diff-overlay" class="btn-mini diff-mode-btn active" data-diff-mode="overlay">Overlay</button>
+            <button id="btn-diff-overlay" class="btn-mini diff-mode-btn active" data-diff-mode="overlay">Diff</button>
             <button id="btn-diff-current" class="btn-mini diff-mode-btn" data-diff-mode="current">After</button>
             <button id="btn-diff-head" class="btn-mini diff-mode-btn" data-diff-mode="head">Before</button>
           </div>
@@ -396,9 +396,38 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
             <button id="btn-customizer-save" class="btn-mini primary hidden">Save to file</button>
           </div>
         </div>
+        <div id="customizer-readonly-banner" class="customizer-readonly-banner hidden">Viewing historical iteration — Customizer is read-only. Switch to latest iteration to edit parameters.</div>
         <div id="customizer-body" class="drawer-body"></div>
       </aside>
     </main>
+
+    <section id="timeline-bar" class="timeline-bar hidden" aria-label="Iteration timeline">
+      <div class="timeline-header">
+        <div class="timeline-header-left">
+          <span id="timeline-range-badge" class="timeline-range-badge">v1</span>
+          <button id="timeline-follow-pill" type="button" class="btn-mini timeline-follow-pill hidden" title="Jump to newest iteration">New &rarr;</button>
+          <button id="btn-timeline-diff-prev" type="button" class="btn-mini hidden" title="Compare against previous iteration">Diff vs prev</button>
+        </div>
+        <div class="timeline-header-right">
+          <div id="timeline-layer-chips" class="timeline-layer-chips hidden" role="group" aria-label="Diff layers">
+            <button type="button" class="timeline-layer-chip active" data-layer="unchanged" aria-pressed="true" title="Toggle unchanged geometry"><span class="diff-swatch diff-swatch-unchanged"></span>Unchanged</button>
+            <button type="button" class="timeline-layer-chip active" data-layer="added" aria-pressed="true" title="Toggle added geometry (green)"><span class="diff-swatch diff-swatch-added"></span>Added</button>
+            <button type="button" class="timeline-layer-chip active" data-layer="removed" aria-pressed="true" title="Toggle removed geometry (red)"><span class="diff-swatch diff-swatch-removed"></span>Removed</button>
+          </div>
+          <button id="btn-timeline-restore" type="button" class="btn-mini timeline-restore-btn hidden" title="Restore workspace file to selected historical iteration">Restore</button>
+          <button id="btn-timeline-clear" type="button" class="btn-mini timeline-clear-btn hidden" title="Clear inline iteration timeline">Clear</button>
+        </div>
+      </div>
+      <div id="timeline-track-scroll" class="timeline-track-scroll">
+        <div id="timeline-track" class="timeline-track">
+          <div class="timeline-rail" aria-hidden="true"></div>
+          <div id="timeline-range-bar" class="timeline-range-bar" aria-hidden="true"></div>
+          <div id="timeline-ticks" class="timeline-ticks" style="display:inline-flex;align-items:flex-start;"></div>
+          <button id="timeline-thumb-from" type="button" class="timeline-thumb" data-thumb="from" role="slider" aria-label="Diff baseline iteration (from)" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"></button>
+          <button id="timeline-thumb-to" type="button" class="timeline-thumb" data-thumb="to" role="slider" aria-label="Diff target iteration (to)" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"></button>
+        </div>
+      </div>
+    </section>
 
     <section id="console-drawer" class="console-drawer hidden">
       <div class="drawer-header">

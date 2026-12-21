@@ -22,14 +22,22 @@ A **Google Antigravity Plugin + MCP App** (`openscad-preview`) for rendering, in
   - Smooth orbit, pan, and zoom; camera presets (`Iso`, `Top`, `Bottom`, `Front`, `Back`, `Left`, `Right`), `Fit`, and `Perspective / Orthographic` toggle.
   - Adaptive millimeter ground grid, RGB XYZ axes, wireframe/edges overlay, and Antigravity theme-aware colors.
   - **Model Info HUD**: bounding box dimensions (`X × Y × Z` mm), triangle count, and render duration.
+  - **Zero-Reset Camera**: preserves your orbit angle across iterative renders and only auto-reframes (preserving orientation) when geometry shifts or scales by more than `2.5×`.
   - **2-Point Measurement Tool**: click two points on the 3D mesh to measure exact Euclidean distance and `ΔX / ΔY / ΔZ` in mm.
-- **Visual 3D Git Diff Overlay**:
-  - Compare a working-tree `.scad` file against `HEAD` (or any Git ref such as `HEAD~1` or `main`), or compare before/after inline snippets via `diff_openscad` or the **Diff HEAD** button.
-  - Renders the working/after model in green overlaid with the before/`HEAD` model in translucent red, with interactive **Overlay / After / Before** view toggles and bounding-box/triangle deltas.
+  - **WebGL2 X-Ray Fresnel Mode (`X`) & Theme-Adaptive Edges (`E`)**: inspect internal cavities, pockets, and wall thicknesses in both Dark and Light Antigravity themes.
+- **Iteration Timeline & Dual-Slider 3-Way Visual Diff**:
+  - Automatically tracks up to **50 design iterations per model** (persisted across restarts under `${PLUGIN_DATA}/iterations` with a 100 MiB FIFO cache and transparent WASM re-render on eviction), including failed/syntax-error renders and an optional far-left Git `HEAD` baseline tick.
+  - **Scrollable Dual-Thumb Slider (`vA ●━━● vB`)**: scrub any single iteration or drag two thumbs to compare any pair of versions. Instant `0 ms` 2-mesh overlay while dragging automatically upgrades on release to an exact parallel **3-way Manifold CSG diff** (`unchanged` neutral slate, `added` green, `removed` ghost red — plus 2D SVG green/red boolean diff for 2D models), with toggleable **Unchanged / Added / Removed** layer chips and **Diff / After / Before** presets.
+  - **Semantic X-Ray Diff (`X`)**: combine X-Ray Fresnel with Diff View to inspect glowing green additions and glowing red removals (such as internal cavities or drilled bores) inside a faint neutral glass core.
+  - **Smart Follow & 1-Click Restore**: automatically follows new LLM iterations (or slides active diffs forward, or notifies with a clickable `New vN →` pill when browsing older history), offers 1-click `Restore vK` with disk-drift protection, and marks historical Customizer panels read-only until you return to latest.
+  - **Visual 3D Git Diff (`diff_openscad`)**: compare any tracked `.scad` file against `HEAD` (or any Git ref such as `HEAD~1` or `main`), or compare inline `beforeCode`/`afterCode` snippets using the same 3-way CSG + X-Ray Diff engine.
+- **3D Spatial "Pin-to-Prompt" Visual Annotations (Current, Historical & Diff Surfaces)**:
+  - Drop numbered 3D pinpoints anywhere on the current model, on any historical iteration `vK`, or directly on `added` / `removed` / `unchanged` diff surfaces (including interior cavities in X-Ray mode).
+  - Click **Send to Agent** to dispatch a clean annotated snapshot + concise pin list (`#1 [v2]`, `#2 [v2→v5, removed]`) in chat while silently attaching full coordinate metadata and compact unified `.scad` diffs in hidden model context.
 - **OpenSCAD Customizer Panel**: Automatically parses top-level parameter assignments (`/* [Section] */`, `// [min:step:max]`, enums, booleans, strings, vectors) into interactive controls, previews live via `-D` overrides, and supports saving values back to local `.scad` files.
 - **Console Drawer & Agent Skill**:
   - Collapsible console drawer showing `ECHO`, `WARNING`, and `ERROR` logs from OpenSCAD.
-  - Includes the `/openscad-preview` agent skill guiding parametric authoring, geometry validation, and 3D diff workflows.
+  - Includes the `/openscad-preview` agent skill guiding parametric authoring, geometry validation, iteration timelines, and 3D diff workflows.
 
 ## Installation
 

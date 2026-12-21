@@ -14,9 +14,11 @@ import {
   saveSnapshotPng,
   validatePngBuffer,
 } from '../src/mcp-app/snapshotStore.ts';
+import { computeCompactUnifiedDiff } from '../src/shared/iterationHistory.ts';
 import { mat4Multiply, OrbitCamera } from '../src/shared/math3d.ts';
 import type { BoundingBox } from '../src/shared/protocol.ts';
 import {
+  MAX_HISTORICAL_DIFFS_CHARS,
   MAX_SPATIAL_PINS,
   SNAPSHOT_MAX_WIDTH,
   classifyCardinalFace,
@@ -25,11 +27,13 @@ import {
   computeDownscaledDimensions,
   computeIdlePinTagOffset,
   describeCameraPose,
+  formatPinProvenanceTag,
   formatSpatialPromptPayload,
   formatUserVisiblePinMessage,
   isPinBackFacing,
   isPinOccludedByMesh,
   projectWorldToScreen,
+  summarizePinCountsByIteration,
   type SpatialPin,
 } from '../src/shared/spatialPins.ts';
 
@@ -397,4 +401,400 @@ test('formatUserVisiblePinMessage renders only clean pin notes without raw CAD t
     'bracket.scad — Measured 5.00 mm'
   );
 });
+
+test('formatPinProvenanceTag implements exact precedence, whitespace sanitization, and diffRole validation', () => {
+  assert.equal(formatPinProvenanceTag({}), '');
+  assert.equal(formatPinProvenanceTag({ iterationLabel: '   ', diffRangeLabel: '\n\t' }), '');
+  assert.equal(formatPinProvenanceTag({ iterationLabel: 'v2' }), '[v2]');
+  assert.equal(formatPinProvenanceTag({ iterationLabel: 'HEAD' }), '[HEAD]');
+  assert.equal(formatPinProvenanceTag({ diffRangeLabel: 'v3→v8' }), '[v3→v8]');
+  assert.equal(formatPinProvenanceTag({ diffRole: 'removed' }), '[removed]');
+  assert.equal(
+    formatPinProvenanceTag({ diffRangeLabel: 'v3→v8', diffRole: 'removed' }),
+    '[v3→v8, removed]'
+  );
+  assert.equal(
+    formatPinProvenanceTag({ iterationLabel: 'v2', diffRole: 'added' }),
+    '[v2, added]'
+  );
+  // diffRangeLabel supersedes iterationLabel to avoid duplicating scope
+  assert.equal(
+    formatPinProvenanceTag({
+      diffRangeLabel: 'v3→v8',
+      iterationLabel: 'v3',
+      diffRole: 'removed',
+    }),
+    '[v3→v8, removed]'
+  );
+  assert.equal(
+    formatPinProvenanceTag({ diffRangeLabel: 'v3→v8', iterationLabel: 'v8' }),
+    '[v3→v8]'
+  );
+  // Whitespace/newline collapsing and runtime invalid diffRole guard
+  assert.equal(
+    formatPinProvenanceTag({
+      iterationLabel: ' v2\n  draft ',
+      diffRole: 'invalid' as unknown as SpatialPin['diffRole'],
+    }),
+    '[v2 draft]'
+  );
+});
+
+test('formatUserVisiblePinMessage formats mixed iteration/diff pin provenance while keeping chat clean', () => {
+  const basePin = {
+    point: [10, 10, 10] as [number, number, number],
+    normal: [0, 0, 1] as [number, number, number],
+    faceLabel: '+Z top',
+    boundsOffsets: null,
+    priorTurn: false,
+  };
+  const pins: SpatialPin[] = [
+    { ...basePin, uid: 'p1', number: 1, iterationLabel: 'v2', note: 'Keep boss height' },
+    {
+      ...basePin,
+      uid: 'p2',
+      number: 2,
+      diffRangeLabel: 'v3→v8',
+      iterationLabel: 'v3',
+      diffRole: 'removed',
+      note: 'Restore drilled hole',
+    },
+    {
+      ...basePin,
+      uid: 'p3',
+      number: 3,
+      iterationLabel: 'v2',
+      diffRole: 'added',
+      note: 'Add chamfer',
+    },
+    { ...basePin, uid: 'p4', number: 4, iterationLabel: 'HEAD', note: '   ' },
+  ];
+
+  const msg = formatUserVisiblePinMessage({
+    displayName: 'bracket.scad',
+    pins,
+  });
+
+  assert.equal(
+    msg,
+    [
+      '#1 [v2]: Keep boss height',
+      '#2 [v3→v8, removed]: Restore drilled hole',
+      '#3 [v2, added]: Add chamfer',
+      '#4 [HEAD] (+Z top)',
+    ].join('\n')
+  );
+  assert.ok(!msg.includes('pos='));
+  assert.ok(!msg.includes('normal='));
+  assert.ok(!msg.includes('## Historical Source Diffs'));
+});
+
+test('formatSpatialPromptPayload emits iteration/diff provenance, fence-safe diffs, and strict char bounds while keeping legacy parity', () => {
+  const bounds: BoundingBox = {
+    min: [0, 0, 0],
+    max: [20, 20, 10],
+    size: [20, 20, 10],
+    center: [10, 10, 5],
+    radius: 15,
+  };
+  const legacyPayload = formatSpatialPromptPayload({
+    displayName: 'part.scad',
+    mode: '3d',
+    bounds,
+    triangleCount: 24,
+    cameraPose: null,
+    pins: [],
+    overrides: {},
+    measurement: null,
+  });
+  assert.ok(!legacyPayload.includes('Active view:'));
+  assert.ok(!legacyPayload.includes('Active iteration:'));
+  assert.ok(!legacyPayload.includes('## Historical Source Diffs'));
+
+  const singleIterPayload = formatSpatialPromptPayload({
+    displayName: 'part.scad',
+    mode: '3d',
+    bounds,
+    triangleCount: 24,
+    cameraPose: null,
+    pins: [],
+    overrides: {},
+    measurement: null,
+    activeIterationLabel: 'v2',
+    historicalCodeDiffs: [{ iterationLabel: 'v2', targetLabel: 'v5', unifiedDiff: '   \n\t ' }],
+  });
+  assert.ok(singleIterPayload.includes('Active iteration: v2'));
+  assert.ok(!singleIterPayload.includes('## Historical Source Diffs'));
+
+  const diffPayload = formatSpatialPromptPayload({
+    displayName: 'part.scad',
+    mode: '3d',
+    bounds,
+    triangleCount: 24,
+    cameraPose: null,
+    pins: [
+      {
+        uid: 'p1',
+        number: 1,
+        point: [5, 5, 10],
+        normal: [0, 0, 1],
+        faceLabel: '+Z top',
+        boundsOffsets: null,
+        note: 'Keep this boss',
+        priorTurn: false,
+        iterationLabel: 'v2',
+      },
+      {
+        uid: 'p2',
+        number: 2,
+        point: [12, 8, 5],
+        normal: [1, 0, 0],
+        faceLabel: '+X right',
+        boundsOffsets: null,
+        note: 'Restore hole',
+        priorTurn: true,
+        diffRangeLabel: 'v3→v8',
+        iterationLabel: 'v3',
+        diffRole: 'removed',
+        capturedSnapshotId: 'snap_9',
+      },
+    ],
+    overrides: {},
+    measurement: null,
+    activeIterationLabel: 'v8',
+    diffRangeLabel: 'v3→v8',
+    snapshotPath: '/tmp/snaps/snap_9.png',
+    historicalCodeDiffs: [
+      {
+        iterationLabel: 'v2',
+        targetLabel: 'v8',
+        unifiedDiff:
+          '\n module body() {\n // fence test ``` backticks\n-  cube(10);\n+  cube(20);\n }\n',
+      },
+    ],
+    userPrompt: 'Please update the model accordingly.',
+  });
+
+  assert.ok(diffPayload.includes('Active view: Diff v3→v8 (iteration v8)'));
+  assert.ok(diffPayload.includes('- Pin #1 [v2]: pos=[5.00, 5.00, 10.00] mm'));
+  assert.ok(
+    diffPayload.includes(
+      '- Pin #2 [v3→v8, removed] [prior turn]: pos=[12.00, 8.00, 5.00] mm | normal=[1.000, 0.000, 0.000] (+X right) | source iteration: v3 | snapshot: snap_9'
+    ),
+    diffPayload
+  );
+  assert.ok(diffPayload.includes('## Historical Source Diffs'));
+  assert.ok(diffPayload.includes('### v2 → v8'));
+  // Backtick breakout defense: triple backticks in content require 4-backtick fence
+  assert.ok(diffPayload.includes('````diff\n module body() {'), diffPayload);
+  assert.ok(diffPayload.includes('\n````\n'), diffPayload);
+  // Ordering: Annotated Snapshot -> Historical Source Diffs -> userPrompt
+  const snapIdx = diffPayload.indexOf('Annotated Snapshot: /tmp/snaps/snap_9.png');
+  const diffsIdx = diffPayload.indexOf('## Historical Source Diffs');
+  const promptIdx = diffPayload.indexOf('Please update the model accordingly.');
+  assert.ok(snapIdx > 0 && diffsIdx > snapIdx && promptIdx > diffsIdx);
+
+  // Oversized diffs obey MAX_HISTORICAL_DIFFS_CHARS budget and omit overflow entries cleanly
+  assert.equal(MAX_HISTORICAL_DIFFS_CHARS, 8_000);
+  const hugeLine = '+// ' + 'x'.repeat(180);
+  const hugeDiff = Array.from({ length: 60 }, () => hugeLine).join('\n'); // > 10,800 chars
+  const boundedPayload = formatSpatialPromptPayload({
+    displayName: 'part.scad',
+    mode: '3d',
+    bounds: null,
+    triangleCount: 0,
+    cameraPose: null,
+    pins: [],
+    overrides: {},
+    measurement: null,
+    historicalCodeDiffs: [
+      { iterationLabel: 'v1', targetLabel: 'v8', unifiedDiff: hugeDiff },
+      { iterationLabel: 'v2', targetLabel: 'v8', unifiedDiff: '-cube(1);\n+cube(2);' },
+    ],
+  });
+  assert.ok(boundedPayload.includes('... (truncated)'), boundedPayload);
+  assert.ok(
+    boundedPayload.includes('... (1 more historical diff(s) omitted due to size budget)'),
+    boundedPayload
+  );
+  assert.ok(boundedPayload.length < MAX_HISTORICAL_DIFFS_CHARS + 500);
+});
+
+test('summarizePinCountsByIteration aggregates safely and rejects prototype-pollution keys', () => {
+  const basePin = {
+    point: [0, 0, 0] as [number, number, number],
+    normal: [0, 0, 1] as [number, number, number],
+    faceLabel: '+Z top',
+    boundsOffsets: null,
+    note: '',
+    priorTurn: false,
+  };
+
+  assert.deepEqual(summarizePinCountsByIteration([]), {});
+
+  const pins: SpatialPin[] = [
+    { ...basePin, uid: 'p1', number: 1, iterationId: 'iter_1' },
+    { ...basePin, uid: 'p2', number: 2, iterationId: ' iter_1 ' },
+    { ...basePin, uid: 'p3', number: 3, iterationId: 'iter_2' },
+    { ...basePin, uid: 'p4', number: 4, iterationId: 'git_head' },
+    { ...basePin, uid: 'p5', number: 5, iterationId: '   ' },
+    { ...basePin, uid: 'p6', number: 6 },
+    { ...basePin, uid: 'p7', number: 7, iterationId: '__proto__' },
+    { ...basePin, uid: 'p8', number: 8, iterationId: 'constructor' },
+    { ...basePin, uid: 'p9', number: 9, iterationId: 'prototype' },
+    { ...basePin, uid: 'p10', number: 10, iterationId: 'toString' },
+  ];
+
+  const counts = summarizePinCountsByIteration(pins);
+  assert.deepEqual(counts, {
+    iter_1: 2,
+    iter_2: 1,
+    git_head: 1,
+    toString: 1,
+  });
+  assert.equal(Object.prototype.hasOwnProperty.call(counts, '__proto__'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(counts, 'constructor'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(counts, 'prototype'), false);
+  assert.equal(({} as Record<string, unknown>).polluted, undefined);
+});
+
+test('regression C1-D3: formatSpatialPromptPayload preserves trailing blank context lines (" ") in unified diffs', () => {
+  const rawDiff = computeCompactUnifiedDiff('a = 1;\nb = 2;\n\n', 'a = 1;\nb = 3;\n\n', {
+    fromLabel: 'v1',
+    toLabel: 'v2',
+    contextLines: 1,
+  });
+  assert.ok(rawDiff.endsWith('\n '), `Expected rawDiff to end with blank context line: ${JSON.stringify(rawDiff)}`);
+
+  const payload = formatSpatialPromptPayload({
+    displayName: 'part.scad',
+    mode: '3d',
+    bounds: null,
+    triangleCount: 0,
+    cameraPose: null,
+    pins: [],
+    overrides: {},
+    measurement: null,
+    historicalCodeDiffs: [
+      { iterationLabel: 'v1', targetLabel: 'v2', unifiedDiff: `${rawDiff}\r\n` },
+    ],
+  });
+
+  const expectedFenceBlock = `\`\`\`diff\n${rawDiff}\n\`\`\``;
+  assert.ok(
+    payload.includes(expectedFenceBlock),
+    `Expected exact blank context line preserved inside diff fence.\nExpected:\n${JSON.stringify(expectedFenceBlock)}\nActual:\n${JSON.stringify(payload)}`
+  );
+});
+
+test('regression C1-D4 & C1-D5: formatSpatialPromptPayload enforces strict total section budget and never silently truncates', () => {
+  const extractHistoricalSection = (payload: string): string => {
+    const start = payload.indexOf('## Historical Source Diffs');
+    assert.ok(start >= 0, 'Expected ## Historical Source Diffs header');
+    return payload.slice(start);
+  };
+
+  const makeCtx = (historicalCodeDiffs: Array<{ iterationLabel: string; targetLabel: string; unifiedDiff: string }>) =>
+    formatSpatialPromptPayload({
+      displayName: 'part.scad',
+      mode: '3d',
+      bounds: null,
+      triangleCount: 0,
+      cameraPose: null,
+      pins: [],
+      overrides: {},
+      measurement: null,
+      historicalCodeDiffs,
+    });
+
+  // C1-D4: tiny remaining budget (1..16 chars left after earlier diff) omits cleanly instead of silent truncation
+  const secondDiff = '--- v2\n+++ v8\n@@ -1,1 +1,1 @@\n-cube(1);\n+cube(2);';
+  for (const fillerLen of [7880, 7885, 7889, 7895, 7905, 7990]) {
+    const payload = makeCtx([
+      { iterationLabel: 'v1', targetLabel: 'v8', unifiedDiff: 'x'.repeat(fillerLen) },
+      { iterationLabel: 'v2', targetLabel: 'v8', unifiedDiff: secondDiff },
+      { iterationLabel: 'v3', targetLabel: 'v8', unifiedDiff: '+sphere(5);' },
+    ]);
+    const section = extractHistoricalSection(payload);
+    assert.ok(
+      section.length <= MAX_HISTORICAL_DIFFS_CHARS,
+      `fillerLen=${fillerLen}: section.length=${section.length} exceeded ${MAX_HISTORICAL_DIFFS_CHARS}`
+    );
+
+    // Every emitted v2 block MUST either contain the full secondDiff or explicitly include '... (truncated)'
+    const v2Idx = section.indexOf('### v2 → v8');
+    if (v2Idx !== -1) {
+      const afterV2 = section.slice(v2Idx);
+      assert.ok(
+        afterV2.includes(secondDiff) || afterV2.includes('... (truncated)'),
+        `fillerLen=${fillerLen}: silent truncation detected in v2 block:\n${afterV2}`
+      );
+    } else {
+      assert.ok(
+        section.includes('omitted due to size budget'),
+        `fillerLen=${fillerLen}: expected omission notice when v2 is omitted`
+      );
+    }
+  }
+
+  // C1-D5a: 20 x 400-backtick diffs (dynamic fence inflation attack)
+  const backtickDiffs = Array.from({ length: 20 }, (_, i) => ({
+    iterationLabel: `v${i + 1}`,
+    targetLabel: 'v21',
+    unifiedDiff: '`'.repeat(400),
+  }));
+  const backtickSection = extractHistoricalSection(makeCtx(backtickDiffs));
+  assert.ok(
+    backtickSection.length <= MAX_HISTORICAL_DIFFS_CHARS,
+    `Backtick section overflowed: ${backtickSection.length} > ${MAX_HISTORICAL_DIFFS_CHARS}`
+  );
+  assert.ok(backtickSection.includes('omitted due to size budget'), backtickSection);
+  // Verify every fenced block in backtickSection has a strictly longer fence than any backtick run inside its body
+  const fenceMatches = [...backtickSection.matchAll(/^(`{3,})diff\n([\s\S]*?)\n\1$/gm)];
+  assert.ok(fenceMatches.length >= 1, 'Expected at least 1 fenced backtick block');
+  for (const m of fenceMatches) {
+    const fenceLen = m[1].length;
+    const bodyRuns = m[2].match(/`+/g) ?? [];
+    for (const run of bodyRuns) {
+      assert.ok(run.length < fenceLen, `Fence breakout: body run ${run.length} >= fence ${fenceLen}`);
+    }
+  }
+
+  // C1-D5b: 1000 tiny '+a' diffs (heading/fence overhead attack)
+  const tinyDiffs = Array.from({ length: 1000 }, (_, i) => ({
+    iterationLabel: `v${i + 1}`,
+    targetLabel: 'v1001',
+    unifiedDiff: '+a',
+  }));
+  const tinySection = extractHistoricalSection(makeCtx(tinyDiffs));
+  assert.ok(
+    tinySection.length <= MAX_HISTORICAL_DIFFS_CHARS,
+    `1000-tiny-diffs section overflowed: ${tinySection.length} > ${MAX_HISTORICAL_DIFFS_CHARS}`
+  );
+  assert.ok(tinySection.includes('omitted due to size budget'));
+
+  // C1-D5c: 20 x 1000-char-label diffs (label inflation attack)
+  const longLabelDiffs = Array.from({ length: 20 }, () => ({
+    iterationLabel: 'v'.repeat(1000),
+    targetLabel: 't'.repeat(1000),
+    unifiedDiff: '+a',
+  }));
+  const longLabelSection = extractHistoricalSection(makeCtx(longLabelDiffs));
+  assert.ok(
+    longLabelSection.length <= MAX_HISTORICAL_DIFFS_CHARS,
+    `Long-label section overflowed: ${longLabelSection.length} > ${MAX_HISTORICAL_DIFFS_CHARS}`
+  );
+  assert.ok(longLabelSection.includes('omitted due to size budget'));
+
+  // C1-D5d: single entry whose heading alone exceeds MAX_HISTORICAL_DIFFS_CHARS
+  const giantLabelSection = extractHistoricalSection(
+    makeCtx([{ iterationLabel: 'v'.repeat(9000), targetLabel: 'v2', unifiedDiff: '+a' }])
+  );
+  assert.ok(
+    giantLabelSection.length <= MAX_HISTORICAL_DIFFS_CHARS,
+    `Giant-label section overflowed: ${giantLabelSection.length}`
+  );
+  assert.ok(giantLabelSection.includes('1 more historical diff(s) omitted due to size budget'));
+});
+
 

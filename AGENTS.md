@@ -48,36 +48,47 @@ agy-openscad-extension/
 │       └── DejaVu*.ttf              # DejaVu Sans/Bold/Serif/Mono for text() in WASM
 ├── src/
 │   ├── mcp-app/                     # Node.js MCP server & MCP App UI controller
-│   │   ├── server.ts                # Stdio JSON-RPC 2.0 MCP server + tool dispatch
+│   │   ├── server.ts                # Stdio JSON-RPC 2.0 MCP server + tool & action dispatch
+│   │   ├── iterationStore.ts        # Disk-persisted 50/model, 100 MiB FIFO iteration & pin store (${PLUGIN_DATA}/iterations)
 │   │   ├── snapshotStore.ts         # PNG validation (magic/IHDR/1 MiB) & FIFO-20 non-repo store
-│   │   ├── wasmEngine.ts            # WasmWorkerPool (timeouts, preemption, cancel) + SHA-256 LRU cache
+│   │   ├── wasmEngine.ts            # Parallel 3-worker WasmWorkerPool, 3-way CSG/2D SVG diff & SHA-256 LRU cache
 │   │   ├── wasmWorker.ts            # Dedicated node:worker_threads OpenSCAD WASM worker
 │   │   ├── wasmWorkerTypes.ts       # Shared worker job contract & multi-pass log deduplication
-│   │   └── viewer.ts                # MCP Apps iframe postMessage client + UI controller
+│   │   └── viewer.ts                # MCP Apps iframe postMessage client, dual-thumb timeline & pin controller
 │   ├── webview/                     # Browser rendering layer (shared with viewer.ts)
-│   │   ├── renderer3d.ts            # Zero-dependency Z-up WebGL2 CAD renderer + diff & pin picking
-│   │   ├── viewer2d.ts              # Sandboxed DOMParser 2D SVG pan/zoom viewer
-│   │   └── styles.css               # Theme-aware stylesheet (bridged via hostContext tokens)
+│   │   ├── renderer3d.ts            # Zero-dependency Z-up WebGL2 CAD renderer + 3-channel X-Ray diff & pin picking
+│   │   ├── viewer2d.ts              # Sandboxed DOMParser 2D SVG pan/zoom & 3-layer boolean diff viewer
+│   │   └── styles.css               # Theme-aware stylesheet (bridged via hostContext tokens + docked timeline)
 │   └── shared/                      # Browser + Node isomorphic pure-TS modules (NO node:* imports!)
-│       ├── protocol.ts              # Shared domain types (Backend, CameraPreset, LogEntry, etc.)
+│       ├── protocol.ts              # Shared domain types (Backend, CameraPreset, IterationSummary, LogEntry, etc.)
 │       ├── openscadParser.ts        # Dependency extractor, Customizer parser/updater, log parser
 │       ├── offParser.ts             # ASCII OFF/COFF/NOFF parser, normals, edges, bounds
-│       ├── math3d.ts                # Z-up Mat4/Vec3 math, OrbitCamera, Möller–Trumbore raycast
-│       ├── geometryDiff.ts          # Diff mesh tinting, union bounds, Git ref validation, HUD stats
-│       ├── spatialPins.ts           # 3D spatial pin math, occlusion, downscaling & prompt formatter
-│       └── viewerTheme.ts           # 13-token Light/Dark host theme bridge, edge contrast & Fresnel math
+│       ├── math3d.ts                # Z-up Mat4/Vec3 math, OrbitCamera, zero-reset reframe, Möller–Trumbore raycast
+│       ├── geometryDiff.ts          # 3-way CSG & overlay diff tinting, union bounds, Git ref validation, HUD stats
+│       ├── iterationHistory.ts      # Smart-follow state machine, consecutive dedup, compact unified .scad diffs
+│       ├── spatialPins.ts           # 3D spatial pin math, X-Ray occlusion bypass, downscaling & prompt formatter
+│       └── viewerTheme.ts           # 13-token Light/Dark host theme bridge, edge contrast & 3-channel Fresnel math
 ├── scripts/
 │   ├── fetch-wasm.mjs               # Downloads & extracts OpenSCAD WASM into dist/wasm/
 │   └── build-plugin.mjs             # Bundles mcp-server.mjs, wasm-worker.mjs & viewer.html (esbuild or Node 22 fallback)
-├── test/                            # Node 22 native test runner (node --test test/*.test.ts)
+├── test/                            # Node 22 native test runner (node --test test/*.test.ts test/e2e/*.test.ts)
 │   ├── geometryDiff.test.ts
+│   ├── iterationHistory.test.ts     # Smart-follow, dedup, unified .scad diffs & <=10 standalone slice tests
+│   ├── iterationStore.test.ts       # Disk persistence, 50/model cap, 100 MiB FIFO eviction, pins & containment tests
 │   ├── math3d.test.ts
-│   ├── mcpApp.test.ts               # Manifest checks, MCP handshake, live WASM/Git/HTML/cancel/snapshot tests
+│   ├── mcpApp.test.ts               # Manifest checks, MCP handshake, live WASM/Git/HTML/cancel/snapshot/SPDX tests
 │   ├── offParser.test.ts
 │   ├── openscadParser.test.ts
+│   ├── rendererDiffContract.test.ts # WebGL2 3-channel X-Ray diff, multi-mesh pick, Viewer2D sanitizer & CSS contracts
 │   ├── spatialPins.test.ts          # Spatial pin projection, occlusion, prompt formatting & FIFO-20 store tests
-│   ├── viewerTheme.test.ts          # 13-token Light/Dark bridge, edge contrast & clamped Fresnel tests
-│   └── wasmEngine.test.ts           # SHA-256 LRU cache, key invalidation & live WasmWorkerPool tests
+│   ├── viewerTheme.test.ts          # 13-token Light/Dark bridge, edge contrast & 3-channel clamped Fresnel tests
+│   ├── wasmEngine.test.ts           # SHA-256 LRU cache, key invalidation & live 3-worker CSG/SVG diff pool tests
+│   └── e2e/                         # Opaque-box 4-tier E2E suite (0 src/* imports; tests built plugin over stdio MCP)
+│       ├── e2eHarness.ts
+│       ├── tier1Features.test.ts
+│       ├── tier2Boundaries.test.ts
+│       ├── tier3Pairwise.test.ts
+│       └── tier4Scenarios.test.ts
 └── .github/workflows/
     ├── ci.yml                       # PR/push CI: typecheck, fetch-wasm, build:plugin, test, artifact
     └── publish.yaml                 # Tag release pipeline: builds & attaches plugin .tar.gz
@@ -93,14 +104,15 @@ agy-openscad-extension/
 ## 3. OpenSCAD WASM Runtime Design
 
 - **Binary Architecture**: `OpenSCAD-2026.11-RC1-WebAssembly-web.zip` provides `openscad.js` (ES6 default export `-sEXPORT_ES6=1 -sMODULARIZE=1 -sEXPORT_NAME=OpenSCAD`, `-sEXIT_RUNTIME=1`) and `openscad.wasm` (~10.48 MiB).
-- **Non-Blocking Worker-Thread Engine (`wasmEngine.ts` + `wasmWorker.ts`)**:
-  - OpenSCAD runs inside a dedicated `node:worker_threads` worker (`antigravity-plugin/scripts/wasm-worker.mjs`) receiving the pre-compiled `WebAssembly.Module` and bundled DejaVu fonts via `workerData` (with explicit `execArgv: []`), keeping the MCP server's stdio event loop non-blocking for `ping`, `render_scad({ action: 'cancel' })`, `notifications/cancelled`, and `supersedeKey` preemption.
-  - Because OpenSCAD is compiled with `-sEXIT_RUNTIME=1`, a **fresh** `OpenSCAD({ noInitialRun: true, instantiateWasm, preRun, ... })` instance is created per render inside the worker.
+- **Non-Blocking Parallel Worker-Thread Engine (`wasmEngine.ts` + `wasmWorker.ts`)**:
+  - OpenSCAD runs inside a bounded pool of up to **3 parallel `node:worker_threads` workers** (`antigravity-plugin/scripts/wasm-worker.mjs`) receiving the pre-compiled `WebAssembly.Module` and bundled DejaVu fonts via `workerData` (with explicit `execArgv: []`), enabling parallel 3-way Manifold CSG diffs (`unchanged = A ∩ B`, `added = B − A`, `removed = A − B`) and keeping the MCP server's stdio event loop non-blocking for `ping`, `render_scad({ action: 'cancel' })`, `notifications/cancelled`, and `supersedeKey` preemption.
+  - Because OpenSCAD is compiled with `-sEXIT_RUNTIME=1`, a **fresh** `OpenSCAD({ noInitialRun: true, instantiateWasm, preRun, ... })` instance is created per render inside each worker.
   - Enforces hard wall-clock timeouts (default `30_000 ms`, configurable via `OPENSCAD_RENDER_TIMEOUT_MS`), terminates wedged workers cleanly (~5 ms), pre-warms a standby worker, and tears down all workers on `rl.on('close')`, `SIGINT`, and `SIGTERM`.
-  - Bounded in-memory SHA-256 content-addressed LRU render cache (`32` entries / `32 MiB`) hashes WASM version, fonts, backend, canonical args, overrides, workspace files, library files, and `preRunEnv`, exposing `depsSha256` and `cacheHit` on tool results.
-- **3D + 2D Rendering Pipeline**:
+  - Bounded in-memory SHA-256 content-addressed LRU render cache (`128` entries / `64 MiB`) hashes WASM version, fonts, backend, canonical args, overrides, workspace files, library files, and `preRunEnv`, exposing `depsSha256` and `cacheHit` on tool results.
+- **3D + 2D Rendering & Visual Diff Pipeline**:
   - 3D renders invoke `--backend=manifold --export-format=off -o /out/model.off /work/<entry>` (preserving per-face `color()` calls).
   - If OpenSCAD reports a 2D top-level object (`Current top level object is not a 3D object`), the server automatically retries with `--export-format=svg -o /out/model.svg` and remembers the 2D hash for direct cache hits.
+  - 3-way 3D diffs (`computeThreeWayMeshDiff`) run `intersection()` (`unchanged`), `difference() { B; A; }` (`added`), and `difference() { A; B; }` (`removed`) in parallel across the 3-worker pool via separate `.off` imports, auto-falling back to 2-mesh overlay on non-manifold/degenerate meshes. 2D diffs (`computeTwoWaySvgDiff`) compute 3-channel SVG booleans using `translate([vb.x, vb.y - vb.h]) import(...)` to align OpenSCAD's inverted SVG Y-axis.
 - **Fonts & `text()` Support**: `wasmWorker.ts` mounts `/fonts/fonts.conf` (`FONTS_CONF_XML`) and the bundled DejaVu TTF fonts (`antigravity-plugin/fonts/`) into MEMFS and sets `ENV.FONTCONFIG_FILE = '/fonts/fonts.conf'` via `preRun` so `text()` works out of the box.
 - **Known OpenSCAD WASM Constraints**:
   - `--export-format=png` is **unsupported** (`Unable to create FBO`, no OpenGL driver) and `--export-format=pdf` is disabled (no Cairo).
@@ -116,14 +128,14 @@ Implements MCP stdio JSON-RPC 2.0 with `io.modelcontextprotocol/ui` and `com.goo
 
 | Tool | Entrypoint / Visibility | Purpose |
 | --- | --- | --- |
-| `preview_openscad` | `aux_pane` (model + app) | Render workspace `filePath` or inline `code`; returns plain-text summary + `structuredContent` (and standalone HTML path for non-UI CLI clients). Launching manually with `{}` returns a clean `empty: true` state. |
-| `diff_openscad` | `aux_pane` (model + app) | Render visual 3D geometry diff comparing a tracked `filePath` against Git `ref` (default `HEAD`, validated by `isValidGitRef()`) or inline `beforeCode`/`afterCode`. |
+| `preview_openscad` | `aux_pane` (model + app) | Render workspace `filePath` or inline `code`, record design iterations into `${PLUGIN_DATA}/iterations` (deduped by consecutive `depsSha256`, including error ticks), and return plain-text summary + `structuredContent` (or standalone HTML capped at ≤10 iterations for non-UI CLI clients). Launching manually with `{}` returns a clean `empty: true` state. |
+| `diff_openscad` | `aux_pane` (model + app) | Render 3-way CSG / 2D SVG visual geometry diff comparing a tracked `filePath` against Git `ref` (default `HEAD`, validated by `isValidGitRef()`) or inline `beforeCode`/`afterCode`. |
 | `view_scad_file` | `file` (`.scad`, `visibility: ['app']`) | Custom Antigravity file viewer receiving opaque `antigravity-file://` URIs read via host `resources/read` and saved via `com.google.antigravity/resources/write`. |
-| `render_scad` | `visibility: ['app']` | App-only helper for viewer re-renders, Customizer overrides, and fetching large deferred meshes via `deferredMeshId`. |
+| `render_scad` | `visibility: ['app']` | Consolidated app-only viewer RPC: re-renders/Customizer overrides, `deferredMeshId` fetches (`iter:` & RAM cache), `cancel`, `save_snapshot`, `list_iterations`, `get_iteration`, `diff_iterations`, `restore_iteration`, `save_pins`, `get_iteration_diff_context`, and `clear_iterations`. Strictly rejects raw `filePath` arguments. |
 
 ### Host Limits, Security & Surface Differences
-- **10 MiB HTML limit**: `ui://openscad/viewer.html` must stay well under 10 MiB (currently ~100 KB). Never add an inner `<meta http-equiv="Content-Security-Policy" content="script-src 'sha256-...'">` tag—Antigravity's sandbox proxy injects CSP from `_meta.ui.csp` on the `ui://` resource.
-- **1 MiB Trajectory Step limit**: `MAX_INLINE_MESH_BYTES = 750 KiB`. Larger OFF/SVG meshes are stored in the bounded in-memory `deferredMeshCache` and fetched by the viewer via `render_scad({ deferredMeshId })`.
+- **10 MiB HTML limit**: `ui://openscad/viewer.html` must stay well under 10 MiB. Never add an inner `<meta http-equiv="Content-Security-Policy" content="script-src 'sha256-...'">` tag—Antigravity's sandbox proxy injects CSP from `_meta.ui.csp` on the `ui://` resource.
+- **1 MiB Trajectory Step limit**: `MAX_INLINE_MESH_BYTES = 750 KiB`. Larger OFF/SVG meshes (including 3-way diff channels) are stored in the bounded in-memory `deferredMeshCache` (or resolved via persistent `iter:` disk IDs) and fetched by the viewer via `render_scad({ deferredMeshId })`.
 - **Iframe Security & Containment**:
   - `viewer.ts` strictly checks `event.source === window.parent` on `postMessage`.
   - Model-authorized `.scad` files are mapped to opaque `projectId` tokens (`authorizedProjects`), and workspace dependency walks enforce `realpathSync` containment (`isWithinRealRoot`).

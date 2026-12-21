@@ -10,9 +10,9 @@ Visualize, inspect, customize, and export `.scad` models directly inside Google 
 
 ## Included Components
 
-- **Custom `.scad` File Viewer (`file` entrypoint)**: Opening any `.scad` file in Antigravity launches the interactive Z-up WebGL2 3D / 2D SVG viewer with orbit/pan/zoom, camera presets, mm grid & axes, wireframe overlay, 2-point distance measurement, and Customizer controls (with save-back support on local files).
-- **Side Panel Preview (`aux_pane` entrypoint)**: Agents can call `preview_openscad` to render any OpenSCAD snippet or workspace file, displaying the live 3D model beside your conversation while returning bounding-box dimensions, triangle counts, and warnings/errors as plain text for CLI compatibility.
-- **Skill (`/openscad-preview`)**: Teaches the agent how to author, validate, and preview parametric OpenSCAD models cleanly.
+- **Custom `.scad` File Viewer (`file` entrypoint)**: Opening any `.scad` file in Antigravity launches the interactive Z-up WebGL2 3D / 2D SVG viewer with orbit/pan/zoom, X-Ray Fresnel mode (`X`), camera presets, mm grid & axes, wireframe/edges overlay, 2-point distance measurement, and Customizer controls (with save-back support on local files).
+- **Side Panel Preview, Iteration Timeline & 3-Way CSG / X-Ray Diff (`aux_pane` entrypoint)**: Agents call `preview_openscad` and `diff_openscad` to render and visually diff `.scad` models beside your conversation. Scrub up to 50 persisted design iterations with a dual-thumb range slider (`added` green / `removed` red / `unchanged` slate), combine Diff with X-Ray Fresnel to see internal changes, restore older versions with drift protection, and drop 3D spatial pinpoints on current, historical, or diff surfaces to send targeted feedback straight back to your agent.
+- **Skill (`/openscad-preview`)**: Teaches the agent how to author, validate, iterate, and visually diff parametric OpenSCAD models cleanly.
 
 ## Setup & Installation
 

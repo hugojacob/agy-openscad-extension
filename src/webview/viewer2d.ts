@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: MIT
 // Licensed under the MIT License. See LICENSE for details.
 
+import { DEFAULT_DIFF_LAYER_VISIBILITY } from '../shared/iterationHistory.ts';
+import type { DiffChannelRole, DiffLayerVisibility } from '../shared/protocol.ts';
+
 const FORBIDDEN_SVG_TAGS = new Set([
   'script',
   'foreignobject',
@@ -15,31 +18,302 @@ const FORBIDDEN_SVG_TAGS = new Set([
   'set',
   'animatemotion',
   'animatetransform',
+  'animatecolor',
+  'discard',
+  'handler',
+  'image',
+  'feimage',
   'a',
   'base',
   'use',
 ]);
+
+const SVG_DIFF_NAMESPACE = 'http://www.w3.org/2000/svg';
+const SVG_DIFF_LAYER_ORDER: readonly DiffChannelRole[] = ['unchanged', 'removed', 'added'];
+const SVG_DIFF_SHAPE_SELECTOR = 'path, polygon, circle, rect, polyline, line, ellipse';
+const VALID_SVG_LENGTH_UNITS = new Set(['', 'px', 'mm', 'cm', 'in', 'pt', 'pc']);
+const FORBIDDEN_SVG_ATTR_LOCALS = new Set([
+  'base',
+  'srcset',
+  'poster',
+  'action',
+  'formaction',
+  'ping',
+  'data-diff-layer',
+  'data-diff-svg',
+  'data-orig-fill',
+]);
+
+export interface SvgViewBox {
+  minX: number;
+  minY: number;
+  width: number;
+  height: number;
+  unit: string;
+}
+
+export interface SvgDiffChannelStyle {
+  fill: string;
+  stroke: string;
+  strokeWidth: string;
+}
+
+export interface SvgDiffLayerPalette {
+  unchanged: SvgDiffChannelStyle;
+  added: SvgDiffChannelStyle;
+  removed: SvgDiffChannelStyle;
+}
+
+export function parseViewer2dSvgLength(raw: string | null): { value: number; unit: string } | null {
+  if (!raw) {
+    return null;
+  }
+  const match = raw.match(/^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s*([a-z%]*)\s*$/i);
+  if (!match) {
+    return null;
+  }
+  const value = Number(match[1]);
+  const unit = (match[2] ?? '').toLowerCase();
+  if (!Number.isFinite(value) || value <= 0 || !VALID_SVG_LENGTH_UNITS.has(unit)) {
+    return null;
+  }
+  return { value, unit };
+}
+
+export function parseSvgViewBox(
+  viewBoxAttr: string | null,
+  widthAttr?: string | null,
+  heightAttr?: string | null
+): SvgViewBox | null {
+  const wLen = parseViewer2dSvgLength(widthAttr ?? null);
+  const hLen = parseViewer2dSvgLength(heightAttr ?? null);
+  const unit = wLen?.unit || hLen?.unit || 'mm';
+
+  if (viewBoxAttr) {
+    const parts = viewBoxAttr
+      .trim()
+      .split(/[\s,]+/)
+      .filter((p) => p.length > 0);
+    if (parts.length === 4) {
+      const minX = Number(parts[0]);
+      const minY = Number(parts[1]);
+      const w = Number(parts[2]);
+      const h = Number(parts[3]);
+      if (
+        Number.isFinite(minX) &&
+        Number.isFinite(minY) &&
+        Number.isFinite(w) &&
+        Number.isFinite(h) &&
+        w >= 0 &&
+        h >= 0 &&
+        (w > 0 || h > 0)
+      ) {
+        return {
+          minX,
+          minY,
+          width: Math.max(w, 1e-3),
+          height: Math.max(h, 1e-3),
+          unit,
+        };
+      }
+    }
+  }
+
+  if (wLen && hLen) {
+    return {
+      minX: 0,
+      minY: 0,
+      width: wLen.value,
+      height: hLen.value,
+      unit,
+    };
+  }
+
+  return null;
+}
+
+export function computeUnifiedSvgViewBox(boxes: readonly (SvgViewBox | null)[]): SvgViewBox {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let unit = '';
+
+  for (const box of boxes) {
+    if (
+      !box ||
+      !Number.isFinite(box.minX) ||
+      !Number.isFinite(box.minY) ||
+      !Number.isFinite(box.width) ||
+      !Number.isFinite(box.height) ||
+      box.width <= 0 ||
+      box.height <= 0
+    ) {
+      continue;
+    }
+    const right = box.minX + box.width;
+    const bottom = box.minY + box.height;
+    if (!Number.isFinite(right) || !Number.isFinite(bottom)) {
+      continue;
+    }
+    if (box.minX < minX) minX = box.minX;
+    if (box.minY < minY) minY = box.minY;
+    if (right > maxX) maxX = right;
+    if (bottom > maxY) maxY = bottom;
+    if (!unit && box.unit && VALID_SVG_LENGTH_UNITS.has(box.unit.toLowerCase())) {
+      unit = box.unit.toLowerCase();
+    }
+  }
+
+  const width = maxX - minX;
+  const height = maxY - minY;
+  if (
+    !Number.isFinite(minX) ||
+    !Number.isFinite(minY) ||
+    !Number.isFinite(maxX) ||
+    !Number.isFinite(maxY) ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height)
+  ) {
+    return { minX: 0, minY: 0, width: 100, height: 100, unit: 'mm' };
+  }
+
+  return {
+    minX,
+    minY,
+    width: Math.max(1e-3, width),
+    height: Math.max(1e-3, height),
+    unit: unit || 'mm',
+  };
+}
+
+export function computeSvgDiffLayerPalette(isLightTheme: boolean): SvgDiffLayerPalette {
+  if (isLightTheme) {
+    return {
+      unchanged: { fill: 'rgba(100, 116, 139, 0.28)', stroke: '#475569', strokeWidth: '1.25' },
+      removed: { fill: 'rgba(214, 41, 56, 0.28)', stroke: '#dc2626', strokeWidth: '1.6' },
+      added: { fill: 'rgba(23, 163, 84, 0.34)', stroke: '#15803d', strokeWidth: '1.75' },
+    };
+  }
+  return {
+    unchanged: { fill: 'rgba(143, 153, 168, 0.36)', stroke: '#94a3b8', strokeWidth: '1.25' },
+    removed: { fill: 'rgba(240, 71, 82, 0.34)', stroke: '#f87171', strokeWidth: '1.6' },
+    added: { fill: 'rgba(46, 209, 112, 0.44)', stroke: '#4ade80', strokeWidth: '1.75' },
+  };
+}
+
+function parseViewer2dCssColorToRgb(cssColor: string): [number, number, number] {
+  const trimmed = cssColor.trim();
+  if (trimmed.startsWith('#')) {
+    const hex = trimmed.slice(1);
+    if (hex.length === 3) {
+      return [
+        parseInt(hex[0] + hex[0], 16) / 255,
+        parseInt(hex[1] + hex[1], 16) / 255,
+        parseInt(hex[2] + hex[2], 16) / 255,
+      ];
+    }
+    if (hex.length >= 6) {
+      return [
+        parseInt(hex.slice(0, 2), 16) / 255,
+        parseInt(hex.slice(2, 4), 16) / 255,
+        parseInt(hex.slice(4, 6), 16) / 255,
+      ];
+    }
+  }
+  const rgbMatch = trimmed.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+  if (rgbMatch) {
+    return [
+      parseInt(rgbMatch[1], 10) / 255,
+      parseInt(rgbMatch[2], 10) / 255,
+      parseInt(rgbMatch[3], 10) / 255,
+    ];
+  }
+  return [0.118, 0.118, 0.118];
+}
+
+function detectViewer2dLightTheme(): boolean {
+  if (typeof getComputedStyle !== 'function' || typeof document === 'undefined' || !document.body) {
+    return false;
+  }
+  const computed = getComputedStyle(document.body);
+  const bgStr =
+    (computed.backgroundColor && computed.backgroundColor !== 'rgba(0, 0, 0, 0)'
+      ? computed.backgroundColor
+      : computed.getPropertyValue('--vscode-editor-background').trim()) || '#1e1e1e';
+  const rgb = parseViewer2dCssColorToRgb(bgStr);
+  const luminance = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+  return luminance > 0.5;
+}
+
+function formatViewer2dSvgNum(n: number): string {
+  if (Math.abs(n) < 1e-9) {
+    return '0';
+  }
+  return String(Number(n.toFixed(6)));
+}
+
+function decodeViewer2dCssEscapes(raw: string): string {
+  return raw.replace(/\\([0-9a-fA-F]{1,6})[\t\n\f\r ]?|\\([\s\S])/g, (_m, hex?: string, ch?: string) => {
+    if (hex) {
+      const cp = parseInt(hex, 16);
+      if (cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+        return '\ufffd';
+      }
+      return String.fromCodePoint(cp);
+    }
+    return ch ?? '';
+  });
+}
+
+function findDirectDiffLayer(svg: Element, role: DiffChannelRole): Element | null {
+  for (const child of Array.from(svg.children)) {
+    if (child.localName.toLowerCase() === 'g' && child.getAttribute('data-diff-layer') === role) {
+      return child;
+    }
+  }
+  return null;
+}
 
 function sanitizeSvgElement(root: SVGSVGElement): void {
   const toRemove: Element[] = [];
   const all = [root, ...Array.from(root.querySelectorAll('*'))];
 
   for (const el of all) {
+    if (el.namespaceURI && el.namespaceURI !== SVG_DIFF_NAMESPACE) {
+      if (el !== root) {
+        toRemove.push(el);
+      }
+      continue;
+    }
     if (FORBIDDEN_SVG_TAGS.has(el.localName.toLowerCase())) {
       toRemove.push(el);
       continue;
     }
     for (const attr of Array.from(el.attributes)) {
       const name = attr.name.toLowerCase();
-      // Strip all ASCII control characters & whitespace before checking URI schemes
-      const normalizedVal = attr.value.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
-      if (name.startsWith('on') || name === 'style') {
+      const localAttr = (attr.localName || (name.includes(':') ? name.slice(name.lastIndexOf(':') + 1) : name)).toLowerCase();
+      const decodedVal = decodeViewer2dCssEscapes(attr.value);
+      // Strip all ASCII control characters & whitespace before checking URI schemes and CSS URL functions
+      const normalizedVal = decodedVal.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+      if (
+        name.startsWith('on') ||
+        localAttr.startsWith('on') ||
+        name === 'style' ||
+        localAttr === 'style' ||
+        FORBIDDEN_SVG_ATTR_LOCALS.has(localAttr)
+      ) {
+        el.removeAttribute(attr.name);
+        continue;
+      }
+      if ((localAttr === 'href' || localAttr === 'src') && !normalizedVal.startsWith('#')) {
         el.removeAttribute(attr.name);
         continue;
       }
       if (
-        (name === 'href' || name === 'xlink:href' || name === 'src') &&
-        !normalizedVal.startsWith('#')
+        /url\((?!['"]?#)/i.test(normalizedVal) ||
+        /(?:-webkit-)?image-set\(|cross-fade\(|(?<![a-z-])src\(/i.test(normalizedVal) ||
+        /(?:javascript|vbscript|data):/i.test(normalizedVal)
       ) {
         el.removeAttribute(attr.name);
       }
@@ -51,9 +325,55 @@ function sanitizeSvgElement(root: SVGSVGElement): void {
   }
 }
 
+function applyDiffStyleToSvgSubtree(
+  group: Element,
+  style: SvgDiffChannelStyle,
+  captureOriginalFill = false
+): void {
+  const shapes = group.querySelectorAll(SVG_DIFF_SHAPE_SELECTOR);
+  shapes.forEach((el) => {
+    const tag = el.localName.toLowerCase();
+    let origFill = captureOriginalFill ? null : el.getAttribute('data-orig-fill');
+    if (origFill === null) {
+      origFill = (el.getAttribute('fill') ?? '').trim().toLowerCase();
+      el.setAttribute('data-orig-fill', origFill);
+    }
+
+    el.setAttribute('stroke', style.stroke);
+    el.setAttribute('stroke-width', style.strokeWidth);
+    el.setAttribute('vector-effect', 'non-scaling-stroke');
+
+    if (tag === 'line' || tag === 'polyline') {
+      el.setAttribute('fill', 'none');
+      return;
+    }
+
+    if (tag === 'path') {
+      const d = el.getAttribute('d') ?? '';
+      if (/[zZ]/.test(d) || (origFill !== '' && origFill !== 'none')) {
+        el.setAttribute('fill', style.fill);
+        el.setAttribute('fill-rule', 'evenodd');
+      } else {
+        el.setAttribute('fill', 'none');
+      }
+      return;
+    }
+
+    // polygon, circle, rect, ellipse
+    if (origFill === 'none') {
+      el.setAttribute('fill', 'none');
+    } else {
+      el.setAttribute('fill', style.fill);
+      if (tag === 'polygon') {
+        el.setAttribute('fill-rule', 'evenodd');
+      }
+    }
+  });
+}
+
 /**
  * Interactive 2D SVG pan/zoom viewer for 2D OpenSCAD models (automatic fallback
- * when OpenSCAD reports the top-level object is 2D).
+ * when OpenSCAD reports the top-level object is 2D), including 3-layer boolean diffs.
  */
 export class Viewer2D {
   private readonly container: HTMLElement;
@@ -64,13 +384,70 @@ export class Viewer2D {
   private dragging = false;
   private lastX = 0;
   private lastY = 0;
+  private isDiffModeActive = false;
+  private diffLayerVisibility: DiffLayerVisibility = { ...DEFAULT_DIFF_LAYER_VISIBILITY };
+  private isLightTheme = false;
+  private themeOverride: boolean | null = null;
 
   constructor(container: HTMLElement) {
     this.container = container;
     this.svgHost = document.createElement('div');
     this.svgHost.className = 'viewer2d-stage';
     this.container.appendChild(this.svgHost);
+    this.isLightTheme = detectViewer2dLightTheme();
     this.bindEvents();
+  }
+
+  public isDiffMode(): boolean {
+    return this.isDiffModeActive;
+  }
+
+  public getDiffLayerVisibility(): DiffLayerVisibility {
+    return { ...this.diffLayerVisibility };
+  }
+
+  public setDiffLayerVisibility(vis: Partial<DiffLayerVisibility>): void {
+    if (!vis || typeof vis !== 'object') {
+      return;
+    }
+    if (typeof vis.unchanged === 'boolean') {
+      this.diffLayerVisibility.unchanged = vis.unchanged;
+    }
+    if (typeof vis.added === 'boolean') {
+      this.diffLayerVisibility.added = vis.added;
+    }
+    if (typeof vis.removed === 'boolean') {
+      this.diffLayerVisibility.removed = vis.removed;
+    }
+    this.applyDiffLayerVisibility();
+  }
+
+  public refreshThemeColors(isLightThemeOverride?: boolean): void {
+    if (typeof isLightThemeOverride === 'boolean') {
+      this.themeOverride = isLightThemeOverride;
+      this.isLightTheme = isLightThemeOverride;
+    } else {
+      this.themeOverride = null;
+      this.isLightTheme = detectViewer2dLightTheme();
+    }
+    if (!this.isDiffModeActive) {
+      return;
+    }
+    const svg = this.svgHost.querySelector('svg[data-diff-svg="true"]');
+    if (!svg) {
+      return;
+    }
+    const palette = computeSvgDiffLayerPalette(this.isLightTheme);
+    for (const role of SVG_DIFF_LAYER_ORDER) {
+      const layer = findDirectDiffLayer(svg, role);
+      if (layer) {
+        applyDiffStyleToSvgSubtree(layer, palette[role], false);
+      }
+    }
+  }
+
+  public setLightTheme(isLight: boolean): void {
+    this.refreshThemeColors(isLight);
   }
 
   public setSvg(svgText: string, preserveView: boolean): void {
@@ -79,7 +456,12 @@ export class Viewer2D {
     const parseError = parsedDoc.querySelector('parsererror');
     const rootEl = parsedDoc.documentElement;
 
-    if (parseError || !rootEl || rootEl.localName.toLowerCase() !== 'svg') {
+    if (
+      parseError ||
+      !rootEl ||
+      rootEl.localName.toLowerCase() !== 'svg' ||
+      (rootEl.namespaceURI && rootEl.namespaceURI !== SVG_DIFF_NAMESPACE)
+    ) {
       throw new Error('OpenSCAD returned invalid SVG output.');
     }
 
@@ -91,7 +473,7 @@ export class Viewer2D {
     imported.style.overflow = 'visible';
 
     // Ensure high-contrast stroke/fill on dark VS Code themes with non-scaling stroke
-    const shapes = imported.querySelectorAll('path, polygon, circle, rect, polyline, line, ellipse');
+    const shapes = imported.querySelectorAll(SVG_DIFF_SHAPE_SELECTOR);
     shapes.forEach((el) => {
       if (!el.getAttribute('fill') || el.getAttribute('fill') === 'lightgray') {
         el.setAttribute('fill', 'rgba(249, 215, 44, 0.85)');
@@ -100,12 +482,136 @@ export class Viewer2D {
       el.setAttribute('vector-effect', 'non-scaling-stroke');
     });
 
+    this.isDiffModeActive = false;
+    this.diffLayerVisibility = { ...DEFAULT_DIFF_LAYER_VISIBILITY };
     this.svgHost.replaceChildren(imported);
 
     if (!preserveView) {
       this.fitToView();
     } else {
       this.applyTransform();
+    }
+  }
+
+  public setDiffSvgs(
+    unchangedSvg: string,
+    addedSvg: string,
+    removedSvg: string,
+    layerVis?: Partial<DiffLayerVisibility>,
+    preserveView = false
+  ): void {
+    const rawByRole: Record<DiffChannelRole, string> = {
+      unchanged: unchangedSvg,
+      removed: removedSvg,
+      added: addedSvg,
+    };
+
+    const parsedChannels: Array<{
+      role: DiffChannelRole;
+      svgEl: SVGSVGElement | null;
+      viewBox: SvgViewBox | null;
+    }> = [];
+
+    for (const role of SVG_DIFF_LAYER_ORDER) {
+      const trimmed = (rawByRole[role] ?? '').trim();
+      if (!trimmed) {
+        parsedChannels.push({ role, svgEl: null, viewBox: null });
+        continue;
+      }
+      const parser = new DOMParser();
+      const parsedDoc = parser.parseFromString(trimmed, 'image/svg+xml');
+      const parseError = parsedDoc.querySelector('parsererror');
+      const rootEl = parsedDoc.documentElement;
+      if (
+        parseError ||
+        !rootEl ||
+        rootEl.localName.toLowerCase() !== 'svg' ||
+        (rootEl.namespaceURI && rootEl.namespaceURI !== SVG_DIFF_NAMESPACE)
+      ) {
+        throw new Error('OpenSCAD returned invalid 2D diff SVG output.');
+      }
+      const svgEl = rootEl as unknown as SVGSVGElement;
+      sanitizeSvgElement(svgEl);
+      const viewBox = parseSvgViewBox(
+        svgEl.getAttribute('viewBox'),
+        svgEl.getAttribute('width'),
+        svgEl.getAttribute('height')
+      );
+      parsedChannels.push({ role, svgEl, viewBox });
+    }
+
+    this.isLightTheme = this.themeOverride ?? detectViewer2dLightTheme();
+    if (layerVis && typeof layerVis === 'object') {
+      if (typeof layerVis.unchanged === 'boolean') {
+        this.diffLayerVisibility.unchanged = layerVis.unchanged;
+      }
+      if (typeof layerVis.added === 'boolean') {
+        this.diffLayerVisibility.added = layerVis.added;
+      }
+      if (typeof layerVis.removed === 'boolean') {
+        this.diffLayerVisibility.removed = layerVis.removed;
+      }
+    }
+
+    const unified = computeUnifiedSvgViewBox(parsedChannels.map((c) => c.viewBox));
+    const palette = computeSvgDiffLayerPalette(this.isLightTheme);
+
+    const compositeSvg = document.createElementNS(SVG_DIFF_NAMESPACE, 'svg') as unknown as SVGSVGElement;
+    compositeSvg.setAttribute('xmlns', SVG_DIFF_NAMESPACE);
+    compositeSvg.setAttribute('version', '1.1');
+    compositeSvg.setAttribute('class', 'viewer2d-diff-svg');
+    compositeSvg.setAttribute('data-diff-svg', 'true');
+    const vbMinX = formatViewer2dSvgNum(unified.minX);
+    const vbMinY = formatViewer2dSvgNum(unified.minY);
+    const vbW = formatViewer2dSvgNum(unified.width);
+    const vbH = formatViewer2dSvgNum(unified.height);
+    compositeSvg.setAttribute('viewBox', `${vbMinX} ${vbMinY} ${vbW} ${vbH}`);
+    compositeSvg.setAttribute('width', `${vbW}${unified.unit}`);
+    compositeSvg.setAttribute('height', `${vbH}${unified.unit}`);
+    compositeSvg.style.display = 'block';
+    compositeSvg.style.overflow = 'visible';
+
+    for (const channel of parsedChannels) {
+      const group = document.createElementNS(SVG_DIFF_NAMESPACE, 'g');
+      group.setAttribute('data-diff-layer', channel.role);
+      if (channel.svgEl) {
+        for (const child of Array.from(channel.svgEl.children)) {
+          if (child.localName.toLowerCase() === 'title') {
+            continue;
+          }
+          group.appendChild(document.importNode(child, true));
+        }
+        applyDiffStyleToSvgSubtree(group, palette[channel.role], true);
+      }
+      compositeSvg.appendChild(group);
+    }
+
+    this.isDiffModeActive = true;
+    this.svgHost.replaceChildren(compositeSvg);
+    this.applyDiffLayerVisibility();
+
+    if (!preserveView) {
+      this.fitToView();
+    } else {
+      this.applyTransform();
+    }
+  }
+
+  private applyDiffLayerVisibility(): void {
+    const svg = this.svgHost.querySelector('svg[data-diff-svg="true"]');
+    if (!svg) {
+      return;
+    }
+    for (const role of SVG_DIFF_LAYER_ORDER) {
+      const layer = findDirectDiffLayer(svg, role);
+      if (!layer) {
+        continue;
+      }
+      if (this.diffLayerVisibility[role]) {
+        layer.removeAttribute('display');
+      } else {
+        layer.setAttribute('display', 'none');
+      }
     }
   }
 
@@ -172,7 +678,17 @@ export class Viewer2D {
       if (!ctx) {
         throw new Error('Failed to create 2D canvas context for PNG export.');
       }
-      const bg = getComputedStyle(document.body).getPropertyValue('--vscode-editor-background') || '#1e1e1e';
+      const fallbackBg = this.isLightTheme ? '#ffffff' : '#1e1e1e';
+      let bg = fallbackBg;
+      if (this.themeOverride === null && typeof getComputedStyle === 'function' && typeof document !== 'undefined' && document.body) {
+        const computed = getComputedStyle(document.body);
+        const cssBg = computed.getPropertyValue('--vscode-editor-background').trim();
+        bg =
+          cssBg ||
+          (computed.backgroundColor && computed.backgroundColor !== 'rgba(0, 0, 0, 0)'
+            ? computed.backgroundColor
+            : fallbackBg);
+      }
       ctx.fillStyle = bg;
       ctx.fillRect(0, 0, width, height);
       ctx.drawImage(img, 0, 0, width, height);

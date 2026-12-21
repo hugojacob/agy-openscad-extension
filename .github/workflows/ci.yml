@@ -38,7 +38,12 @@ jobs:
           npm run build:plugin -- --minify
 
       - name: Run unit & live WASM integration tests
-        run: npm test
+        run: |
+          set -o pipefail
+          if ! npm test 2>&1 | tee /tmp/npm-test.log; then
+            awk '/not ok |error: |location: |expected: |actual: /{print "::error::" $0}' /tmp/npm-test.log | head -n 40
+            exit 1
+          fi
 
       - name: Upload Antigravity Plugin artifact
         uses: actions/upload-artifact@v4

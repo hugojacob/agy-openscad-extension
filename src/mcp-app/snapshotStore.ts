@@ -145,6 +145,24 @@ function sanitizeSnapshotStem(displayName?: string): string {
 }
 
 /**
+ * Sanitizes an optional iteration or diff range label (e.g. "v2", "HEAD", "v3→v8")
+ * into a safe filename tag without path separators or dots.
+ */
+export function sanitizeSnapshotIterationLabel(iterationLabel?: string): string {
+  if (typeof iterationLabel !== 'string') {
+    return '';
+  }
+  return iterationLabel
+    .trim()
+    .replace(/\u2192|->/g, '-to-')
+    .replace(/[^A-Za-z0-9_-]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^[_-]+|[_-]+$/g, '')
+    .slice(0, 24)
+    .replace(/[_-]+$/g, '');
+}
+
+/**
  * Enforces FIFO retention on `.png` files in the snapshot directory, removing the oldest
  * files when count exceeds `limit` (default 20).
  */
@@ -193,6 +211,7 @@ export function pruneSnapshotDirFifo(dir: string, limit = SNAPSHOT_FIFO_LIMIT): 
 export function saveSnapshotPng(params: {
   pngBase64: string;
   displayName?: string;
+  iterationLabel?: string;
   snapshotDir?: string;
   fifoLimit?: number;
 }): SavedSnapshotResult {
@@ -203,7 +222,10 @@ export function saveSnapshotPng(params: {
 
   const seq = String(++snapshotWriteSeq).padStart(4, '0');
   const stem = sanitizeSnapshotStem(params.displayName);
-  const fileName = `snap-${Date.now()}-${seq}-${stem}.png`;
+  const iterTag = sanitizeSnapshotIterationLabel(params.iterationLabel);
+  const fileName = iterTag
+    ? `snap-${Date.now()}-${seq}-${stem}-${iterTag}.png`
+    : `snap-${Date.now()}-${seq}-${stem}.png`;
   const targetPath = join(dir, fileName);
 
   writeFileSync(targetPath, buf);
