@@ -96,7 +96,7 @@ function bundleOffline(entryPath, format, keepNodeBuiltins = false, addShebang =
     visited.add(abs);
 
     const raw = readFileSync(abs, 'utf8');
-    const js = stripTypeScriptTypes(raw, { mode: 'transform' });
+    const js = stripTypeScriptTypes(raw, { mode: 'strip' });
 
     const importRe = /import\s+(?:type\s+)?([\s\S]*?)\s+from\s+['"]([^'"]+)['"];?/g;
     let match;
@@ -156,7 +156,7 @@ async function buildBundles() {
       bundle: true,
       format: 'esm',
       platform: 'node',
-      target: 'node22',
+      target: 'node26',
       banner: { js: `#!/usr/bin/env node\n${JS_LICENSE_BANNER}` },
     });
     await esbuild.build({
@@ -165,7 +165,7 @@ async function buildBundles() {
       bundle: true,
       format: 'esm',
       platform: 'node',
-      target: 'node22',
+      target: 'node26',
       banner: { js: JS_LICENSE_BANNER },
     });
     const viewerResult = await esbuild.build({
@@ -180,7 +180,7 @@ async function buildBundles() {
     });
     viewerJs = viewerResult.outputFiles[0].text;
   } else {
-    console.log('[build-plugin] esbuild not installed; using Node 22 built-in TypeScript bundler...');
+    console.log('[build-plugin] esbuild not installed; using Node built-in TypeScript bundler...');
     const serverCode = bundleOffline(join(ROOT, 'src/mcp-app/server.ts'), 'esm', true, true);
     writeFileSync(join(SCRIPTS_DIR, 'mcp-server.mjs'), serverCode);
     const workerCode = bundleOffline(join(ROOT, 'src/mcp-app/wasmWorker.ts'), 'esm', true, false);
