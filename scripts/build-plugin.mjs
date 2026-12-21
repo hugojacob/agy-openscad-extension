@@ -367,6 +367,7 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
         <div id="hud-info" class="hud hud-top-left">
           <span id="hud-file" class="hud-title">OpenSCAD</span>
           <span id="hud-stats" class="hud-meta">Ready</span>
+          <span id="hud-change-desc" class="hud-change-desc hidden"></span>
         </div>
         <div id="diff-mode-bar" class="hud hud-top-right diff-view-bar hidden" role="toolbar" aria-label="Diff view mode">
           <button id="btn-diff-view-split" type="button" class="btn-mini diff-view-btn active" data-diff-view="split" title="Live Split Wipe curtain: Before (A) on left vs Diff/After (B) on right">Split Wipe</button>
@@ -452,6 +453,7 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
             <button id="btn-timeline-compare-toggle" type="button" class="btn-mini history-compare-btn" title="Toggle between Compare A → B and Single View">Compare A &rarr; B</button>
           </div>
         </div>
+        <div id="history-diff-notes" class="history-diff-notes hidden" aria-live="polite"></div>
         <div id="timeline-track-scroll" class="drawer-body history-scroll">
           <div id="timeline-empty" class="history-empty hidden">
             <p class="muted">No tracked versions yet. Render or ask the agent to iterate on this model to build history.</p>

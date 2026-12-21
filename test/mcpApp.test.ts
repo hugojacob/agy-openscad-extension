@@ -1880,5 +1880,166 @@ test('mcp-server list_iterations({ displayName, code }) hydrates file-backed his
   }
 });
 
+test('mcp-server revision changeDescription: schema maxLength=200, clamping, auto-fallback, Git HEAD commit subject, diff_iterations/diff_openscad propagation, and viewer.html Diff panel UI', async (t) => {
+  const hasWasm =
+    existsSync(join(PLUGIN_DIR, 'wasm/openscad.js')) &&
+    existsSync(join(PLUGIN_DIR, 'wasm/openscad.wasm'));
+  if (!hasWasm) {
+    t.skip('Skipping live changeDescription test because antigravity-plugin/wasm/ is not populated');
+    return;
+  }
 
+  // Verify built viewer.html exposes Diff panel Revision Notes & HUD description elements
+  const viewerHtml = readFileSync(join(PLUGIN_DIR, 'scripts/viewer.html'), 'utf8');
+  assert.ok(viewerHtml.includes('id="history-diff-notes"'), 'viewer.html missing #history-diff-notes');
+  assert.ok(viewerHtml.includes('id="hud-change-desc"'), 'viewer.html missing #hud-change-desc');
+  assert.ok(viewerHtml.includes('timeline-tick-desc'), 'viewer.html missing .timeline-tick-desc');
+  assert.ok(viewerHtml.includes('history-note-badge-to'), 'viewer.html missing .history-note-badge-to');
+  assert.ok(viewerHtml.includes('history-note-badge-from'), 'viewer.html missing .history-note-badge-from');
 
+  const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
+  const tmpPluginData = mkdtempSync(join(tmpdir(), 'openscad-mcp-desc-data-'));
+  const tmpRepo = mkdtempSync(join(tmpdir(), 'openscad-mcp-desc-repo-'));
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Test Author',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'Test Author',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+  };
+
+  try {
+    execFileSync('git', ['init'], { cwd: tmpRepo, env: gitEnv, stdio: 'ignore' });
+    const partPath = join(tmpRepo, 'spacer.scad');
+    writeFileSync(partPath, 'height = 10;\ncube([20, 20, height]);\n', 'utf8');
+    execFileSync('git', ['add', 'spacer.scad'], { cwd: tmpRepo, env: gitEnv, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'Initial 10 mm spacer plate'], {
+      cwd: tmpRepo,
+      env: gitEnv,
+      stdio: 'ignore',
+    });
+
+    const session = openMcpSession(serverPath, { PLUGIN_DATA: tmpPluginData });
+    try {
+      await session.call('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: { extensions: { 'io.modelcontextprotocol/ui': {} } },
+      });
+
+      // 1. Verify tools/list advertises changeDescription (maxLength: 200) on preview_openscad & render_scad
+      const listResp = await session.call('tools/list', {});
+      const listRes = listResp.result as {
+        tools: Array<{
+          name: string;
+          inputSchema: { properties: Record<string, { type?: string; maxLength?: number }> };
+        }>;
+      };
+      const previewTool = listRes.tools.find((tool) => tool.name === 'preview_openscad');
+      const renderTool = listRes.tools.find((tool) => tool.name === 'render_scad');
+      assert.equal(previewTool?.inputSchema.properties.changeDescription?.type, 'string');
+      assert.equal(previewTool?.inputSchema.properties.changeDescription?.maxLength, 200);
+      assert.equal(renderTool?.inputSchema.properties.changeDescription?.type, 'string');
+      assert.equal(renderTool?.inputSchema.properties.changeDescription?.maxLength, 200);
+
+      // 2. v1 with explicit changeDescription
+      writeFileSync(partPath, 'height = 14;\ncube([20, 20, height]);\n', 'utf8');
+      const r1 = await session.callTool('preview_openscad', {
+        filePath: partPath,
+        changeDescription: 'Raised spacer height to 14 mm for M3 clearance',
+      });
+      assert.equal(r1.isError, false);
+      const modelKey = String(r1.structuredContent.modelKey);
+      const v1Id = String(r1.structuredContent.iterationId);
+      assert.equal(r1.structuredContent.description, 'Raised spacer height to 14 mm for M3 clearance');
+
+      // 3. v2 with oversized > 200 char changeDescription -> strictly clamped <= 200 chars
+      const over200 = `Widened base flange ${'with reinforced ribs and chamfered corners '.repeat(6)}`;
+      assert.ok(over200.length > 200);
+      writeFileSync(partPath, 'height = 14;\ncube([26, 26, height]);\n', 'utf8');
+      const r2 = await session.callTool('preview_openscad', {
+        filePath: partPath,
+        changeDescription: over200,
+      });
+      assert.equal(r2.isError, false);
+      const v2Id = String(r2.structuredContent.iterationId);
+      const v2Desc = String(r2.structuredContent.description ?? '');
+      assert.ok(v2Desc.length > 0 && v2Desc.length <= 200, `Expected <= 200 chars, got ${v2Desc.length}`);
+      assert.ok(v2Desc.endsWith('…'));
+
+      // 4. v3 omitting changeDescription -> automatic parameter delta fallback
+      writeFileSync(partPath, 'height = 18;\ncube([26, 26, height]);\n', 'utf8');
+      const r3 = await session.callTool('preview_openscad', { filePath: partPath });
+      assert.equal(r3.isError, false);
+      const v3Id = String(r3.structuredContent.iterationId);
+      assert.equal(r3.structuredContent.description, 'Updated height (14 → 18)');
+
+      // 5. list_iterations exposes Git HEAD commit subject and all persisted revision descriptions
+      const listed = await session.callTool('render_scad', {
+        action: 'list_iterations',
+        modelKey,
+      });
+      assert.equal(listed.isError, false);
+      const iters = listed.structuredContent.iterations as Array<{
+        id: string;
+        label: string;
+        description?: string;
+      }>;
+      assert.equal(iters.length, 4);
+      assert.equal(iters[0].id, 'git_head');
+      assert.equal(iters[0].description, 'Initial 10 mm spacer plate');
+      assert.equal(iters[1].description, 'Raised spacer height to 14 mm for M3 clearance');
+      assert.equal(iters[2].description, v2Desc);
+      assert.equal(iters[3].description, 'Updated height (14 → 18)');
+
+      // 6. get_iteration returns description
+      const fetchedV1 = await session.callTool('render_scad', {
+        action: 'get_iteration',
+        modelKey,
+        iterationId: v1Id,
+      });
+      assert.equal(fetchedV1.isError, false);
+      assert.equal(
+        fetchedV1.structuredContent.description,
+        'Raised spacer height to 14 mm for M3 clearance'
+      );
+
+      // 7. diff_iterations returns fromDescription and toDescription for Diff panel display
+      const iterDiff = await session.callTool('render_scad', {
+        action: 'diff_iterations',
+        modelKey,
+        fromIterationId: v1Id,
+        toIterationId: v3Id,
+        mode: 'csg3',
+      });
+      assert.equal(iterDiff.isError, false);
+      assert.equal(
+        iterDiff.structuredContent.fromDescription,
+        'Raised spacer height to 14 mm for M3 clearance'
+      );
+      assert.equal(iterDiff.structuredContent.toDescription, 'Updated height (14 → 18)');
+
+      // 8. diff_iterations from git_head uses commit subject as fromDescription
+      const headIterDiff = await session.callTool('render_scad', {
+        action: 'diff_iterations',
+        modelKey,
+        fromIterationId: 'git_head',
+        toIterationId: v2Id,
+        mode: 'overlay',
+      });
+      assert.equal(headIterDiff.isError, false);
+      assert.equal(headIterDiff.structuredContent.fromDescription, 'Initial 10 mm spacer plate');
+      assert.equal(headIterDiff.structuredContent.toDescription, v2Desc);
+
+      // 9. diff_openscad against Git HEAD also populates fromDescription & toDescription
+      const gitDiff = await session.callTool('diff_openscad', { filePath: partPath });
+      assert.equal(gitDiff.isError, false);
+      assert.equal(gitDiff.structuredContent.fromDescription, 'Initial 10 mm spacer plate');
+      assert.equal(gitDiff.structuredContent.toDescription, 'Updated height (14 → 18)');
+    } finally {
+      await session.close();
+    }
+  } finally {
+    rmSync(tmpPluginData, { recursive: true, force: true });
+    rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});

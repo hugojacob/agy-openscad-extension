@@ -2,9 +2,15 @@
 // SPDX-License-Identifier: MIT
 // Licensed under the MIT License. See LICENSE for details.
 
-import type { DiffLayerVisibility, IterationStatus, IterationSummary } from './protocol.ts';
+import type {
+  DiffLayerVisibility,
+  IterationStatus,
+  IterationSummary,
+  IterationTrigger,
+} from './protocol.ts';
 
 export const STANDALONE_MAX_ITERATIONS = 10;
+export const MAX_ITERATION_DESCRIPTION_CHARS = 200;
 
 export const DEFAULT_DIFF_LAYER_VISIBILITY: Readonly<DiffLayerVisibility> = Object.freeze({
   unchanged: true,
@@ -932,3 +938,290 @@ export function formatIterationCardDelta(
   return `${curTris.toLocaleString()} tris`;
 }
 
+export interface FallbackIterationDescriptionInput {
+  trigger: IterationTrigger;
+  status: IterationStatus;
+  isInitial: boolean;
+  previousSourceCode?: string;
+  currentSourceCode: string;
+  overrides?: Record<string, number | boolean | string | number[]>;
+  errorSummary?: string;
+  displayName?: string;
+}
+
+/**
+ * Normalizes and clamps an iteration change description to a single clean line of at most
+ * `maxChars` characters (default 200, hard-capped at `MAX_ITERATION_DESCRIPTION_CHARS`).
+ */
+export function normalizeIterationDescription(
+  raw: unknown,
+  maxChars = MAX_ITERATION_DESCRIPTION_CHARS
+): string | undefined {
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  if (!cleaned) {
+    return undefined;
+  }
+  const safeMax = Number.isFinite(maxChars)
+    ? Math.max(1, Math.min(MAX_ITERATION_DESCRIPTION_CHARS, Math.floor(maxChars)))
+    : MAX_ITERATION_DESCRIPTION_CHARS;
+  if (cleaned.length <= safeMax) {
+    return cleaned;
+  }
+  if (safeMax === 1) {
+    return '…';
+  }
+  const slice = cleaned.slice(0, safeMax - 1);
+  const lastSpace = slice.lastIndexOf(' ');
+  const prefix =
+    lastSpace >= Math.floor(slice.length * 0.6) ? slice.slice(0, lastSpace).trimEnd() : slice.trimEnd();
+  return `${prefix || slice}…`;
+}
+
+function iterDescExtractTopLevelAssignments(source: string): Map<string, string> {
+  const result = new Map<string, string>();
+  const lines = source.split(/\r?\n/);
+  let inBlockComment = false;
+  let braceDepth = 0;
+
+  for (const rawLine of lines) {
+    let line = rawLine;
+    if (inBlockComment) {
+      const endIdx = line.indexOf('*/');
+      if (endIdx === -1) continue;
+      inBlockComment = false;
+      line = line.slice(endIdx + 2);
+    }
+    const lineCommentIdx = line.indexOf('//');
+    if (lineCommentIdx !== -1) {
+      line = line.slice(0, lineCommentIdx);
+    }
+    while (true) {
+      const startIdx = line.indexOf('/*');
+      if (startIdx === -1) break;
+      const endIdx = line.indexOf('*/', startIdx + 2);
+      if (endIdx === -1) {
+        line = line.slice(0, startIdx);
+        inBlockComment = true;
+        break;
+      }
+      line = `${line.slice(0, startIdx)} ${line.slice(endIdx + 2)}`;
+    }
+
+    const trimmed = line.trim();
+    if (braceDepth === 0 && trimmed) {
+      const m = trimmed.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);$/);
+      if (m) {
+        result.set(m[1], m[2].replace(/\s+/g, ' ').trim());
+      }
+    }
+
+    let inStr = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (inStr) {
+        if (ch === '\\') {
+          i++;
+        } else if (ch === '"') {
+          inStr = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inStr = true;
+      } else if (ch === '{') {
+        braceDepth++;
+      } else if (ch === '}') {
+        braceDepth = Math.max(0, braceDepth - 1);
+      }
+    }
+  }
+
+  return result;
+}
+
+function iterDescExtractDeclarations(source: string): Set<string> {
+  const names = new Set<string>();
+  const re = /^\s*(module|function)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/gm;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(source)) !== null) {
+    names.add(`${match[1]} ${match[2]}`);
+  }
+  return names;
+}
+
+function iterDescFormatCompactValue(val: string): string {
+  const cleaned = val.replace(/\s+/g, ' ').trim();
+  return cleaned.length <= 24 ? cleaned : `${cleaned.slice(0, 21).trimEnd()}…`;
+}
+
+function iterDescFormatOverrides(
+  overrides?: Record<string, number | boolean | string | number[]>
+): string {
+  if (!overrides) return '';
+  const entries = Object.entries(overrides);
+  if (entries.length === 0) return '';
+  return entries
+    .slice(0, 4)
+    .map(([k, v]) => `${k}=${iterDescFormatCompactValue(JSON.stringify(v))}`)
+    .join(', ');
+}
+
+function iterDescCountLineChanges(prevSource: string, currSource: string): {
+  added: number;
+  removed: number;
+  firstMeaningfulAdded?: string;
+} {
+  const prevLines = prevSource.split(/\r?\n/);
+  const currLines = currSource.split(/\r?\n/);
+  const prevCounts = new Map<string, number>();
+  for (const l of prevLines) {
+    const key = l.trim();
+    if (!key) continue;
+    prevCounts.set(key, (prevCounts.get(key) ?? 0) + 1);
+  }
+
+  let added = 0;
+  let firstMeaningfulAdded: string | undefined;
+  for (const l of currLines) {
+    const key = l.trim();
+    if (!key) continue;
+    const rem = prevCounts.get(key) ?? 0;
+    if (rem > 0) {
+      prevCounts.set(key, rem - 1);
+    } else {
+      added++;
+      if (!firstMeaningfulAdded && !key.startsWith('//') && !key.startsWith('/*') && key !== '{' && key !== '}') {
+        firstMeaningfulAdded = key;
+      }
+    }
+  }
+
+  let removed = 0;
+  for (const rem of prevCounts.values()) {
+    removed += rem;
+  }
+  return { added, removed, firstMeaningfulAdded };
+}
+
+/**
+ * Generates a concise (strictly <= 200 chars) fallback revision description when the caller
+ * (LLM, manual render, or Customizer save) did not supply an explicit `changeDescription`.
+ */
+export function generateFallbackIterationDescription(
+  input: FallbackIterationDescriptionInput
+): string {
+  if (input.trigger === 'git_head') {
+    return 'Git HEAD baseline';
+  }
+  if (input.status === 'error') {
+    if (input.errorSummary && input.errorSummary.trim().length > 0) {
+      return normalizeIterationDescription(`Render error: ${input.errorSummary}`) ?? 'Render failed';
+    }
+    return 'Render failed';
+  }
+
+  const overrideSummary = iterDescFormatOverrides(input.overrides);
+
+  if (input.isInitial || input.previousSourceCode === undefined) {
+    if (input.trigger === 'customizer_save') {
+      return normalizeIterationDescription(
+        overrideSummary ? `Saved Customizer (${overrideSummary})` : 'Saved Customizer parameters'
+      )!;
+    }
+    if (input.trigger === 'manual') {
+      return normalizeIterationDescription(
+        overrideSummary ? `Initial manual render (${overrideSummary})` : 'Initial manual render'
+      )!;
+    }
+    return normalizeIterationDescription(
+      overrideSummary ? `Initial revision (${overrideSummary})` : 'Initial revision'
+    )!;
+  }
+
+  const prevSource = input.previousSourceCode;
+  const currSource = input.currentSourceCode;
+
+  if (prevSource === currSource) {
+    if (overrideSummary) {
+      return normalizeIterationDescription(
+        input.trigger === 'customizer_save'
+          ? `Customizer: ${overrideSummary}`
+          : `Parameters: ${overrideSummary}`
+      )!;
+    }
+    return input.trigger === 'manual' ? 'Manual re-render' : 'Updated revision';
+  }
+
+  const prevVars = iterDescExtractTopLevelAssignments(prevSource);
+  const currVars = iterDescExtractTopLevelAssignments(currSource);
+  const varChanges: string[] = [];
+  for (const [name, currVal] of currVars.entries()) {
+    const prevVal = prevVars.get(name);
+    if (prevVal === undefined) {
+      varChanges.push(`+${name}=${iterDescFormatCompactValue(currVal)}`);
+    } else if (prevVal !== currVal) {
+      const oldShort = iterDescFormatCompactValue(prevVal);
+      const newShort = iterDescFormatCompactValue(currVal);
+      varChanges.push(`${name} (${oldShort} → ${newShort})`);
+    }
+  }
+  for (const name of prevVars.keys()) {
+    if (!currVars.has(name)) {
+      varChanges.push(`-${name}`);
+    }
+  }
+
+  const prevDecls = iterDescExtractDeclarations(prevSource);
+  const currDecls = iterDescExtractDeclarations(currSource);
+  const addedDecls: string[] = [];
+  const removedDecls: string[] = [];
+  for (const d of currDecls) {
+    if (!prevDecls.has(d)) addedDecls.push(d);
+  }
+  for (const d of prevDecls) {
+    if (!currDecls.has(d)) removedDecls.push(d);
+  }
+
+  const lineDelta = iterDescCountLineChanges(prevSource, currSource);
+  const lineSuffix =
+    lineDelta.added > 0 || lineDelta.removed > 0
+      ? ` (+${lineDelta.added}/-${lineDelta.removed} lines)`
+      : '';
+
+  const parts: string[] = [];
+  if (varChanges.length > 0) {
+    const shown = varChanges.slice(0, 3).join(', ');
+    const more = varChanges.length > 3 ? ` +${varChanges.length - 3} more` : '';
+    const prefix = input.trigger === 'customizer_save' ? 'Customizer:' : 'Updated';
+    parts.push(`${prefix} ${shown}${more}`);
+  }
+  if (addedDecls.length > 0) {
+    parts.push(`Added ${addedDecls.slice(0, 2).join(', ')}`);
+  }
+  if (removedDecls.length > 0) {
+    parts.push(`Removed ${removedDecls.slice(0, 2).join(', ')}`);
+  }
+
+  if (parts.length > 0) {
+    const nonVarLinesChanged =
+      lineDelta.added > varChanges.length || lineDelta.removed > varChanges.length;
+    const text =
+      nonVarLinesChanged && lineSuffix
+        ? `${parts.join('; ')}${lineSuffix}`
+        : parts.join('; ');
+    return normalizeIterationDescription(text)!;
+  }
+
+  const targetName = input.displayName?.trim() || 'model';
+  if (lineDelta.firstMeaningfulAdded) {
+    const snippet =
+      lineDelta.firstMeaningfulAdded.length <= 80
+        ? lineDelta.firstMeaningfulAdded
+        : `${lineDelta.firstMeaningfulAdded.slice(0, 77).trimEnd()}…`;
+    return normalizeIterationDescription(`Edited ${targetName}: ${snippet}${lineSuffix}`)!;
+  }
+  return normalizeIterationDescription(`Edited ${targetName}${lineSuffix}`)!;
+}

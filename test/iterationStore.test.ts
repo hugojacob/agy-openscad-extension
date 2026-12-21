@@ -9,6 +9,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -1134,3 +1135,163 @@ test('IterationStore.findModelByDisplayName resolves file-backed history by sour
   }
 });
 
+test('IterationStore persists explicit (<= 200 char) and auto-generated fallback descriptions with legacy manifest compatibility', () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'openscad-iter-desc-'));
+  try {
+    const store1 = new IterationStore({ rootDir });
+
+    // v1: explicit description
+    const v1 = store1.recordIteration({
+      displayName: 'knob.scad',
+      trigger: 'llm',
+      status: 'ok',
+      mode: '3d',
+      format: 'off',
+      backend: 'manifold',
+      depsSha256: '1'.repeat(64),
+      entryFile: 'knob.scad',
+      sourceCode: 'radius = 12;\nheight = 10;\ncylinder(h=height, r=radius);\n',
+      files: [
+        {
+          path: 'knob.scad',
+          content: 'radius = 12;\nheight = 10;\ncylinder(h=height, r=radius);\n',
+          encoding: 'utf8',
+        },
+      ],
+      description: 'Base knurled knob with 12 mm radius',
+      dataText: SAMPLE_OFF,
+      timestamp: 1000,
+    });
+    assert.equal(v1.iteration.description, 'Base knurled knob with 12 mm radius');
+
+    // v2: oversized (> 200 char) explicit description strictly clamped <= 200 chars
+    const hugeDesc = `Increased boss height ${'with extra flange detail '.repeat(12)}`;
+    assert.ok(hugeDesc.length > 200);
+    const v2 = store1.recordIteration({
+      displayName: 'knob.scad',
+      trigger: 'llm',
+      status: 'ok',
+      mode: '3d',
+      format: 'off',
+      backend: 'manifold',
+      depsSha256: '2'.repeat(64),
+      entryFile: 'knob.scad',
+      sourceCode: 'radius = 12;\nheight = 16;\ncylinder(h=height, r=radius);\n',
+      files: [
+        {
+          path: 'knob.scad',
+          content: 'radius = 12;\nheight = 16;\ncylinder(h=height, r=radius);\n',
+          encoding: 'utf8',
+        },
+      ],
+      description: hugeDesc,
+      dataText: SAMPLE_OFF,
+      timestamp: 2000,
+    });
+    assert.ok(v2.iteration.description);
+    assert.ok(v2.iteration.description.length <= 200);
+    assert.ok(v2.iteration.description.endsWith('…'));
+
+    // v3: omitted description -> auto-generated fallback by comparing against v2's stored sourceCode
+    const v3 = store1.recordIteration({
+      displayName: 'knob.scad',
+      trigger: 'llm',
+      status: 'ok',
+      mode: '3d',
+      format: 'off',
+      backend: 'manifold',
+      depsSha256: '3'.repeat(64),
+      entryFile: 'knob.scad',
+      sourceCode: 'radius = 15;\nheight = 16;\ncylinder(h=height, r=radius);\n',
+      files: [
+        {
+          path: 'knob.scad',
+          content: 'radius = 15;\nheight = 16;\ncylinder(h=height, r=radius);\n',
+          encoding: 'utf8',
+        },
+      ],
+      dataText: SAMPLE_OFF,
+      timestamp: 3000,
+    });
+    assert.equal(v3.iteration.description, 'Updated radius (12 → 15)');
+
+    // v4: error tick without description -> fallback error summary
+    const v4 = store1.recordIteration({
+      displayName: 'knob.scad',
+      trigger: 'llm',
+      status: 'error',
+      mode: '3d',
+      format: 'off',
+      backend: 'manifold',
+      depsSha256: '4'.repeat(64),
+      entryFile: 'knob.scad',
+      sourceCode: 'radius = 15;\ncylinder(h=16',
+      files: [{ path: 'knob.scad', content: 'radius = 15;\ncylinder(h=16', encoding: 'utf8' }],
+      errorSummary: 'Parser error in knob.scad line 2',
+      timestamp: 4000,
+    });
+    assert.equal(v4.iteration.description, 'Render error: Parser error in knob.scad line 2');
+
+    // Cold reload preserves all descriptions in manifest & bundles
+    const store2 = new IterationStore({ rootDir });
+    const reloaded = store2.listIterations(v1.modelKey);
+    assert.equal(reloaded.length, 4);
+    assert.equal(reloaded[0].description, 'Base knurled knob with 12 mm radius');
+    assert.equal(reloaded[1].description, v2.iteration.description);
+    assert.equal(reloaded[2].description, 'Updated radius (12 → 15)');
+    assert.equal(reloaded[3].description, 'Render error: Parser error in knob.scad line 2');
+
+    const loadedV3 = store2.getIteration(v1.modelKey, v3.iteration.id);
+    assert.ok(loadedV3);
+    assert.equal(loadedV3.summary.description, 'Updated radius (12 → 15)');
+
+    // Legacy manifest (v1.4.0 without description field) loads cleanly and allows dedup backfill
+    const legacyRec = store1.recordIteration({
+      displayName: 'legacy.scad',
+      trigger: 'llm',
+      status: 'ok',
+      mode: '3d',
+      format: 'off',
+      backend: 'manifold',
+      depsSha256: '9'.repeat(64),
+      entryFile: 'legacy.scad',
+      sourceCode: 'cube(10);\n',
+      files: [{ path: 'legacy.scad', content: 'cube(10);\n', encoding: 'utf8' }],
+      dataText: SAMPLE_OFF,
+      timestamp: 500,
+    });
+    const legacyManifestPath = join(rootDir, legacyRec.modelKey, 'manifest.json');
+    const rawLegacyManifest = JSON.parse(readFileSync(legacyManifestPath, 'utf8')) as {
+      iterations: Array<Record<string, unknown>>;
+    };
+    delete rawLegacyManifest.iterations[0].description;
+    writeFileSync(legacyManifestPath, JSON.stringify(rawLegacyManifest), 'utf8');
+
+    const store3 = new IterationStore({ rootDir });
+    const legacyList = store3.listIterations(legacyRec.modelKey);
+    assert.equal(legacyList.length, 1);
+    assert.equal(legacyList[0].description, undefined);
+
+    // Consecutive dedup with an explicit description backfills the legacy description-less entry without adding v2
+    const backfilled = store3.recordIteration({
+      displayName: 'legacy.scad',
+      trigger: 'llm',
+      status: 'ok',
+      mode: '3d',
+      format: 'off',
+      backend: 'manifold',
+      depsSha256: '9'.repeat(64),
+      entryFile: 'legacy.scad',
+      sourceCode: 'cube(10);\n',
+      files: [{ path: 'legacy.scad', content: 'cube(10);\n', encoding: 'utf8' }],
+      description: 'Backfilled legacy description',
+      dataText: SAMPLE_OFF,
+      timestamp: 600,
+    });
+    assert.equal(backfilled.deduplicated, true);
+    assert.equal(backfilled.iterations.length, 1);
+    assert.equal(backfilled.iteration.description, 'Backfilled legacy description');
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});

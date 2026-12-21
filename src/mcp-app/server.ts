@@ -27,7 +27,9 @@ import {
 } from '../shared/geometryDiff.ts';
 import {
   STANDALONE_MAX_ITERATIONS,
+  generateFallbackIterationDescription,
   isDiffableIteration,
+  normalizeIterationDescription,
   selectStandaloneTimelineEntries,
 } from '../shared/iterationHistory.ts';
 import { parseOffMesh, type ParsedMesh } from '../shared/offParser.ts';
@@ -604,6 +606,9 @@ function serverResolveGitHeadSummary(
     overrides: {},
   });
 
+  const headDescription =
+    normalizeIterationDescription(gitRes.commitSubject) ?? `Git ${gitRes.ref === 'HEAD' ? 'HEAD' : gitRes.ref} baseline`;
+
   return {
     summary: {
       id: 'git_head',
@@ -615,6 +620,7 @@ function serverResolveGitHeadSummary(
       mode: defaultMode,
       depsSha256: headDepsSha256,
       displayName,
+      description: headDescription,
       hasCachedMesh: false,
     },
     sourceCode: gitRes.content,
@@ -996,6 +1002,7 @@ async function evaluateScad(params: {
   writeHtmlPreview?: boolean;
   outputHtmlPath?: string;
   recordTrigger?: 'llm' | 'manual' | 'customizer_save';
+  changeDescription?: string;
   requestKey?: string;
   supersedeKey?: string;
   timeoutMs?: number;
@@ -1146,6 +1153,7 @@ async function evaluateScad(params: {
             parameters,
             logs: result.logs,
             errorSummary: errText,
+            ...(params.changeDescription ? { description: params.changeDescription } : {}),
           });
           recordedErrorId = rec.iteration.id;
           errorTimeline = serverBuildTimelineMetadata({
@@ -1214,6 +1222,9 @@ async function evaluateScad(params: {
     let timeline: TimelineMetadata | undefined;
     let activeIterationId: string | undefined;
     let recordedModelKey: string | undefined;
+    let activeDescription: string | undefined = normalizeIterationDescription(
+      params.changeDescription
+    );
 
     if (
       shouldRecord &&
@@ -1239,10 +1250,12 @@ async function evaluateScad(params: {
           logs: result.logs,
           triangleCount,
           bounds,
+          ...(params.changeDescription ? { description: params.changeDescription } : {}),
           dataText: fullDataText,
         });
         recordedModelKey = rec.modelKey;
         activeIterationId = rec.iteration.id;
+        activeDescription = rec.iteration.description ?? activeDescription;
         timeline = serverBuildTimelineMetadata({
           modelKey: rec.modelKey,
           isInline: rec.isInline,
@@ -1286,6 +1299,7 @@ async function evaluateScad(params: {
       projectId,
       ...(recordedModelKey ? { modelKey: recordedModelKey } : {}),
       ...(activeIterationId ? { iterationId: activeIterationId } : {}),
+      ...(activeDescription ? { description: activeDescription } : {}),
       parameters,
       overrides,
       bounds,
@@ -1422,7 +1436,7 @@ function writeStandalonePreviewHtml(
 function readFileAtGitRefNode(
   absFilePath: string,
   ref = 'HEAD'
-): { ok: true; content: string; ref: string } | { ok: false; reason: string } {
+): { ok: true; content: string; ref: string; commitSubject?: string } | { ok: false; reason: string } {
   const safeRef = ref.trim() || 'HEAD';
   if (!isValidGitRef(safeRef)) {
     return { ok: false, reason: `Invalid Git ref: "${safeRef}"` };
@@ -1454,7 +1468,18 @@ function readFileAtGitRefNode(
       maxBuffer: 10 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    return { ok: true, content, ref: safeRef };
+    let commitSubject: string | undefined;
+    try {
+      const subj = execFileSync('git', ['log', '-1', '--format=%s', safeRef], {
+        cwd: repoRoot,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+      commitSubject = normalizeIterationDescription(subj);
+    } catch {
+      // Optional commit subject metadata
+    }
+    return { ok: true, content, ref: safeRef, ...(commitSubject ? { commitSubject } : {}) };
   } catch {
     return {
       ok: false,
@@ -1499,7 +1524,9 @@ async function serverExecuteDiffComputation(params: {
   csgCacheHit: boolean;
 }> {
   if (params.mode === '3d') {
+    await new Promise<void>((resolveTick) => setImmediate(resolveTick));
     const currentMesh = parseOffMesh(params.afterText);
+    await new Promise<void>((resolveTick) => setImmediate(resolveTick));
     const headMesh = parseOffMesh(params.beforeText);
 
     if (params.requestedMode === 'overlay') {
@@ -1530,6 +1557,8 @@ async function serverExecuteDiffComputation(params: {
         supersedeKey: params.supersedeKey,
         requestKey: params.requestKey,
         rpcRequestId: params.rpcRequestId,
+        parsedA: headMesh,
+        parsedB: currentMesh,
       }
     );
 
@@ -1774,6 +1803,7 @@ async function evaluateScadDiff(params: {
   let projectId: string | undefined = params.projectId;
   let absEntry: string | undefined;
   let headRef = requestedRef;
+  let headDescription: string | undefined;
 
   try {
     const resolvedFilePath =
@@ -1810,11 +1840,13 @@ async function evaluateScadDiff(params: {
       }
       headRef = gitRes.ref;
       headSource = gitRes.content;
+      headDescription = gitRes.commitSubject ?? `Git ${gitRes.ref} baseline`;
       headFiles = bundle.files.map((f) =>
         f.path === entryFile ? { ...f, content: headSource, encoding: 'utf8' as const } : f
       );
     } else if (typeof params.beforeCode === 'string' && typeof params.afterCode === 'string') {
       headRef = params.ref?.trim() || 'Before';
+      headDescription = headRef === 'Before' ? 'Before snippet' : `${headRef} baseline`;
       currentSource = params.afterCode;
       headSource = params.beforeCode;
       currentFiles = [{ path: entryFile, content: currentSource, encoding: 'utf8' }];
@@ -2009,6 +2041,7 @@ async function evaluateScadDiff(params: {
     // Attach read-only timeline metadata if this model already has recorded iterations
     const modelIdentity = computeModelKey({ filePath: absEntry, displayName });
     let readOnlyTimeline: TimelineMetadata | undefined;
+    let toDescription: string | undefined;
     try {
       const existingIters = getIterationStore().listIterations(modelIdentity.modelKey);
       if (existingIters.length > 0) {
@@ -2020,9 +2053,30 @@ async function evaluateScadDiff(params: {
           activeIterationId: existingIters[existingIters.length - 1].id,
           recordedIterations: existingIters,
         });
+        for (let i = existingIters.length - 1; i >= 0; i--) {
+          if (existingIters[i].depsSha256 === currentRender.depsSha256 && existingIters[i].description) {
+            toDescription = existingIters[i].description;
+            break;
+          }
+        }
       }
     } catch {
       // Ignore read-only timeline lookup errors
+    }
+
+    if (!toDescription) {
+      toDescription =
+        currentSource === headSource && Object.keys(overrides).length === 0
+          ? 'No source changes from baseline'
+          : generateFallbackIterationDescription({
+              trigger: 'llm',
+              status: 'ok',
+              displayName,
+              currentSourceCode: currentSource,
+              previousSourceCode: headSource,
+              overrides,
+              isInitial: false,
+            });
     }
 
     const allCached =
@@ -2063,6 +2117,8 @@ async function evaluateScadDiff(params: {
       ok: true,
       isDiff: true,
       headRef,
+      ...(headDescription ? { fromDescription: headDescription } : {}),
+      ...(toDescription ? { toDescription } : {}),
       mode: diffMode,
       format: diffFormat,
       computationMode: diffComp.computationMode,
@@ -2179,6 +2235,7 @@ interface ResolvedDiffOperand {
   iterationId: string;
   index: number;
   label: string;
+  description?: string;
   mode: '3d' | '2d';
   format: 'off' | 'svg';
   displayName: string;
@@ -2245,6 +2302,7 @@ async function serverLoadIterationOperand(params: {
 
     const parameters = parseCustomizerParameters(gitRes.content);
     const label = gitRes.ref === 'HEAD' ? 'HEAD' : gitRes.ref;
+    const headDescription = gitRes.commitSubject ?? `Git ${label} baseline`;
 
     if (!rendered.result.ok || !rendered.result.data) {
       const errText =
@@ -2261,6 +2319,7 @@ async function serverLoadIterationOperand(params: {
         iterationId: 'git_head',
         index: 0,
         label,
+        description: headDescription,
         mode: rendered.mode,
         format: rendered.format,
         displayName: entryFile,
@@ -2291,6 +2350,7 @@ async function serverLoadIterationOperand(params: {
       iterationId: 'git_head',
       index: 0,
       label,
+      description: headDescription,
       mode: rendered.mode,
       format: rendered.format,
       displayName: entryFile,
@@ -2323,6 +2383,7 @@ async function serverLoadIterationOperand(params: {
       iterationId: loaded.summary.id,
       index: loaded.summary.index,
       label: loaded.summary.label,
+      description: loaded.summary.description,
       mode: loaded.summary.mode,
       format: loaded.format,
       displayName: loaded.summary.displayName,
@@ -2345,6 +2406,7 @@ async function serverLoadIterationOperand(params: {
       iterationId: loaded.summary.id,
       index: loaded.summary.index,
       label: loaded.summary.label,
+      description: loaded.summary.description,
       mode: loaded.summary.mode,
       format: loaded.format,
       displayName: loaded.summary.displayName,
@@ -2392,6 +2454,7 @@ async function serverLoadIterationOperand(params: {
       iterationId: loaded.summary.id,
       index: loaded.summary.index,
       label: loaded.summary.label,
+      description: loaded.summary.description,
       mode: rendered.mode,
       format: rendered.format,
       displayName: loaded.summary.displayName,
@@ -2430,6 +2493,7 @@ async function serverLoadIterationOperand(params: {
     iterationId: loaded.summary.id,
     index: loaded.summary.index,
     label: loaded.summary.label,
+    description: loaded.summary.description,
     mode: rendered.mode,
     format: rendered.format,
     displayName: loaded.summary.displayName,
@@ -2468,6 +2532,12 @@ const TOOLS = [
         displayName: {
           type: 'string',
           description: 'Optional display title for inline snippets.',
+        },
+        changeDescription: {
+          type: 'string',
+          maxLength: 200,
+          description:
+            'Brief summary (200 chars max) of what changed in this revision; displayed in the Design History & Diff panel. If omitted, a compact fallback summary is auto-generated.',
         },
         backend: {
           type: 'string',
@@ -2646,6 +2716,12 @@ const TOOLS = [
         code: { type: 'string' },
         projectId: { type: 'string' },
         displayName: { type: 'string' },
+        changeDescription: {
+          type: 'string',
+          maxLength: 200,
+          description:
+            'Optional brief summary (200 chars max) of this revision when recordTrigger is set.',
+        },
         backend: { type: 'string', enum: ['manifold', 'cgal'] },
         overrides: { type: 'object' },
         exportFormat: { type: 'string', enum: ['off', 'stl', '3mf', 'svg'] },
@@ -3014,6 +3090,7 @@ async function handleRenderScadAction(
               iterationId: loaded.iterationId,
               index: loaded.index,
               label: loaded.label,
+              ...(loaded.description ? { description: loaded.description } : {}),
               status: 'error',
               mode: loaded.mode,
               format: loaded.format,
@@ -3062,6 +3139,7 @@ async function handleRenderScadAction(
             iterationId: loaded.iterationId,
             index: loaded.index,
             label: loaded.label,
+            ...(loaded.description ? { description: loaded.description } : {}),
             status: 'ok',
             mode: loaded.mode,
             format: loaded.format,
@@ -3285,6 +3363,8 @@ async function handleRenderScadAction(
         toIterationId,
         fromLabel: fromOp.label,
         toLabel: toOp.label,
+        ...(fromOp.description ? { fromDescription: fromOp.description } : {}),
+        ...(toOp.description ? { toDescription: toOp.description } : {}),
         parameters: toOp.parameters,
         overrides: toOp.overrides,
         ...(diffComp.diffStats ? { bounds: diffComp.diffStats.combinedBounds } : {}),
@@ -3868,6 +3948,13 @@ async function handleRequest(req: JsonRpcRequest): Promise<void> {
               : args.recordTrigger === 'manual' || args.recordTrigger === 'customizer_save'
                 ? args.recordTrigger
                 : undefined;
+          const changeDescription = normalizeIterationDescription(
+            typeof args.changeDescription === 'string'
+              ? args.changeDescription
+              : typeof args.description === 'string'
+                ? args.description
+                : undefined
+          );
 
           const evalResult = await evaluateScad({
             code: typeof args.code === 'string' ? args.code : undefined,
@@ -3881,6 +3968,7 @@ async function handleRequest(req: JsonRpcRequest): Promise<void> {
                 ? args.projectId
                 : undefined,
             displayName: typeof args.displayName === 'string' ? args.displayName : undefined,
+            changeDescription,
             backend: args.backend === 'cgal' ? 'cgal' : 'manifold',
             overrides: sanitizeOverrides(args.overrides),
             exportFormat:
