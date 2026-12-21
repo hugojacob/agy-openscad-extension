@@ -29,8 +29,11 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.ts && node --test --test-concurrency=2 test/e2e/*.test.ts"
   },
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "devDependencies": {
-    "@types/node": "^22.0.0",
+    "@types/node": "^26.0.0",
     "esbuild": "^0.24.0",
     "typescript": "^5.7.0"
   }

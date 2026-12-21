@@ -70,8 +70,8 @@ agy-openscad-extension/
 │       └── viewerTheme.ts           # 13-token Light/Dark host theme bridge, edge contrast & 3-channel Fresnel math
 ├── scripts/
 │   ├── fetch-wasm.mjs               # Downloads & extracts OpenSCAD WASM into dist/wasm/
-│   └── build-plugin.mjs             # Bundles mcp-server.mjs, wasm-worker.mjs & viewer.html (esbuild or Node 22 fallback)
-├── test/                            # Node 22 native test runner (node --test test/*.test.ts test/e2e/*.test.ts)
+│   └── build-plugin.mjs             # Bundles mcp-server.mjs, wasm-worker.mjs & viewer.html (esbuild or Node strip fallback)
+├── test/                            # Node 26 LTS native test runner (node --test test/*.test.ts && node --test --test-concurrency=2 test/e2e/*.test.ts)
 │   ├── geometryDiff.test.ts
 │   ├── iterationHistory.test.ts     # Smart-follow, dedup, unified .scad diffs & <=10 standalone slice tests
 │   ├── iterationStore.test.ts       # Disk persistence, 50/model cap, 100 MiB FIFO eviction, pins & containment tests
@@ -90,13 +90,13 @@ agy-openscad-extension/
 │       ├── tier3Pairwise.test.ts
 │       └── tier4Scenarios.test.ts
 └── .github/workflows/
-    ├── ci.yml                       # PR/push CI: typecheck, fetch-wasm, build:plugin, test, artifact
-    └── publish.yaml                 # Tag release pipeline: builds & attaches plugin .tar.gz
+    ├── ci.yml                       # PR/push CI: Node 26 LTS, typecheck, fetch-wasm, build:plugin, test, artifact
+    └── publish.yaml                 # Tag release pipeline: Node 26 LTS, builds & attaches plugin .tar.gz
 ```
 
 ### Strict Module-Boundary Invariants
 1. **`src/shared/` MUST remain browser + Node isomorphic**: Never import `node:*` built-ins in `src/shared/`. Node-only helpers belong under `src/mcp-app/`.
-2. **Offline Bundler Compatibility (`scripts/build-plugin.mjs`)**: When `esbuild` is unavailable (e.g., offline dev environments), `build-plugin.mjs` falls back to Node 22's built-in `module.stripTypeScriptTypes` concatenation (`bundleOffline()`) with automatic `node:*` named-import merging (`mergeNodeImports()`). Still keep top-level helper/const names unique across modules to avoid lexical redeclaration collisions when concatenated.
+2. **Offline Bundler Compatibility (`scripts/build-plugin.mjs`)**: When `esbuild` is unavailable (e.g., offline dev environments), `build-plugin.mjs` falls back to Node's built-in `module.stripTypeScriptTypes` (`mode: 'strip'`, Node 22–26 compatible) concatenation (`bundleOffline()`) with automatic `node:*` named-import merging (`mergeNodeImports()`). Keep TypeScript syntax erasable (no `enum`, `namespace`, or parameter properties) and top-level helper/const names unique across modules to avoid lexical redeclaration collisions when concatenated.
 3. **Keep `src/webview/{renderer3d.ts,viewer2d.ts,styles.css}` paths stable**: `src/mcp-app/viewer.ts` and `scripts/build-plugin.mjs` import/inline them directly. Preserve the `--vscode-*` CSS custom property hooks in `styles.css` because `viewer.ts`'s `applyHostContext()` maps Antigravity's `hostContext` theme tokens onto them.
 
 ---
