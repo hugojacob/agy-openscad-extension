@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hugo Drumond Jacob
+// SPDX-License-Identifier: MIT
+// Licensed under the MIT License. See LICENSE for details.
+
 import type { ParsedMesh } from './offParser.ts';
 import type { BoundingBox, DiffDisplayMode } from './protocol.ts';
 

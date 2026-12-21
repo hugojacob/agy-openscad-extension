@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hugo Drumond Jacob
+// SPDX-License-Identifier: MIT
+// Licensed under the MIT License. See LICENSE for details.
+
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';

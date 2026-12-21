@@ -1,4 +1,8 @@
 #!/usr/bin/env node
+// Copyright (c) 2026 Hugo Drumond Jacob
+// SPDX-License-Identifier: MIT
+// Licensed under the MIT License. See LICENSE for details.
+
 import {
   chmodSync,
   copyFileSync,
@@ -14,6 +18,11 @@ const ROOT = resolve(import.meta.dirname, '..');
 const PLUGIN_DIR = join(ROOT, 'antigravity-plugin');
 const SCRIPTS_DIR = join(PLUGIN_DIR, 'scripts');
 const WASM_DST = join(PLUGIN_DIR, 'wasm');
+const JS_LICENSE_BANNER = [
+  '// Copyright (c) 2026 Hugo Drumond Jacob',
+  '// SPDX-License-Identifier: MIT',
+  '// Licensed under the MIT License. See LICENSE for details.',
+].join('\n');
 
 mkdirSync(SCRIPTS_DIR, { recursive: true });
 
@@ -125,9 +134,9 @@ function bundleOffline(entryPath, format, keepNodeBuiltins = false, addShebang =
   }
 
   if (format === 'iife') {
-    return `(() => {\n"use strict";\n${chunks.join('\n\n')}\n})();\n`;
+    return `${JS_LICENSE_BANNER}\n(() => {\n"use strict";\n${chunks.join('\n\n')}\n})();\n`;
   }
-  return `${addShebang ? '#!/usr/bin/env node\n' : ''}${chunks.join('\n\n')}\n`;
+  return `${addShebang ? '#!/usr/bin/env node\n' : ''}${JS_LICENSE_BANNER}\n${chunks.join('\n\n')}\n`;
 }
 
 async function buildBundles() {
@@ -148,7 +157,7 @@ async function buildBundles() {
       format: 'esm',
       platform: 'node',
       target: 'node22',
-      banner: { js: '#!/usr/bin/env node' },
+      banner: { js: `#!/usr/bin/env node\n${JS_LICENSE_BANNER}` },
     });
     await esbuild.build({
       entryPoints: [join(ROOT, 'src/mcp-app/wasmWorker.ts')],
@@ -157,6 +166,7 @@ async function buildBundles() {
       format: 'esm',
       platform: 'node',
       target: 'node22',
+      banner: { js: JS_LICENSE_BANNER },
     });
     const viewerResult = await esbuild.build({
       entryPoints: [join(ROOT, 'src/mcp-app/viewer.ts')],
@@ -166,6 +176,7 @@ async function buildBundles() {
       platform: 'browser',
       target: 'es2022',
       minify: process.argv.includes('--minify'),
+      banner: { js: JS_LICENSE_BANNER },
     });
     viewerJs = viewerResult.outputFiles[0].text;
   } else {
@@ -180,6 +191,10 @@ async function buildBundles() {
   chmodSync(join(SCRIPTS_DIR, 'mcp-server.mjs'), 0o755);
 
   const launcherSh = `#!/bin/sh
+# Copyright (c) 2026 Hugo Drumond Jacob
+# SPDX-License-Identifier: MIT
+# Licensed under the MIT License. See LICENSE for details.
+
 set -eu
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 
@@ -225,6 +240,11 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
   const safeViewerJs = viewerJs.replace(/<\/script>/gi, '<\\/script>');
 
   const viewerHtml = `<!DOCTYPE html>
+<!--
+  Copyright (c) 2026 Hugo Drumond Jacob
+  SPDX-License-Identifier: MIT
+  Licensed under the MIT License. See LICENSE for details.
+-->
 <html lang="en">
 <head>
   <meta charset="UTF-8" />

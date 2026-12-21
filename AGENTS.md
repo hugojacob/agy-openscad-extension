@@ -1,3 +1,9 @@
+<!--
+  Copyright (c) 2026 Hugo Drumond Jacob
+  SPDX-License-Identifier: MIT
+  Licensed under the MIT License. See LICENSE for details.
+-->
+
 # AGENTS.md — OpenSCAD 3D Preview Plugin for Google Antigravity
 
 This document is the architectural and operational reference for AI coding agents and maintainers working on `hugojacob/agy-openscad-extension` (the **OpenSCAD 3D Preview** Google Antigravity Plugin + MCP App, plugin ID `openscad-preview`).
@@ -18,9 +24,11 @@ This document is the architectural and operational reference for AI coding agent
 ```text
 agy-openscad-extension/
 ├── AGENTS.md                        # This file — architecture, invariants & release rules
+├── LICENSE                          # MIT License (Copyright (c) 2026 Hugo Drumond Jacob)
 ├── package.json                     # Dev scripts & devDependencies (zero runtime deps)
 ├── tsconfig.json                    # Strict TypeScript config (ES2022, bundler resolution)
 ├── antigravity-plugin/              # Distributable Antigravity plugin root
+│   ├── LICENSE                      # MIT License bundled with distributed plugin archives
 │   ├── plugin.json                  # Antigravity v1 plugin manifest (name: openscad-preview)
 │   ├── mcp_config.json              # Stdio MCP server configuration
 │   ├── README.md                    # Plugin storefront README
@@ -181,7 +189,7 @@ agy plugin install ./antigravity-plugin
   2. `npm run fetch-wasm` (downloads OpenSCAD `2026.11-RC1` WASM)
   3. Installs `fonts-dejavu-core` and runs `npm run build:plugin -- --minify`
   4. Runs `npm test` (unit + live OpenSCAD WASM integration tests)
-  5. Packages `openscad-preview-antigravity-plugin-${TAG}.tar.gz` extracting into a top-level `openscad-preview-antigravity-plugin-${TAG}/` directory (containing the built plugin files: `plugin.json`, `mcp_config.json`, `scripts/`, `wasm/`, `fonts/`, `skills/`, `assets/`, `README.md`)
+  5. Packages `openscad-preview-antigravity-plugin-${TAG}.tar.gz` extracting into a top-level `openscad-preview-antigravity-plugin-${TAG}/` directory (containing the built plugin files: `LICENSE`, `plugin.json`, `mcp_config.json`, `scripts/`, `wasm/`, `fonts/`, `skills/`, `assets/`, `README.md`)
   6. Uploads `openscad-preview-antigravity-plugin-${TAG}.tar.gz` to the GitHub Release for `${TAG}` (or creates the release if it does not yet exist).
 - **Cutting a new release**:
   1. Bump the 4 version fields above on a branch, pass CI, and merge into `master`.

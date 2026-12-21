@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hugo Drumond Jacob
+// SPDX-License-Identifier: MIT
+// Licensed under the MIT License. See LICENSE for details.
+
 export type RenderBackend = 'manifold' | 'cgal';
 export type ProjectionMode = 'perspective' | 'orthographic';
 export type ExportFormat = 'stl' | 'off' | '3mf' | 'svg' | 'png';

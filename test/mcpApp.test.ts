@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hugo Drumond Jacob
+// SPDX-License-Identifier: MIT
+// Licensed under the MIT License. See LICENSE for details.
+
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -966,6 +970,70 @@ test('mcp-server render_scad save_snapshot validates PNG magic/IHDR/1 MiB cap, w
     assert.equal(existsSync(savedPaths[21]), true, 'newest snapshot #22 should remain');
   } finally {
     rmSync(tmpPluginData, { recursive: true, force: true });
+  }
+});
+
+test('repository files, manifests, and built plugin outputs declare MIT License, SPDX identifier, and copyright holder', () => {
+  const rootLicense = readFileSync(join(ROOT, 'LICENSE'), 'utf8');
+  const pluginLicense = readFileSync(join(PLUGIN_DIR, 'LICENSE'), 'utf8');
+  assert.match(rootLicense, /^MIT License\b/);
+  assert.match(rootLicense, /Copyright \(c\) 2026 Hugo Drumond Jacob/);
+  assert.equal(pluginLicense, rootLicense);
+
+  const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as {
+    license?: string;
+    author?: string;
+  };
+  assert.equal(pkg.license, 'MIT');
+  assert.equal(pkg.author, 'Hugo Drumond Jacob');
+
+  const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'plugin.json'), 'utf8')) as {
+    license?: string;
+    author?: { name?: string };
+  };
+  assert.equal(manifest.license, 'MIT');
+  assert.equal(manifest.author?.name, 'Hugo Drumond Jacob');
+
+  const strictJsonOrLicenseFiles = new Set([
+    'LICENSE',
+    'antigravity-plugin/LICENSE',
+    'package.json',
+    'antigravity-plugin/plugin.json',
+    'antigravity-plugin/mcp_config.json',
+  ]);
+  const trackedFiles = execFileSync('git', ['ls-files'], { cwd: ROOT, encoding: 'utf8' })
+    .split('\n')
+    .map((f) => f.trim())
+    .filter((f) => f.length > 0 && !strictJsonOrLicenseFiles.has(f));
+  assert.ok(trackedFiles.length >= 30, `expected tracked files, got ${trackedFiles.length}`);
+
+  for (const relPath of trackedFiles) {
+    const content = readFileSync(join(ROOT, relPath), 'utf8');
+    assert.ok(
+      content.includes('Copyright (c) 2026 Hugo Drumond Jacob'),
+      `${relPath} missing copyright holder header`
+    );
+    assert.ok(
+      content.includes('SPDX-License-Identifier: MIT'),
+      `${relPath} missing SPDX-License-Identifier: MIT`
+    );
+  }
+
+  for (const builtRel of [
+    'scripts/mcp-server.mjs',
+    'scripts/wasm-worker.mjs',
+    'scripts/run-mcp-server.sh',
+    'scripts/viewer.html',
+  ]) {
+    const builtContent = readFileSync(join(PLUGIN_DIR, builtRel), 'utf8');
+    assert.ok(
+      builtContent.includes('Copyright (c) 2026 Hugo Drumond Jacob'),
+      `antigravity-plugin/${builtRel} missing copyright holder header`
+    );
+    assert.ok(
+      builtContent.includes('SPDX-License-Identifier: MIT'),
+      `antigravity-plugin/${builtRel} missing SPDX-License-Identifier: MIT`
+    );
   }
 });
 

@@ -1,3 +1,9 @@
+<!--
+  Copyright (c) 2026 Hugo Drumond Jacob
+  SPDX-License-Identifier: MIT
+  Licensed under the MIT License. See LICENSE for details.
+-->
+
 # OpenSCAD 3D Preview for Google Antigravity
 
 Visualize, inspect, customize, and export `.scad` models directly inside Google Antigravity (App and CLI) using OpenSCAD 2026.11 WebAssembly with the Manifold geometry backend.
@@ -21,3 +27,7 @@ agy plugin validate --strict ./antigravity-plugin
 agy plugin install ./antigravity-plugin
 agy plugin list
 ```
+
+## License
+
+Licensed under the [MIT License](LICENSE). Copyright (c) 2026 Hugo Drumond Jacob.

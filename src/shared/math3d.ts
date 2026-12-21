@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hugo Drumond Jacob
+// SPDX-License-Identifier: MIT
+// Licensed under the MIT License. See LICENSE for details.
+
 import type { BoundingBox, CameraPreset, ProjectionMode } from './protocol.ts';
 
 export type Vec3 = [number, number, number];
