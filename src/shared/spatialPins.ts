@@ -13,10 +13,11 @@ import {
   vec3Sub,
   type Vec3,
 } from './math3d.ts';
-import type { BoundingBox, ProjectionMode } from './protocol.ts';
+import type { BoundingBox, DiffChannelRole, ProjectionMode } from './protocol.ts';
 
 export const MAX_SPATIAL_PINS = 8;
 export const SNAPSHOT_MAX_WIDTH = 1280;
+export const MAX_HISTORICAL_DIFFS_CHARS = 8_000;
 
 export interface BoundsOffsets {
   fromMinX: number;
@@ -44,6 +45,18 @@ export interface SpatialPin {
   note: string;
   /** True after an incoming tool-result so user can verify geometry changes before clearing */
   priorTurn: boolean;
+  /** Optional tracked iteration ID where this pin was placed (e.g. "iter_2", "git_head") */
+  iterationId?: string;
+  /** Optional 1-based iteration sequence index (0 for Git HEAD baseline) */
+  iterationIndex?: number;
+  /** Optional human-readable iteration label (e.g. "v2", "HEAD") */
+  iterationLabel?: string;
+  /** Optional diff range label when placed in Diff view (e.g. "v3→v8", "HEAD→v5") */
+  diffRangeLabel?: string;
+  /** Optional 3-way diff channel hit when placed in Diff view */
+  diffRole?: DiffChannelRole;
+  /** Optional snapshot identifier captured alongside this pin */
+  capturedSnapshotId?: string;
 }
 
 export interface CameraPoseSummary {
@@ -83,6 +96,12 @@ export interface SpatialMeasurementVector {
   distance: number | null;
 }
 
+export interface HistoricalCodeDiffEntry {
+  iterationLabel: string;
+  targetLabel: string;
+  unifiedDiff: string;
+}
+
 export interface PinPromptContext {
   displayName: string;
   mode: '3d' | '2d';
@@ -95,6 +114,12 @@ export interface PinPromptContext {
   xrayMode?: boolean;
   snapshotPath?: string | null;
   userPrompt?: string;
+  /** Optional label of the active single iteration (e.g. "v5", "HEAD") */
+  activeIterationLabel?: string;
+  /** Optional label of the active diff range (e.g. "v3→v8", "HEAD→v5") */
+  diffRangeLabel?: string;
+  /** Optional compact unified .scad diffs (vK vs latest) appended to hidden model context */
+  historicalCodeDiffs?: HistoricalCodeDiffEntry[];
 }
 
 const CARDINAL_FACE_AXES: ReadonlyArray<{
@@ -305,6 +330,88 @@ export function computeDownscaledDimensions(
   };
 }
 
+const FORBIDDEN_PIN_ITERATION_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function sanitizePinTagText(raw: string | undefined): string {
+  if (typeof raw !== 'string') {
+    return '';
+  }
+  return raw.replace(/\s+/g, ' ').trim();
+}
+
+function normalizePinDiffRole(role: DiffChannelRole | undefined): DiffChannelRole | null {
+  if (role === 'unchanged' || role === 'added' || role === 'removed') {
+    return role;
+  }
+  return null;
+}
+
+function computeSafeDiffFence(content: string): string {
+  let maxRun = 0;
+  const runs = content.match(/`+/g);
+  if (runs) {
+    for (const run of runs) {
+      if (run.length > maxRun) {
+        maxRun = run.length;
+      }
+    }
+  }
+  return '`'.repeat(Math.max(3, maxRun + 1));
+}
+
+/**
+ * Formats a concise bracketed provenance tag for a pin (e.g. "[v2]", "[v3→v8, removed]",
+ * "[v2, added]"). Returns "" when no provenance fields are set so legacy output is unchanged.
+ * Precedence: `diffRangeLabel` supersedes `iterationLabel` as the primary scope so diff-view
+ * pins carrying both render cleanly as "[v3→v8, removed]".
+ */
+export function formatPinProvenanceTag(
+  pin: Pick<SpatialPin, 'iterationLabel' | 'diffRangeLabel' | 'diffRole'>
+): string {
+  const diffRange = sanitizePinTagText(pin.diffRangeLabel);
+  const iterLabel = sanitizePinTagText(pin.iterationLabel);
+  const role = normalizePinDiffRole(pin.diffRole);
+
+  const scope = diffRange || iterLabel;
+  const parts: string[] = [];
+  if (scope) {
+    parts.push(scope);
+  }
+  if (role) {
+    parts.push(role);
+  }
+  return parts.length > 0 ? `[${parts.join(', ')}]` : '';
+}
+
+/**
+ * Counts how many pins reference each tracked `iterationId`.
+ * Pins without an `iterationId` (or with empty/unsafe keys like "__proto__") are skipped cleanly.
+ * Returns a plain object for structural equality compatibility; callers checking counts by arbitrary
+ * keys should use `Object.hasOwn(counts, id)` to avoid matching `Object.prototype` properties.
+ */
+export function summarizePinCountsByIteration(
+  pins: readonly SpatialPin[]
+): Record<string, number> {
+  const counts = new Map<string, number>();
+  for (const pin of pins) {
+    const id = typeof pin.iterationId === 'string' ? pin.iterationId.trim() : '';
+    if (!id || FORBIDDEN_PIN_ITERATION_KEYS.has(id)) {
+      continue;
+    }
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
+  const result: Record<string, number> = {};
+  for (const [id, count] of counts.entries()) {
+    Object.defineProperty(result, id, {
+      value: count,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return result;
+}
+
 function formatVec3Mm(v: Vec3): string {
   return `[${v[0].toFixed(2)}, ${v[1].toFixed(2)}, ${v[2].toFixed(2)}]`;
 }
@@ -315,11 +422,23 @@ function formatNormalVec3(n: Vec3): string {
 
 /**
  * Formats complete spatial model context (bounds, camera pose, active Customizer overrides,
- * full P1/P2/ΔXYZ measurement vector, numbered 3D pins, and saved annotated snapshot path)
- * for direct agent dispatch (ui/message) or chat context attachment (ui/update-model-context).
+ * full P1/P2/ΔXYZ measurement vector, numbered 3D pins, saved annotated snapshot path, and
+ * optional historical .scad diffs) for agent context injection (ui/update-model-context).
  */
 export function formatSpatialPromptPayload(ctx: PinPromptContext): string {
   const lines: string[] = [`OpenSCAD Model: ${ctx.displayName} (${ctx.mode.toUpperCase()})`];
+
+  const activeDiffRange = sanitizePinTagText(ctx.diffRangeLabel);
+  const activeIterLabel = sanitizePinTagText(ctx.activeIterationLabel);
+  if (activeDiffRange) {
+    lines.push(
+      activeIterLabel && activeIterLabel !== activeDiffRange
+        ? `Active view: Diff ${activeDiffRange} (iteration ${activeIterLabel})`
+        : `Active view: Diff ${activeDiffRange}`
+    );
+  } else if (activeIterLabel) {
+    lines.push(`Active iteration: ${activeIterLabel}`);
+  }
 
   if (ctx.bounds) {
     const [sx, sy, sz] = ctx.bounds.size;
@@ -374,10 +493,24 @@ export function formatSpatialPromptPayload(ctx: PinPromptContext): string {
   if (ctx.pins.length > 0) {
     lines.push(`Spatial Pins (${ctx.pins.length}):`);
     for (const pin of ctx.pins) {
+      const provenanceTag = formatPinProvenanceTag(pin);
+      const provenancePrefix = provenanceTag ? ` ${provenanceTag}` : '';
       const priorTag = pin.priorTurn ? ' [prior turn]' : '';
       let line =
-        `- Pin #${pin.number}${priorTag}: pos=${formatVec3Mm(pin.point)} mm | ` +
+        `- Pin #${pin.number}${provenancePrefix}${priorTag}: pos=${formatVec3Mm(pin.point)} mm | ` +
         `normal=${formatNormalVec3(pin.normal)} (${pin.faceLabel})`;
+
+      const pinDiffRange = sanitizePinTagText(pin.diffRangeLabel);
+      const pinIterLabel = sanitizePinTagText(pin.iterationLabel);
+      if (pinDiffRange && pinIterLabel && pinIterLabel !== pinDiffRange) {
+        line += ` | source iteration: ${pinIterLabel}`;
+      }
+
+      const snapshotId = sanitizePinTagText(pin.capturedSnapshotId);
+      if (snapshotId) {
+        line += ` | snapshot: ${snapshotId}`;
+      }
+
       if (pin.boundsOffsets) {
         const o = pin.boundsOffsets;
         line +=
@@ -395,6 +528,116 @@ export function formatSpatialPromptPayload(ctx: PinPromptContext): string {
 
   if (ctx.snapshotPath) {
     lines.push(`Annotated Snapshot: ${ctx.snapshotPath}`);
+  }
+
+  if (ctx.historicalCodeDiffs && ctx.historicalCodeDiffs.length > 0) {
+    const validDiffs: Array<{ fromLabel: string; toLabel: string; body: string }> = [];
+    for (const entry of ctx.historicalCodeDiffs) {
+      if (typeof entry.unifiedDiff !== 'string' || entry.unifiedDiff.trim().length === 0) {
+        continue;
+      }
+      const body = entry.unifiedDiff
+        .replace(/^(?:\r\n|\r|\n)+/, '')
+        .replace(/(?:\r\n|\r|\n)+$/, '');
+      if (!body) {
+        continue;
+      }
+      validDiffs.push({
+        fromLabel: sanitizePinTagText(entry.iterationLabel) || 'previous',
+        toLabel: sanitizePinTagText(entry.targetLabel) || 'latest',
+        body,
+      });
+    }
+
+    if (validDiffs.length > 0) {
+      const sectionHeader = '## Historical Source Diffs';
+      const truncMarker = '\n... (truncated)';
+      const formatOmissionNotice = (count: number): string =>
+        `\n\n... (${count} more historical diff(s) omitted due to size budget)`;
+
+      const sectionChunks: string[] = [sectionHeader];
+      let sectionLen = sectionHeader.length;
+      let omittedCount = 0;
+
+      for (let i = 0; i < validDiffs.length; i++) {
+        const entry = validDiffs[i];
+        const remainingAfter = validDiffs.length - 1 - i;
+        const reserveAfter = remainingAfter > 0 ? formatOmissionNotice(remainingAfter).length : 0;
+        const budgetForEntry = MAX_HISTORICAL_DIFFS_CHARS - sectionLen - reserveAfter;
+        const headingLine = `### ${entry.fromLabel} → ${entry.toLabel}`;
+
+        const fullFence = computeSafeDiffFence(entry.body);
+        const fullBlock = `\n\n${headingLine}\n${fullFence}diff\n${entry.body}\n${fullFence}`;
+        if (fullBlock.length <= budgetForEntry) {
+          sectionChunks.push(fullBlock);
+          sectionLen += fullBlock.length;
+          continue;
+        }
+
+        // Entry does not fit untruncated: attempt marked truncation with recomputed safe fence
+        // Wrapper around boundedBody = "\n\n" + headingLine + "\n" + fence + "diff\n" + boundedBody + "\n" + fence
+        // Minimum fence is 3 backticks => min wrapper length = headingLine.length + 9 + 6
+        let maxBodySlice = budgetForEntry - (headingLine.length + 15 + truncMarker.length);
+        let chosenBlock: string | null = null;
+
+        while (maxBodySlice >= 1) {
+          let cut = Math.min(entry.body.length - 1, maxBodySlice);
+          if (cut < 1) {
+            break;
+          }
+          const lastNl = entry.body.lastIndexOf('\n', cut);
+          if (lastNl > Math.floor(cut * 0.5)) {
+            cut = lastNl;
+          }
+          // Avoid splitting a UTF-16 surrogate pair
+          if (cut > 0) {
+            const lastCode = entry.body.charCodeAt(cut - 1);
+            if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+              cut--;
+            }
+          }
+          if (cut < 1) {
+            break;
+          }
+          const slice = entry.body.slice(0, cut);
+          if (slice.trim().length === 0) {
+            break;
+          }
+          const candidateBody = `${slice}${truncMarker}`;
+          const candidateFence = computeSafeDiffFence(candidateBody);
+          const candidateBlock = `\n\n${headingLine}\n${candidateFence}diff\n${candidateBody}\n${candidateFence}`;
+          if (candidateBlock.length <= budgetForEntry) {
+            chosenBlock = candidateBlock;
+            break;
+          }
+          // Removing d body chars reduces block length by at most 3*d (1 body + up to 2 fence chars)
+          const excess = candidateBlock.length - budgetForEntry;
+          maxBodySlice = cut - Math.max(1, Math.ceil(excess / 3));
+        }
+
+        if (chosenBlock !== null) {
+          sectionChunks.push(chosenBlock);
+          sectionLen += chosenBlock.length;
+          omittedCount = remainingAfter;
+          break;
+        }
+
+        // Remaining budget cannot hold wrapper + meaningful content + truncation marker: omit cleanly
+        omittedCount = validDiffs.length - i;
+        break;
+      }
+
+      if (omittedCount > 0) {
+        const notice = formatOmissionNotice(omittedCount);
+        if (sectionLen + notice.length <= MAX_HISTORICAL_DIFFS_CHARS) {
+          sectionChunks.push(notice);
+          sectionLen += notice.length;
+        }
+      }
+
+      lines.push('');
+      lines.push(sectionChunks.join(''));
+    }
   }
 
   if (ctx.userPrompt && ctx.userPrompt.trim()) {
@@ -520,7 +763,9 @@ export function formatUserVisiblePinMessage(ctx: UserVisiblePinMessageContext): 
   if (ctx.pins.length > 0) {
     for (const pin of ctx.pins) {
       const note = pin.note.trim();
-      lines.push(note ? `#${pin.number}: ${note}` : `#${pin.number} (${pin.faceLabel})`);
+      const provenanceTag = formatPinProvenanceTag(pin);
+      const prefix = provenanceTag ? `#${pin.number} ${provenanceTag}` : `#${pin.number}`;
+      lines.push(note ? `${prefix}: ${note}` : `${prefix} (${pin.faceLabel})`);
     }
   } else if (ctx.measurement?.p1 && ctx.measurement?.p2 && ctx.measurement.distance !== null) {
     lines.push(`${ctx.displayName} — Measured ${ctx.measurement.distance.toFixed(2)} mm`);

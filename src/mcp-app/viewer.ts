@@ -4,29 +4,49 @@
 
 import {
   computeDiffStats,
+  computeThreeWayDiffStats,
   formatDiffHudStats,
+  formatThreeWayDiffHudStats,
   type DiffStats,
+  type ThreeWayDiffStats,
 } from '../shared/geometryDiff.ts';
-import { parseOffMesh } from '../shared/offParser.ts';
+import {
+  canDiffIterationPair,
+  DEFAULT_DIFF_LAYER_VISIBILITY,
+  findPreviousDiffableIteration,
+  isDiffableIteration,
+  resolveNextTimelineSelection,
+  STANDALONE_MAX_ITERATIONS,
+  type TimelineSelection,
+} from '../shared/iterationHistory.ts';
+import { parseOffMesh, type ParsedMesh } from '../shared/offParser.ts';
 import { applyCustomizerValuesToSource } from '../shared/openscadParser.ts';
 import type {
   BoundingBox,
   CameraPreset,
   CustomizerParameter,
+  DiffComputationMode,
   DiffDisplayMode,
+  DiffLayerVisibility,
   ExportFormat,
+  IterationSummary,
   LogEntry,
+  StandaloneTimelineEntry,
+  TimelineMetadata,
 } from '../shared/protocol.ts';
 import {
   classifyCardinalFace,
   computeBoundsOffsets,
   computeCalloutLeaderGeometry,
   computeIdlePinTagOffset,
+  formatPinProvenanceTag,
   formatSpatialPromptPayload,
   formatUserVisiblePinMessage,
   MAX_SPATIAL_PINS,
   projectWorldToScreen,
   SNAPSHOT_MAX_WIDTH,
+  summarizePinCountsByIteration,
+  type HistoricalCodeDiffEntry,
   type SpatialPin,
   type VisiblePinCallout,
 } from '../shared/spatialPins.ts';
@@ -58,25 +78,46 @@ interface RenderPayload {
   depsSha256?: string;
   headRef?: string;
   error?: string;
+  status?: 'ok' | 'error';
+  errorSummary?: string;
   mode?: '3d' | '2d';
   format?: 'off' | 'svg' | 'stl' | '3mf';
+  computationMode?: DiffComputationMode;
+  fallbackReason?: string;
   displayName?: string;
   sourceCode?: string;
   projectId?: string;
+  modelKey?: string;
+  iterationId?: string;
+  fromIterationId?: string;
+  toIterationId?: string;
+  fromLabel?: string;
+  toLabel?: string;
   parameters?: CustomizerParameter[];
   overrides?: Record<string, number | boolean | string | number[]>;
   bounds?: BoundingBox;
   triangleCount?: number;
-  diffStats?: DiffStats;
+  diffStats?: ThreeWayDiffStats | DiffStats;
   logs?: LogEntry[];
   durationMs?: number;
   dataText?: string;
   headDataText?: string;
+  unchangedDataText?: string;
+  addedDataText?: string;
+  removedDataText?: string;
   dataBase64?: string;
   meshDeferred?: boolean;
   deferredMeshId?: string;
   headMeshDeferred?: boolean;
   deferredHeadMeshId?: string;
+  unchangedMeshDeferred?: boolean;
+  deferredUnchangedMeshId?: string;
+  addedMeshDeferred?: boolean;
+  deferredAddedMeshId?: string;
+  removedMeshDeferred?: boolean;
+  deferredRemovedMeshId?: string;
+  timeline?: TimelineMetadata;
+  standaloneTimeline?: StandaloneTimelineEntry[];
 }
 
 // Lightweight MCP Apps (io.modelcontextprotocol/ui) postMessage JSON-RPC 2.0 client
@@ -169,9 +210,29 @@ const btnCustomizer = document.getElementById('btn-customizer') as HTMLButtonEle
 const btnConsole = document.getElementById('btn-console') as HTMLButtonElement;
 const consoleBadge = document.getElementById('console-badge') as HTMLSpanElement;
 const customizerDrawer = document.getElementById('customizer-drawer') as HTMLElement;
+const customizerReadonlyBanner = document.getElementById(
+  'customizer-readonly-banner'
+) as HTMLDivElement | null;
 const customizerBody = document.getElementById('customizer-body') as HTMLDivElement;
 const btnCustomizerReset = document.getElementById('btn-customizer-reset') as HTMLButtonElement;
 const btnCustomizerSave = document.getElementById('btn-customizer-save') as HTMLButtonElement;
+const timelineBar = document.getElementById('timeline-bar') as HTMLElement | null;
+const timelineRangeBadge = document.getElementById('timeline-range-badge') as HTMLSpanElement | null;
+const timelineFollowPill = document.getElementById('timeline-follow-pill') as HTMLButtonElement | null;
+const btnTimelineDiffPrev = document.getElementById(
+  'btn-timeline-diff-prev'
+) as HTMLButtonElement | null;
+const timelineLayerChips = document.getElementById('timeline-layer-chips') as HTMLDivElement | null;
+const btnTimelineRestore = document.getElementById(
+  'btn-timeline-restore'
+) as HTMLButtonElement | null;
+const btnTimelineClear = document.getElementById('btn-timeline-clear') as HTMLButtonElement | null;
+const timelineTrackScroll = document.getElementById('timeline-track-scroll') as HTMLDivElement | null;
+const timelineTrack = document.getElementById('timeline-track') as HTMLDivElement | null;
+const timelineTicksEl = document.getElementById('timeline-ticks') as HTMLDivElement | null;
+const timelineRangeBar = document.getElementById('timeline-range-bar') as HTMLDivElement | null;
+const timelineThumbFrom = document.getElementById('timeline-thumb-from') as HTMLButtonElement | null;
+const timelineThumbTo = document.getElementById('timeline-thumb-to') as HTMLButtonElement | null;
 const consoleDrawer = document.getElementById('console-drawer') as HTMLElement;
 const consoleBody = document.getElementById('console-body') as HTMLDivElement;
 const btnConsoleClear = document.getElementById('btn-console-clear') as HTMLButtonElement;
@@ -192,12 +253,16 @@ let currentSourceCode = '';
 let currentDisplayName = 'model.scad';
 let currentFileUri: string | null = null;
 let currentProjectId: string | null = null;
+let currentModelKey: string | null = null;
 let currentBounds: BoundingBox | null = null;
 let currentTriangleCount = 0;
 let lastModelIdentity = '';
-let activeDiffStats: DiffStats | null = null;
+let activeDiffStats: ThreeWayDiffStats | DiffStats | null = null;
 let activeDiffRef = 'HEAD';
+let activeDiffRangeLabel: string | null = null;
 let activeDiffMode: DiffDisplayMode = 'overlay';
+let activeDiffComputationMode: DiffComputationMode = 'overlay';
+let diffLayerVisibility: DiffLayerVisibility = { ...DEFAULT_DIFF_LAYER_VISIBILITY };
 let isStandaloneMode = false;
 let isGlobalHostView = false;
 let currentMeasurement: MeasurementState = { p1: null, p2: null, distance: null };
@@ -221,9 +286,25 @@ let isPinRaycastFresh = false;
 let pinRaycastTimer: ReturnType<typeof setTimeout> | undefined;
 let pinLimitNotice: string | null = null;
 let pinLimitTimer: ReturnType<typeof setTimeout> | undefined;
+let pinsSaveTimer: ReturnType<typeof setTimeout> | undefined;
 let customizerOverrides: Record<string, number | boolean | string | number[]> = {};
 let customizerSchemaKey = '';
 let customizerDebounce: ReturnType<typeof setTimeout> | undefined;
+
+// Iteration timeline & progressive drag state
+let timelineIterations: IterationSummary[] = [];
+let timelineSelection: TimelineSelection | null = null;
+let timelineHasGitHead = false;
+let timelineIsInline = false;
+let pendingNewIterationId: string | null = null;
+let activeIterationId: string | null = null;
+let latestRecordedDepsSha256: string | null = null;
+let restoreDriftPendingIterId: string | null = null;
+let timelineDraggingThumb: 'from' | 'to' | null = null;
+let timelineDragSelection: TimelineSelection | null = null;
+const standaloneTimelineMap = new Map<string, StandaloneTimelineEntry>();
+const viewerMeshCache = new Map<string, { mode: '3d' | '2d'; dataText: string }>();
+const VIEWER_MESH_CACHE_LIMIT = 24;
 
 const renderer3d = new Renderer3D(canvas3d, handleMeasurementUpdate);
 const viewer2d = new Viewer2D(viewer2dEl);
@@ -452,6 +533,70 @@ function positionPinPopover(): { left: number; top: number; width: number; heigh
   return { left: roundedLeft, top: roundedTop, width: popW, height: popH };
 }
 
+function getActiveIterationSummary(): IterationSummary | null {
+  if (!activeIterationId) return null;
+  return timelineIterations.find((it) => it.id === activeIterationId) ?? null;
+}
+
+function getLatestTimelineIteration(): IterationSummary | null {
+  return timelineIterations.length > 0 ? timelineIterations[timelineIterations.length - 1] : null;
+}
+
+function isViewingHistoricalIteration(): boolean {
+  if (timelineIterations.length === 0 || !timelineSelection) {
+    return false;
+  }
+  const latest = getLatestTimelineIteration();
+  if (!latest) return false;
+  return timelineSelection.fromId !== timelineSelection.toId || timelineSelection.toId !== latest.id;
+}
+
+function isPinVisibleInCurrentView(pin: SpatialPin): boolean {
+  if (timelineIterations.length === 0 || !timelineSelection) {
+    return true;
+  }
+  if (activeDiffRangeLabel) {
+    if (pin.diffRangeLabel === activeDiffRangeLabel) {
+      return true;
+    }
+    return (
+      !pin.iterationId ||
+      pin.iterationId === timelineSelection.toId ||
+      pin.iterationId === timelineSelection.fromId
+    );
+  }
+  if (!pin.iterationId) {
+    return true;
+  }
+  return pin.iterationId === timelineSelection.toId;
+}
+
+function getVisibleViewPins(): SpatialPin[] {
+  return spatialPins.filter((p) => isPinVisibleInCurrentView(p));
+}
+
+function schedulePersistPins(): void {
+  if (isStandaloneMode || !currentModelKey) return;
+  if (pinsSaveTimer) {
+    clearTimeout(pinsSaveTimer);
+  }
+  const modelKeyToSave = currentModelKey;
+  const snapshot = spatialPins.map((p) => ({ ...p }));
+  pinsSaveTimer = setTimeout(() => {
+    pinsSaveTimer = undefined;
+    void rpcRequest('tools/call', {
+      name: 'render_scad',
+      arguments: {
+        action: 'save_pins',
+        modelKey: modelKeyToSave,
+        pins: snapshot,
+      },
+    }).catch(() => {
+      // Non-fatal if host/server cannot persist pins right now
+    });
+  }, 220);
+}
+
 function openPinPopover(uid: string): void {
   const pin = spatialPins.find((p) => p.uid === uid);
   if (!pin || currentMode !== '3d') return;
@@ -459,7 +604,11 @@ function openPinPopover(uid: string): void {
 
   pinPopoverBadge.textContent = String(pin.number);
   pinPopoverBadge.classList.toggle('pin-popover-badge-prior', pin.priorTurn);
-  pinPopoverFace.textContent = pin.priorTurn ? `${pin.faceLabel} · Prior turn` : pin.faceLabel;
+  const provTag = formatPinProvenanceTag(pin);
+  const faceParts = [pin.faceLabel];
+  if (provTag) faceParts.push(provTag);
+  if (pin.priorTurn) faceParts.push('Prior turn');
+  pinPopoverFace.textContent = faceParts.join(' · ');
 
   // Collapse raw coordinates by default so the floating card stays clean
   pinPopoverTelemetry.classList.add('hidden');
@@ -493,9 +642,11 @@ function openPinPopover(uid: string): void {
 }
 
 function runPinIdleRaycastOcclusion(): void {
-  if (currentMode !== '3d' || spatialPins.length === 0) return;
-  for (const pin of spatialPins) {
-    const occluded = renderer3d.isPointOccluded(pin.point, pin.normal, true);
+  const visiblePins = getVisibleViewPins();
+  if (currentMode !== '3d' || visiblePins.length === 0) return;
+  const xrayOn = renderer3d.isXRayActive();
+  for (const pin of visiblePins) {
+    const occluded = xrayOn ? false : renderer3d.isPointOccluded(pin.point, pin.normal, true);
     pinRaycastOcclusion.set(pin.uid, occluded);
   }
   isPinRaycastFresh = true;
@@ -514,7 +665,8 @@ function schedulePinOcclusionRaycast(): void {
 }
 
 function updatePinOverlayPositions(runImmediateRaycast = false): void {
-  if (currentMode !== '3d' || spatialPins.length === 0) {
+  const visiblePins = getVisibleViewPins();
+  if (currentMode !== '3d' || visiblePins.length === 0) {
     pinLeaderSvg.innerHTML = '';
     pinLeaderSvg.classList.add('hidden');
     pinOverlay.classList.add('hidden');
@@ -531,8 +683,9 @@ function updatePinOverlayPositions(runImmediateRaycast = false): void {
   const viewProj = renderer3d.getViewProjectionMatrix();
   const cardOpen = Boolean(selectedPinUid && !pinPopover.classList.contains('hidden'));
   const cardRect = cardOpen ? positionPinPopover() : null;
+  const xrayOn = renderer3d.isXRayActive();
 
-  for (const pin of spatialPins) {
+  for (const pin of visiblePins) {
     const targetEl = pinOverlay.querySelector<HTMLButtonElement>(
       `.pin-target[data-pin-uid="${pin.uid}"]`
     );
@@ -553,7 +706,10 @@ function updatePinOverlayPositions(runImmediateRaycast = false): void {
     targetEl.style.top = `${proj.y.toFixed(1)}px`;
 
     let occluded: boolean;
-    if (runImmediateRaycast) {
+    if (xrayOn) {
+      occluded = false;
+      pinRaycastOcclusion.set(pin.uid, false);
+    } else if (runImmediateRaycast) {
       occluded = renderer3d.isPointOccluded(pin.point, pin.normal, true);
       pinRaycastOcclusion.set(pin.uid, occluded);
     } else if (isPinRaycastFresh && pinRaycastOcclusion.has(pin.uid)) {
@@ -615,14 +771,21 @@ function handleCameraChanged(): void {
 }
 
 function formatPinTooltip(pin: SpatialPin): string {
+  const provTag = formatPinProvenanceTag(pin);
+  const label = provTag ? `#${pin.number} ${provTag}` : `#${pin.number}`;
   return pin.note.trim()
-    ? `Pin #${pin.number} (${pin.faceLabel}): ${pin.note.trim()}`
-    : `Pin #${pin.number} (${pin.faceLabel}) — click to add note`;
+    ? `Pin ${label} (${pin.faceLabel}): ${pin.note.trim()}`
+    : `Pin ${label} (${pin.faceLabel}) — click to add note`;
 }
 
 function rebuildPinMarkers(): void {
   pinOverlay.innerHTML = '';
-  for (const pin of spatialPins) {
+  const visiblePins = getVisibleViewPins();
+  if (selectedPinUid && !visiblePins.some((p) => p.uid === selectedPinUid)) {
+    selectedPinUid = null;
+    pinPopover.classList.add('hidden');
+  }
+  for (const pin of visiblePins) {
     const tooltip = formatPinTooltip(pin);
 
     // 1. Hollow unobstructed target ring directly on the clicked 3D surface point
@@ -666,6 +829,7 @@ function rebuildPinMarkers(): void {
   }
   updatePinOverlayPositions(true);
   updatePinHud();
+  refreshTimelinePinDots();
 }
 
 function renumberPins(): void {
@@ -683,9 +847,10 @@ function deletePin(uid: string): void {
   }
   renumberPins();
   rebuildPinMarkers();
+  schedulePersistPins();
 }
 
-function clearAllPins(): void {
+function clearAllPins(persist = true): void {
   spatialPins = [];
   pinRaycastOcclusion.clear();
   isPinRaycastFresh = false;
@@ -705,6 +870,10 @@ function clearAllPins(): void {
   pinOverlay.innerHTML = '';
   pinOverlay.classList.add('hidden');
   updatePinHud();
+  refreshTimelinePinDots();
+  if (persist) {
+    schedulePersistPins();
+  }
 }
 
 function transitionPinsToPriorTurn(): void {
@@ -714,6 +883,26 @@ function transitionPinsToPriorTurn(): void {
   }
   selectedPinUid = null;
   pinPopover.classList.add('hidden');
+  rebuildPinMarkers();
+  schedulePersistPins();
+}
+
+function hydratePersistedPins(pins: SpatialPin[] | undefined): void {
+  if (!Array.isArray(pins) || pins.length === 0) {
+    return;
+  }
+  spatialPins = pins.slice(0, MAX_SPATIAL_PINS).map((p, idx) => {
+    const uid = typeof p.uid === 'string' && p.uid.trim() ? p.uid : `pin_${++pinUidCounter}`;
+    const numMatch = uid.match(/^pin_(\d+)$/);
+    if (numMatch) {
+      pinUidCounter = Math.max(pinUidCounter, Number(numMatch[1]));
+    }
+    return {
+      ...p,
+      uid,
+      number: idx + 1,
+    };
+  });
   rebuildPinMarkers();
 }
 
@@ -732,6 +921,13 @@ function handleSurfacePick(hit: SurfacePickResult): void {
   }
 
   const uid = `pin_${++pinUidCounter}`;
+  const isDiff = renderer3d.isDiffMode();
+  const activeIter = getActiveIterationSummary();
+  const targetIter =
+    isDiff && timelineSelection
+      ? timelineIterations.find((it) => it.id === timelineSelection?.toId) ?? activeIter
+      : activeIter;
+
   const pin: SpatialPin = {
     uid,
     number: spatialPins.length + 1,
@@ -741,23 +937,35 @@ function handleSurfacePick(hit: SurfacePickResult): void {
     boundsOffsets: currentBounds ? computeBoundsOffsets(hit.point, currentBounds) : null,
     note: '',
     priorTurn: false,
+    ...(targetIter
+      ? {
+          iterationId: targetIter.id,
+          iterationIndex: targetIter.index,
+          iterationLabel: targetIter.label,
+        }
+      : {}),
+    ...(isDiff && activeDiffRangeLabel ? { diffRangeLabel: activeDiffRangeLabel } : {}),
+    ...(isDiff && hit.diffRole ? { diffRole: hit.diffRole } : {}),
   };
   spatialPins.push(pin);
   pinRaycastOcclusion.set(uid, false);
   rebuildPinMarkers();
+  schedulePersistPins();
   openPinPopover(uid);
 }
 
 function collectVisiblePinCallouts(): VisiblePinCallout[] {
-  if (currentMode !== '3d' || spatialPins.length === 0) {
+  const visiblePins = getVisibleViewPins();
+  if (currentMode !== '3d' || visiblePins.length === 0) {
     return [];
   }
   const viewProj = renderer3d.getViewProjectionMatrix();
+  const xrayOn = renderer3d.isXRayActive();
   const callouts: VisiblePinCallout[] = [];
-  for (const pin of spatialPins) {
+  for (const pin of visiblePins) {
     const proj = projectWorldToScreen(pin.point, viewProj, 1, 1);
     if (!proj.inView) continue;
-    const occluded = renderer3d.isPointOccluded(pin.point, pin.normal, true);
+    const occluded = xrayOn ? false : renderer3d.isPointOccluded(pin.point, pin.normal, true);
     pinRaycastOcclusion.set(pin.uid, occluded);
     if (occluded) continue;
     callouts.push({
@@ -780,6 +988,12 @@ function applyHostContext(hostCtx: Record<string, unknown>): void {
     rootStyle.setProperty(k, v);
   }
 
+  const isLightTheme = hostCtx.theme === 'light';
+  document.documentElement.dataset.theme = isLightTheme ? 'light' : 'dark';
+  if (document.body) {
+    document.body.classList.toggle('theme-light', isLightTheme);
+  }
+
   const agyRes = hostCtx['com.google.antigravity/resources'] as { write?: boolean } | undefined;
   if (agyRes && typeof agyRes.write === 'boolean') {
     canWriteFile = agyRes.write;
@@ -800,6 +1014,7 @@ function applyHostContext(hostCtx: Record<string, unknown>): void {
   }
 
   renderer3d.refreshThemeColors();
+  viewer2d.refreshThemeColors(isLightTheme);
 }
 
 function handleMeasurementUpdate(state: MeasurementState): void {
@@ -878,6 +1093,39 @@ function renderConsoleLogs(logs: LogEntry[], extraError?: string): void {
   consoleBadge.classList.toggle('hidden', issues === 0);
 }
 
+function updateHistoricalCustomizerGuard(): void {
+  const historical = isViewingHistoricalIteration();
+  customizerDrawer.classList.toggle('customizer-readonly', historical);
+  if (customizerReadonlyBanner) {
+    customizerReadonlyBanner.classList.toggle('hidden', !historical);
+    if (historical) {
+      const label = activeDiffRangeLabel
+        ? `diff ${activeDiffRangeLabel}`
+        : (getActiveIterationSummary()?.label ?? 'historical iteration');
+      customizerReadonlyBanner.textContent =
+        `Viewing ${label} — Customizer is read-only. Switch to latest iteration to edit parameters.`;
+    }
+  }
+  const controls = customizerBody.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>(
+    'input, select, button'
+  );
+  controls.forEach((ctrl) => {
+    ctrl.disabled = historical;
+    if (historical) {
+      ctrl.title = 'Customizer is read-only on historical iterations — switch to latest iteration to edit';
+    }
+  });
+  btnCustomizerReset.disabled = historical;
+  btnCustomizerReset.title = historical
+    ? 'Switch to latest iteration to reset parameters'
+    : 'Reset Customizer parameters';
+  btnCustomizerSave.disabled = historical;
+  btnCustomizerSave.title = historical
+    ? 'Switch to latest iteration to save parameters to file'
+    : 'Save Customizer parameters to .scad file';
+  btnCustomizerSave.classList.toggle('hidden', !canWriteFile || !currentFileUri);
+}
+
 function renderCustomizerUI(parameters: CustomizerParameter[]): void {
   customizerBody.innerHTML = '';
   btnCustomizerSave.classList.toggle('hidden', !canWriteFile || !currentFileUri);
@@ -887,6 +1135,7 @@ function renderCustomizerUI(parameters: CustomizerParameter[]): void {
     p.className = 'muted';
     p.textContent = 'No top-level Customizer parameters found in this .scad file.';
     customizerBody.appendChild(p);
+    updateHistoricalCustomizerGuard();
     return;
   }
 
@@ -898,9 +1147,14 @@ function renderCustomizerUI(parameters: CustomizerParameter[]): void {
   }
 
   const scheduleRender = (): void => {
+    if (isViewingHistoricalIteration()) {
+      return;
+    }
     if (customizerDebounce) clearTimeout(customizerDebounce);
     customizerDebounce = setTimeout(() => {
       customizerDebounce = undefined;
+      if (isViewingHistoricalIteration()) return;
+      // Live Customizer slider drags intentionally omit recordTrigger so noisy drags are not recorded
       void requestServerRender(true);
     }, 250);
   };
@@ -1031,13 +1285,783 @@ function renderCustomizerUI(parameters: CustomizerParameter[]): void {
 
     customizerBody.appendChild(secEl);
   }
+
+  updateHistoricalCustomizerGuard();
+}
+
+function cacheViewerMesh(modelKey: string | null, iterId: string | undefined, mode: '3d' | '2d', dataText: string): void {
+  if (!modelKey || !iterId || !dataText) return;
+  const key = `${modelKey}:${iterId}`;
+  viewerMeshCache.delete(key);
+  viewerMeshCache.set(key, { mode, dataText });
+  while (viewerMeshCache.size > VIEWER_MESH_CACHE_LIMIT) {
+    const oldest = viewerMeshCache.keys().next().value;
+    if (oldest !== undefined) viewerMeshCache.delete(oldest);
+    else break;
+  }
+}
+
+function getCachedViewerMesh(iterId: string): { mode: '3d' | '2d'; dataText: string } | null {
+  if (isStandaloneMode) {
+    const entry = standaloneTimelineMap.get(iterId);
+    if (entry?.dataText) {
+      return { mode: entry.mode, dataText: entry.dataText };
+    }
+  }
+  if (!currentModelKey) return null;
+  return viewerMeshCache.get(`${currentModelKey}:${iterId}`) ?? null;
+}
+
+function getNormalizedSelectionIndices(sel: TimelineSelection | null): { fromIdx: number; toIdx: number } {
+  if (!sel || timelineIterations.length === 0) {
+    const last = Math.max(0, timelineIterations.length - 1);
+    return { fromIdx: last, toIdx: last };
+  }
+  let fromIdx = timelineIterations.findIndex((it) => it.id === sel.fromId);
+  let toIdx = timelineIterations.findIndex((it) => it.id === sel.toId);
+  if (fromIdx < 0 && toIdx < 0) {
+    const last = timelineIterations.length - 1;
+    return { fromIdx: last, toIdx: last };
+  }
+  if (fromIdx < 0) fromIdx = toIdx;
+  if (toIdx < 0) toIdx = fromIdx;
+  if (fromIdx > toIdx) {
+    return { fromIdx: toIdx, toIdx: fromIdx };
+  }
+  return { fromIdx, toIdx };
+}
+
+function applyDiffLayerVisibilityUi(): void {
+  document.querySelectorAll<HTMLButtonElement>('.timeline-layer-chip').forEach((chip) => {
+    const layer = chip.dataset.layer as keyof DiffLayerVisibility | undefined;
+    if (!layer) return;
+    const enabled = Boolean(diffLayerVisibility[layer]);
+    chip.classList.toggle('active', enabled);
+    chip.setAttribute('aria-pressed', String(enabled));
+  });
+  renderer3d.setDiffLayerVisibility(diffLayerVisibility);
+  viewer2d.setDiffLayerVisibility(diffLayerVisibility);
+}
+
+function refreshTimelinePinDots(): void {
+  if (!timelineTicksEl) return;
+  const pinCounts = summarizePinCountsByIteration(spatialPins);
+  timelineTicksEl.querySelectorAll<HTMLButtonElement>('.timeline-tick').forEach((btn) => {
+    const iterId = btn.dataset.iterationId ?? '';
+    const count = pinCounts[iterId] ?? 0;
+    let dot = btn.querySelector<HTMLSpanElement>('.timeline-tick-pin-dot');
+    if (count > 0) {
+      if (!dot) {
+        dot = document.createElement('span');
+        dot.className = 'timeline-tick-pin-dot';
+        btn.appendChild(dot);
+      }
+      dot.title = `${count} spatial pin${count === 1 ? '' : 's'} on this iteration`;
+    } else if (dot) {
+      dot.remove();
+    }
+  });
+}
+
+function positionTimelineThumbsAndRange(): void {
+  if (!timelineTicksEl || !timelineTrack || !timelineThumbFrom || !timelineThumbTo || !timelineRangeBar) {
+    return;
+  }
+  const tickButtons = Array.from(timelineTicksEl.querySelectorAll<HTMLButtonElement>('.timeline-tick'));
+  if (tickButtons.length === 0) {
+    timelineThumbFrom.classList.add('hidden');
+    timelineThumbTo.classList.add('hidden');
+    timelineRangeBar.style.width = '0px';
+    return;
+  }
+
+  const effectiveSel = timelineDragSelection ?? timelineSelection;
+  const { fromIdx, toIdx } = getNormalizedSelectionIndices(effectiveSel);
+  const fromBtn = tickButtons[Math.max(0, Math.min(tickButtons.length - 1, fromIdx))];
+  const toBtn = tickButtons[Math.max(0, Math.min(tickButtons.length - 1, toIdx))];
+  if (!fromBtn || !toBtn) return;
+
+  const fromX = fromBtn.offsetLeft + fromBtn.offsetWidth / 2;
+  const toX = toBtn.offsetLeft + toBtn.offsetWidth / 2;
+  const isDiffSel = fromIdx !== toIdx;
+
+  timelineTrack.classList.toggle('is-diff', isDiffSel);
+  timelineThumbFrom.classList.remove('hidden');
+  timelineThumbTo.classList.remove('hidden');
+  timelineThumbFrom.classList.toggle('is-diff-from', isDiffSel);
+  timelineThumbTo.classList.toggle('is-diff-to', isDiffSel);
+
+  timelineThumbFrom.style.left = `${fromX}px`;
+  timelineThumbTo.style.left = `${toX}px`;
+  timelineThumbFrom.setAttribute('aria-valuemin', '0');
+  timelineThumbFrom.setAttribute('aria-valuemax', String(tickButtons.length - 1));
+  timelineThumbFrom.setAttribute('aria-valuenow', String(fromIdx));
+  timelineThumbFrom.title = `Baseline: ${timelineIterations[fromIdx]?.label ?? ''}`;
+  timelineThumbTo.setAttribute('aria-valuemin', '0');
+  timelineThumbTo.setAttribute('aria-valuemax', String(tickButtons.length - 1));
+  timelineThumbTo.setAttribute('aria-valuenow', String(toIdx));
+  timelineThumbTo.title = `Target: ${timelineIterations[toIdx]?.label ?? ''}`;
+
+  timelineRangeBar.style.left = `${Math.min(fromX, toX)}px`;
+  timelineRangeBar.style.width = `${Math.max(0, Math.abs(toX - fromX))}px`;
+
+  tickButtons.forEach((btn, idx) => {
+    btn.classList.toggle('active', idx === toIdx && !isDiffSel);
+    btn.classList.toggle('endpoint', isDiffSel && (idx === fromIdx || idx === toIdx));
+    btn.classList.toggle('in-range', isDiffSel && idx > fromIdx && idx < toIdx);
+  });
+}
+
+function scrollTimelineToTick(iterId: string): void {
+  if (!timelineTrackScroll || !timelineTicksEl) return;
+  const target = timelineTicksEl.querySelector<HTMLButtonElement>(
+    `.timeline-tick[data-iteration-id="${CSS.escape ? CSS.escape(iterId) : iterId}"]`
+  );
+  if (!target) return;
+  const viewLeft = timelineTrackScroll.scrollLeft;
+  const viewRight = viewLeft + timelineTrackScroll.clientWidth;
+  const targetLeft = target.offsetLeft;
+  const targetRight = targetLeft + target.offsetWidth;
+  if (targetLeft < viewLeft + 12) {
+    timelineTrackScroll.scrollLeft = Math.max(0, targetLeft - 24);
+  } else if (targetRight > viewRight - 12) {
+    timelineTrackScroll.scrollLeft = Math.max(0, targetRight - timelineTrackScroll.clientWidth + 24);
+  }
+}
+
+function renderTimelineBar(scrollToActive = false): void {
+  if (!timelineBar || !timelineTicksEl) return;
+  if (timelineIterations.length === 0) {
+    timelineBar.classList.add('hidden');
+    updateHistoricalCustomizerGuard();
+    return;
+  }
+
+  timelineBar.classList.remove('hidden');
+  const effectiveSel = timelineDragSelection ?? timelineSelection;
+  const { fromIdx, toIdx } = getNormalizedSelectionIndices(effectiveSel);
+  const fromIter = timelineIterations[fromIdx];
+  const toIter = timelineIterations[toIdx];
+  const isDiffSel = Boolean(fromIter && toIter && fromIter.id !== toIter.id);
+  const latest = getLatestTimelineIteration();
+
+  if (timelineRangeBadge && toIter) {
+    timelineRangeBadge.textContent = isDiffSel && fromIter
+      ? `${fromIter.label} → ${toIter.label}`
+      : toIter.label;
+    timelineRangeBadge.title = isDiffSel && fromIter
+      ? `Comparing ${fromIter.label} against ${toIter.label} (${timelineIterations.length} tracked)`
+      : `Iteration ${toIter.label} of ${timelineIterations.length}`;
+  }
+
+  if (timelineFollowPill) {
+    const pendingIter = pendingNewIterationId
+      ? timelineIterations.find((it) => it.id === pendingNewIterationId)
+      : null;
+    timelineFollowPill.classList.toggle('hidden', !pendingIter);
+    if (pendingIter) {
+      timelineFollowPill.textContent = `New ${pendingIter.label} →`;
+    }
+  }
+
+  if (btnTimelineDiffPrev) {
+    const prevDiffable =
+      !isDiffSel && toIter && isDiffableIteration(toIter)
+        ? findPreviousDiffableIteration(timelineIterations, toIter.id)
+        : null;
+    btnTimelineDiffPrev.classList.toggle('hidden', !prevDiffable);
+    if (prevDiffable) {
+      btnTimelineDiffPrev.textContent = `Diff vs ${prevDiffable.label}`;
+    }
+  }
+
+  const isDiffActive = isDiffSel || renderer3d.isDiffMode() || viewer2d.isDiffMode();
+  if (timelineLayerChips) {
+    timelineLayerChips.classList.toggle('hidden', !isDiffActive);
+  }
+
+  if (btnTimelineRestore) {
+    const canRestore =
+      !isStandaloneMode &&
+      !isDiffSel &&
+      Boolean(toIter && latest && toIter.id !== latest.id && toIter.status === 'ok') &&
+      Boolean(currentProjectId || currentFileUri);
+    btnTimelineRestore.classList.toggle('hidden', !canRestore);
+    if (!canRestore || restoreDriftPendingIterId !== toIter?.id) {
+      restoreDriftPendingIterId = null;
+      if (toIter) {
+        btnTimelineRestore.textContent = `Restore ${toIter.label}`;
+      }
+    }
+  }
+
+  if (btnTimelineClear) {
+    const showClear = timelineIsInline && !isStandaloneMode && timelineIterations.length > 0;
+    btnTimelineClear.classList.toggle('hidden', !showClear);
+  }
+
+  const pinCounts = summarizePinCountsByIteration(spatialPins);
+  timelineTicksEl.innerHTML = '';
+  for (const iter of timelineIterations) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'timeline-tick';
+    if (iter.trigger === 'git_head') btn.classList.add('timeline-tick-head');
+    if (iter.status === 'error') btn.classList.add('timeline-tick-error');
+    btn.dataset.iterationId = iter.id;
+    btn.dataset.status = iter.status;
+    btn.dataset.trigger = iter.trigger;
+    btn.title =
+      iter.status === 'error'
+        ? `${iter.label} — Failed render: ${iter.errorSummary || 'Syntax/geometry error'} (click to inspect logs)`
+        : `${iter.label} (${iter.trigger.replace('_', ' ')})${iter.triangleCount !== undefined ? ` · ${iter.triangleCount.toLocaleString()} tris` : ''}`;
+
+    const node = document.createElement('span');
+    node.className = 'timeline-tick-node';
+    btn.appendChild(node);
+
+    const lbl = document.createElement('span');
+    lbl.className = 'timeline-tick-label';
+    lbl.textContent = iter.label;
+    btn.appendChild(lbl);
+
+    if (iter.status === 'error') {
+      const errBadge = document.createElement('span');
+      errBadge.className = 'timeline-tick-error-badge';
+      errBadge.textContent = '!';
+      btn.appendChild(errBadge);
+    }
+
+    const pinCount = pinCounts[iter.id] ?? 0;
+    if (pinCount > 0) {
+      const pinDot = document.createElement('span');
+      pinDot.className = 'timeline-tick-pin-dot';
+      pinDot.title = `${pinCount} spatial pin${pinCount === 1 ? '' : 's'} on ${iter.label}`;
+      btn.appendChild(pinDot);
+    }
+
+    btn.addEventListener('click', () => {
+      pendingNewIterationId = null;
+      restoreDriftPendingIterId = null;
+      timelineSelection = { fromId: iter.id, toId: iter.id };
+      renderTimelineBar(false);
+      void loadIterationById(iter.id, true);
+    });
+
+    timelineTicksEl.appendChild(btn);
+  }
+
+  positionTimelineThumbsAndRange();
+  updateHistoricalCustomizerGuard();
+  if (scrollToActive && toIter) {
+    scrollTimelineToTick(toIter.id);
+  }
+}
+
+function findClosestDiffableTickIndex(clientX: number): number {
+  if (!timelineTicksEl) return 0;
+  const tickButtons = Array.from(timelineTicksEl.querySelectorAll<HTMLButtonElement>('.timeline-tick'));
+  let bestIdx = -1;
+  let bestDist = Infinity;
+  for (let i = 0; i < tickButtons.length; i++) {
+    const iter = timelineIterations[i];
+    if (!isDiffableIteration(iter)) continue;
+    const rect = tickButtons[i].getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const dist = Math.abs(clientX - cx);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
+function previewInstantDragOverlay(fromId: string, toId: string): void {
+  if (fromId === toId) {
+    const cached = getCachedViewerMesh(toId);
+    const iter = timelineIterations.find((it) => it.id === toId);
+    if (!cached || !iter) return;
+    if (cached.mode === '3d') {
+      try {
+        const mesh = parseOffMesh(cached.dataText);
+        exitDiffMode(false);
+        currentMode = '3d';
+        viewer2dEl.classList.add('hidden');
+        canvas3d.classList.remove('hidden');
+        currentBounds = mesh.bounds;
+        currentTriangleCount = mesh.triangleCount;
+        activeIterationId = iter.id;
+        renderer3d.setMesh(mesh, true);
+        hudFile.textContent = `${currentDisplayName} (${iter.label})`;
+      } catch {
+        // Ignore parse issues during drag scrub
+      }
+    }
+    return;
+  }
+
+  const fromCached = getCachedViewerMesh(fromId);
+  const toCached = getCachedViewerMesh(toId);
+  const fromIter = timelineIterations.find((it) => it.id === fromId);
+  const toIter = timelineIterations.find((it) => it.id === toId);
+  if (!fromCached || !toCached || !fromIter || !toIter) return;
+  if (fromCached.mode !== toCached.mode) return;
+
+  const rangeLabel = `${fromIter.label}→${toIter.label}`;
+  if (fromCached.mode === '3d') {
+    try {
+      const headMesh = parseOffMesh(fromCached.dataText);
+      const currentMesh = parseOffMesh(toCached.dataText);
+      const stats = computeThreeWayDiffStats({
+        currentMesh,
+        headMesh,
+        computationMode: 'overlay',
+      });
+      currentMode = '3d';
+      viewer2dEl.classList.add('hidden');
+      canvas3d.classList.remove('hidden');
+      activeDiffStats = stats;
+      activeDiffComputationMode = 'overlay';
+      activeDiffRef = fromIter.label;
+      activeDiffRangeLabel = rangeLabel;
+      activeIterationId = toIter.id;
+      currentBounds = stats.combinedBounds;
+      currentTriangleCount = currentMesh.triangleCount;
+      hudFile.textContent = `${currentDisplayName} (${rangeLabel})`;
+      diffRefLabel.textContent = fromIter.label;
+      hudDiff.classList.remove('hidden');
+      renderer3d.setDiffMeshes(currentMesh, headMesh, true, activeDiffMode);
+      renderer3d.setDiffLayerVisibility(diffLayerVisibility);
+      hudStats.textContent = formatThreeWayDiffHudStats(stats, activeDiffMode, rangeLabel);
+    } catch {
+      // Ignore parse issues during drag scrub
+    }
+  } else {
+    try {
+      currentMode = '2d';
+      canvas3d.classList.add('hidden');
+      viewer2dEl.classList.remove('hidden');
+      activeDiffComputationMode = 'overlay';
+      activeDiffRef = fromIter.label;
+      activeDiffRangeLabel = rangeLabel;
+      activeIterationId = toIter.id;
+      hudFile.textContent = `${currentDisplayName} (${rangeLabel})`;
+      diffRefLabel.textContent = fromIter.label;
+      hudDiff.classList.remove('hidden');
+      viewer2d.setDiffSvgs('', toCached.dataText, fromCached.dataText, diffLayerVisibility, true);
+      hudStats.textContent = `2D Diff ${rangeLabel} (Overlay preview)`;
+    } catch {
+      // Ignore parse issues during drag scrub
+    }
+  }
+}
+
+function commitTimelineSelection(sel: TimelineSelection): void {
+  const { fromIdx, toIdx } = getNormalizedSelectionIndices(sel);
+  const fromIter = timelineIterations[fromIdx];
+  const toIter = timelineIterations[toIdx];
+  if (!fromIter || !toIter) return;
+
+  timelineSelection = { fromId: fromIter.id, toId: toIter.id };
+  pendingNewIterationId = null;
+  restoreDriftPendingIterId = null;
+  renderTimelineBar(false);
+
+  if (fromIter.id === toIter.id) {
+    void loadIterationById(toIter.id, true);
+    return;
+  }
+  if (!canDiffIterationPair(fromIter, toIter)) {
+    timelineSelection = { fromId: toIter.id, toId: toIter.id };
+    renderTimelineBar(false);
+    void loadIterationById(toIter.id, true);
+    return;
+  }
+  void loadIterationDiff(fromIter.id, toIter.id, 'csg3', true);
+}
+
+async function loadIterationById(iterId: string, preserveCamera: boolean): Promise<void> {
+  const iter = timelineIterations.find((it) => it.id === iterId);
+  if (!iter) return;
+
+  if (isStandaloneMode) {
+    const entry = standaloneTimelineMap.get(iterId);
+    if (!entry) return;
+    activeIterationId = entry.id;
+    activeDiffRangeLabel = null;
+    if (entry.status === 'error') {
+      exitDiffMode(false);
+      renderConsoleLogs(entry.logs ?? [], entry.errorSummary || 'Render failed');
+      hudFile.textContent = `${currentDisplayName} (${entry.label} · Error)`;
+      hudStats.textContent = `Error (${entry.label})`;
+      showEmptyState(`Failed Iteration (${entry.label})`, entry.errorSummary || 'OpenSCAD render failed.');
+      rebuildPinMarkers();
+      updateHistoricalCustomizerGuard();
+      return;
+    }
+    if (entry.dataText) {
+      applyRenderResult(
+        {
+          ok: true,
+          mode: entry.mode,
+          format: entry.mode === '2d' ? 'svg' : 'off',
+          displayName: entry.displayName || currentDisplayName,
+          sourceCode: entry.sourceCode,
+          dataText: entry.dataText,
+          logs: entry.logs ?? [],
+          durationMs: 0,
+          depsSha256: entry.depsSha256,
+          iterationId: entry.id,
+          modelKey: currentModelKey ?? undefined,
+        },
+        preserveCamera,
+        false
+      );
+    }
+    return;
+  }
+
+  if (!currentModelKey) return;
+  const gen = ++renderGeneration;
+  const reqKey = `iter_${gen}`;
+  activeRequestKey = reqKey;
+  setSpinner(true, `Loading ${iter.label}...`, true);
+  try {
+    const res = await rpcRequest('tools/call', {
+      name: 'render_scad',
+      arguments: {
+        action: 'get_iteration',
+        modelKey: currentModelKey,
+        iterationId: iterId,
+        projectId: currentProjectId ?? undefined,
+        requestKey: reqKey,
+        supersedeKey: getSupersedeKey('timeline'),
+      },
+    });
+    if (gen !== renderGeneration) return;
+    const sc = res.structuredContent as RenderPayload | undefined;
+    if (sc) {
+      activeIterationId = iterId;
+      activeDiffRangeLabel = null;
+      applyRenderResult(sc, preserveCamera, false);
+    } else {
+      setSpinner(false);
+    }
+  } catch (err) {
+    if (gen !== renderGeneration) return;
+    setSpinner(false);
+    showEmptyState('Iteration Load Error', err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function loadIterationDiff(
+  fromId: string,
+  toId: string,
+  requestedMode: DiffComputationMode,
+  preserveCamera: boolean
+): Promise<void> {
+  const fromIter = timelineIterations.find((it) => it.id === fromId);
+  const toIter = timelineIterations.find((it) => it.id === toId);
+  if (!fromIter || !toIter || !canDiffIterationPair(fromIter, toIter)) {
+    return;
+  }
+
+  // Instant 0 ms overlay preview if both operands are already cached client-side
+  previewInstantDragOverlay(fromId, toId);
+
+  if (isStandaloneMode) {
+    renderTimelineBar(false);
+    rebuildPinMarkers();
+    return;
+  }
+
+  if (!currentModelKey) return;
+  const gen = ++renderGeneration;
+  const reqKey = `iterdiff_${gen}`;
+  activeRequestKey = reqKey;
+  const rangeLabel = `${fromIter.label}→${toIter.label}`;
+  setSpinner(
+    true,
+    requestedMode === 'csg3'
+      ? `Computing 3-way diff ${rangeLabel}...`
+      : `Loading diff ${rangeLabel}...`,
+    true
+  );
+  try {
+    const res = await rpcRequest('tools/call', {
+      name: 'render_scad',
+      arguments: {
+        action: 'diff_iterations',
+        modelKey: currentModelKey,
+        fromIterationId: fromId,
+        toIterationId: toId,
+        mode: requestedMode,
+        projectId: currentProjectId ?? undefined,
+        requestKey: reqKey,
+        supersedeKey: getSupersedeKey('diff'),
+      },
+    });
+    if (gen !== renderGeneration) return;
+    const sc = res.structuredContent as RenderPayload | undefined;
+    if (sc) {
+      applyRenderResult(sc, preserveCamera, false);
+    } else {
+      setSpinner(false);
+    }
+  } catch (err) {
+    if (gen !== renderGeneration) return;
+    setSpinner(false);
+    showEmptyState('Diff Error', err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function handleRestoreSelectedIteration(): Promise<void> {
+  if (isStandaloneMode || !currentModelKey || !timelineSelection) return;
+  const iterId = timelineSelection.toId;
+  const iter = timelineIterations.find((it) => it.id === iterId);
+  if (!iter || iter.status !== 'ok') return;
+
+  const force = restoreDriftPendingIterId === iterId;
+  const gen = ++renderGeneration;
+  setSpinner(true, `Restoring ${iter.label}...`, false);
+  try {
+    const res = await rpcRequest('tools/call', {
+      name: 'render_scad',
+      arguments: {
+        action: 'restore_iteration',
+        modelKey: currentModelKey,
+        iterationId: iterId,
+        projectId: currentProjectId ?? undefined,
+        expectedCurrentDepsSha256: latestRecordedDepsSha256 ?? undefined,
+        force,
+      },
+    });
+    if (gen !== renderGeneration) return;
+    setSpinner(false);
+    const sc = res.structuredContent as
+      | {
+          ok?: boolean;
+          restored?: boolean;
+          driftDetected?: boolean;
+          currentDepsSha256?: string;
+          sourceCode?: string;
+          message?: string;
+        }
+      | undefined;
+
+    if (sc?.driftDetected && !sc.restored) {
+      restoreDriftPendingIterId = iterId;
+      if (btnTimelineRestore) {
+        btnTimelineRestore.textContent = `Confirm Restore ${iter.label}?`;
+        btnTimelineRestore.title =
+          sc.message || 'Workspace file changed on disk — click again to force restore';
+      }
+      renderConsoleLogs(
+        [
+          {
+            severity: 'warning',
+            message:
+              sc.message ||
+              `Workspace file changed since last render — click "Confirm Restore ${iter.label}?" to overwrite.`,
+          },
+        ]
+      );
+      return;
+    }
+
+    restoreDriftPendingIterId = null;
+    if (sc?.restored) {
+      if (typeof sc.sourceCode === 'string') {
+        currentSourceCode = sc.sourceCode;
+      }
+      renderConsoleLogs([
+        { severity: 'info', message: sc.message || `Restored ${currentDisplayName} to ${iter.label}.` },
+      ]);
+      await requestServerRender(true, 'manual');
+    } else if (sc?.message) {
+      renderConsoleLogs([], sc.message);
+    }
+  } catch (err) {
+    if (gen !== renderGeneration) return;
+    setSpinner(false);
+    renderConsoleLogs([], `Restore failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function handleClearInlineTimeline(): Promise<void> {
+  if (isStandaloneMode || !currentModelKey) return;
+  try {
+    await rpcRequest('tools/call', {
+      name: 'render_scad',
+      arguments: {
+        action: 'clear_iterations',
+        modelKey: currentModelKey,
+      },
+    });
+    timelineIterations = [];
+    timelineSelection = null;
+    pendingNewIterationId = null;
+    activeIterationId = null;
+    activeDiffRangeLabel = null;
+    viewerMeshCache.clear();
+    clearAllPins(false);
+    exitDiffMode(true);
+    renderTimelineBar(false);
+  } catch (err) {
+    renderConsoleLogs([], `Clear timeline failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function refreshTimelineListFromServer(): Promise<void> {
+  if (isStandaloneMode || !currentModelKey) return;
+  try {
+    const res = await rpcRequest('tools/call', {
+      name: 'render_scad',
+      arguments: {
+        action: 'list_iterations',
+        modelKey: currentModelKey,
+        projectId: currentProjectId ?? undefined,
+      },
+    });
+    const sc = res.structuredContent as
+      | {
+          ok?: boolean;
+          modelKey?: string;
+          hasGitHead?: boolean;
+          isInline?: boolean;
+          iterations?: IterationSummary[];
+          persistedPins?: SpatialPin[];
+        }
+      | undefined;
+    if (sc?.ok && Array.isArray(sc.iterations)) {
+      timelineIterations = sc.iterations;
+      timelineHasGitHead = Boolean(sc.hasGitHead);
+      if (typeof sc.isInline === 'boolean') timelineIsInline = sc.isInline;
+      if (spatialPins.length === 0 && Array.isArray(sc.persistedPins) && sc.persistedPins.length > 0) {
+        hydratePersistedPins(sc.persistedPins);
+      }
+      renderTimelineBar(false);
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+function syncTimelineFromPayload(
+  payload: RenderPayload,
+  isExternalToolResult: boolean
+): { skipViewportOverwrite: boolean; slideDiffTo?: TimelineSelection; switchedModel: boolean } {
+  const tl = payload.timeline;
+  const standaloneRaw = tl?.standaloneEntries ?? payload.standaloneTimeline;
+  if (isStandaloneMode && Array.isArray(standaloneRaw) && standaloneRaw.length > 0) {
+    standaloneTimelineMap.clear();
+    for (const entry of standaloneRaw.slice(0, STANDALONE_MAX_ITERATIONS)) {
+      standaloneTimelineMap.set(entry.id, entry);
+    }
+  }
+
+  const nextModelKey = tl?.modelKey ?? payload.modelKey ?? null;
+  const switchedModel = Boolean(currentModelKey && nextModelKey && nextModelKey !== currentModelKey);
+  if (switchedModel) {
+    viewerMeshCache.clear();
+    timelineIterations = [];
+    timelineSelection = null;
+    pendingNewIterationId = null;
+    activeIterationId = null;
+    activeDiffRangeLabel = null;
+    restoreDriftPendingIterId = null;
+    clearAllPins(false);
+  }
+  if (nextModelKey) {
+    currentModelKey = nextModelKey;
+  }
+
+  if (!tl || !Array.isArray(tl.iterations)) {
+    if (payload.iterationId) {
+      activeIterationId = payload.iterationId;
+    }
+    return { skipViewportOverwrite: false, switchedModel };
+  }
+
+  const prevIterations = timelineIterations;
+  timelineIterations = tl.iterations;
+  timelineHasGitHead = Boolean(tl.hasGitHead);
+  timelineIsInline = Boolean(tl.isInline);
+
+  const latestIter = getLatestTimelineIteration();
+  if (latestIter?.depsSha256) {
+    latestRecordedDepsSha256 = latestIter.depsSha256;
+  }
+
+  if (
+    (switchedModel || (prevIterations.length === 0 && spatialPins.length === 0)) &&
+    Array.isArray(tl.persistedPins) &&
+    tl.persistedPins.length > 0
+  ) {
+    hydratePersistedPins(tl.persistedPins);
+  }
+
+  if (payload.isDiff && payload.fromIterationId && payload.toIterationId) {
+    timelineSelection = { fromId: payload.fromIterationId, toId: payload.toIterationId };
+    activeIterationId = payload.toIterationId;
+    pendingNewIterationId = null;
+    renderTimelineBar(false);
+    return { skipViewportOverwrite: false, switchedModel };
+  }
+
+  const incomingId =
+    payload.iterationId ?? tl.activeIterationId ?? latestIter?.id ?? '';
+
+  if (payload.dataText && incomingId && payload.ok) {
+    cacheViewerMesh(currentModelKey, incomingId, payload.mode === '2d' ? '2d' : '3d', payload.dataText);
+  }
+
+  if (isExternalToolResult && !payload.isDiff && timelineIterations.length > 0 && incomingId) {
+    const follow = resolveNextTimelineSelection(
+      timelineSelection,
+      prevIterations,
+      timelineIterations,
+      incomingId
+    );
+    timelineSelection = follow.selection;
+    pendingNewIterationId = follow.pendingNewId ?? null;
+
+    if (follow.action === 'stay_notify') {
+      renderTimelineBar(false);
+      return { skipViewportOverwrite: true, switchedModel };
+    }
+    if (follow.action === 'slide_diff') {
+      activeIterationId = follow.selection.toId;
+      renderTimelineBar(true);
+      return { skipViewportOverwrite: true, slideDiffTo: follow.selection, switchedModel };
+    }
+    // follow_single or init
+    activeIterationId = follow.selection.toId;
+    renderTimelineBar(true);
+    return { skipViewportOverwrite: false, switchedModel };
+  }
+
+  if (incomingId) {
+    timelineSelection = { fromId: incomingId, toId: incomingId };
+    activeIterationId = incomingId;
+    pendingNewIterationId = null;
+  }
+  renderTimelineBar(true);
+  return { skipViewportOverwrite: false, switchedModel };
 }
 
 let pendingExternalPinTransition = false;
 
-function syncPinsAfterRender(wasExternal: boolean, mode: '3d' | '2d'): void {
-  const nextIdentity = currentProjectId || currentFileUri || currentDisplayName || 'model';
-  const switchedModel = Boolean(lastModelIdentity) && nextIdentity !== lastModelIdentity;
+function syncPinsAfterRender(
+  wasExternal: boolean,
+  mode: '3d' | '2d',
+  switchedModelByTimeline = false
+): void {
+  const nextIdentity =
+    currentModelKey || currentProjectId || currentFileUri || currentDisplayName || 'model';
+  const switchedModel =
+    switchedModelByTimeline || (Boolean(lastModelIdentity) && nextIdentity !== lastModelIdentity);
   lastModelIdentity = nextIdentity;
 
   if (mode === '2d') {
@@ -1051,12 +2075,16 @@ function syncPinsAfterRender(wasExternal: boolean, mode: '3d' | '2d'): void {
   }
 
   if (switchedModel) {
-    clearAllPins();
+    // Timeline hydration may already have restored persistedPins for the new model
+    if (spatialPins.length === 0) {
+      clearAllPins(false);
+    } else {
+      rebuildPinMarkers();
+    }
   } else if (wasExternal && spatialPins.length > 0) {
     transitionPinsToPriorTurn();
   } else if (spatialPins.length > 0) {
-    updatePinOverlayPositions(true);
-    updatePinHud();
+    rebuildPinMarkers();
   } else {
     updatePinHud();
   }
@@ -1071,6 +2099,27 @@ function applyRenderResult(
   if (isExternalToolResult) {
     pendingExternalPinTransition = true;
   }
+
+  const timelineSync = syncTimelineFromPayload(payload, isExternalToolResult);
+  if (timelineSync.slideDiffTo) {
+    pendingExternalPinTransition = false;
+    void loadIterationDiff(
+      timelineSync.slideDiffTo.fromId,
+      timelineSync.slideDiffTo.toId,
+      'csg3',
+      true
+    );
+    return;
+  }
+  if (timelineSync.skipViewportOverwrite) {
+    pendingExternalPinTransition = false;
+    return;
+  }
+
+  const sameModelPreserveCamera =
+    preserveCamera ||
+    (isExternalToolResult && !timelineSync.switchedModel && Boolean(lastModelIdentity));
+
   if (payload.displayName) {
     currentDisplayName = payload.displayName;
     hudFile.textContent = currentDisplayName;
@@ -1097,6 +2146,7 @@ function applyRenderResult(
     const key = JSON.stringify({
       name: currentDisplayName,
       proj: currentProjectId,
+      iter: activeIterationId,
       params: payload.parameters,
     });
     if (key !== customizerSchemaKey) {
@@ -1110,7 +2160,7 @@ function applyRenderResult(
   if (payload.empty) {
     pendingExternalPinTransition = false;
     exitDiffMode(false);
-    clearAllPins();
+    clearAllPins(false);
     setPinModeEnabled(false);
     hudFile.textContent = 'OpenSCAD Preview';
     hudStats.textContent = 'No file selected';
@@ -1127,9 +2177,13 @@ function applyRenderResult(
     return;
   }
 
-  if (!payload.ok) {
+  if (!payload.ok || payload.status === 'error') {
     pendingExternalPinTransition = false;
     exitDiffMode(false);
+    const activeIter = getActiveIterationSummary();
+    hudFile.textContent = activeIter
+      ? `${currentDisplayName} (${activeIter.label} · Error)`
+      : currentDisplayName;
     hudStats.textContent = payload.timedOut
       ? `Timed out (${Math.round(payload.durationMs ?? 0)} ms)`
       : `Error (${Math.round(payload.durationMs ?? 0)} ms)`;
@@ -1138,14 +2192,24 @@ function applyRenderResult(
         ? 'Render Timed Out'
         : payload.isDiff
           ? 'Diff Unavailable'
-          : 'Render Failed',
-      payload.error || 'OpenSCAD render failed.'
+          : activeIter
+            ? `Failed Iteration (${activeIter.label})`
+            : 'Render Failed',
+      payload.error || payload.errorSummary || 'OpenSCAD render failed.'
     );
+    updateHistoricalCustomizerGuard();
     return;
   }
 
-  if (payload.meshDeferred || (payload.isDiff && payload.headMeshDeferred)) {
-    void fetchDeferredMesh(payload, preserveCamera);
+  const hasDeferredDiffChannels = Boolean(
+    payload.isDiff &&
+      (payload.headMeshDeferred ||
+        payload.unchangedMeshDeferred ||
+        payload.addedMeshDeferred ||
+        payload.removedMeshDeferred)
+  );
+  if (payload.meshDeferred || hasDeferredDiffChannels) {
+    void fetchDeferredMesh(payload, sameModelPreserveCamera);
     return;
   }
 
@@ -1153,28 +2217,115 @@ function applyRenderResult(
   pendingExternalPinTransition = false;
 
   hideEmptyState();
-  if (payload.isDiff && payload.dataText && payload.headDataText) {
+  if (payload.isDiff && payload.dataText !== undefined && payload.headDataText !== undefined) {
+    const fromLabel = payload.fromLabel || payload.headRef || 'HEAD';
+    const toLabel = payload.toLabel || 'Working';
+    const rangeLabel =
+      payload.fromLabel && payload.toLabel ? `${payload.fromLabel}→${payload.toLabel}` : `${fromLabel}→${toLabel}`;
+    activeDiffRef = fromLabel;
+    activeDiffRangeLabel = rangeLabel;
+    activeDiffComputationMode = payload.computationMode ?? 'overlay';
+    activeDiffMode = 'overlay';
+
+    if (payload.mode === '2d') {
+      currentMode = '2d';
+      currentBounds = null;
+      currentTriangleCount = 0;
+      canvas3d.classList.add('hidden');
+      viewer2dEl.classList.remove('hidden');
+      try {
+        const unchangedSvg =
+          payload.computationMode === 'csg3' ? (payload.unchangedDataText ?? '') : '';
+        const addedSvg =
+          payload.computationMode === 'csg3' ? (payload.addedDataText ?? '') : payload.dataText;
+        const removedSvg =
+          payload.computationMode === 'csg3' ? (payload.removedDataText ?? '') : payload.headDataText;
+        viewer2d.setDiffSvgs(
+          unchangedSvg,
+          addedSvg,
+          removedSvg,
+          diffLayerVisibility,
+          sameModelPreserveCamera
+        );
+        hudFile.textContent = `${currentDisplayName} (${rangeLabel})`;
+        diffRefLabel.textContent = fromLabel;
+        hudDiff.classList.remove('hidden');
+        btnDiff.classList.add('active');
+        if (timelineLayerChips) timelineLayerChips.classList.remove('hidden');
+        applyDiffLayerVisibilityUi();
+        const fallbackNote = payload.fallbackReason ? ` (Overlay: ${payload.fallbackReason})` : '';
+        hudStats.textContent = `2D Diff ${rangeLabel}${fallbackNote} · ${Math.round(payload.durationMs ?? 0)} ms`;
+        syncPinsAfterRender(wasExternal, '2d', timelineSync.switchedModel);
+        updateHistoricalCustomizerGuard();
+      } catch (err) {
+        showEmptyState('SVG Diff Error', err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+
     currentMode = '3d';
     viewer2dEl.classList.add('hidden');
     canvas3d.classList.remove('hidden');
     try {
       const currentMesh = parseOffMesh(payload.dataText);
       const headMesh = parseOffMesh(payload.headDataText);
-      activeDiffStats = computeDiffStats(currentMesh, headMesh);
-      activeDiffRef = payload.headRef || 'HEAD';
-      activeDiffMode = 'overlay';
-      currentBounds = activeDiffStats.combinedBounds;
+      let unchangedMesh: ParsedMesh | null = null;
+      let addedMesh: ParsedMesh | null = null;
+      let removedMesh: ParsedMesh | null = null;
+      const isThreeWay = payload.computationMode === 'csg3' && !payload.fallbackReason;
+      if (isThreeWay) {
+        if (payload.unchangedDataText && payload.unchangedDataText.trim()) {
+          unchangedMesh = parseOffMesh(payload.unchangedDataText);
+        }
+        if (payload.addedDataText && payload.addedDataText.trim()) {
+          addedMesh = parseOffMesh(payload.addedDataText);
+        }
+        if (payload.removedDataText && payload.removedDataText.trim()) {
+          removedMesh = parseOffMesh(payload.removedDataText);
+        }
+      }
+
+      const threeWayStats: ThreeWayDiffStats =
+        payload.diffStats && 'computationMode' in payload.diffStats
+          ? payload.diffStats
+          : computeThreeWayDiffStats({
+              currentMesh,
+              headMesh,
+              computationMode: isThreeWay ? 'csg3' : 'overlay',
+              fallbackReason: payload.fallbackReason,
+              unchangedMesh,
+              addedMesh,
+              removedMesh,
+            });
+      activeDiffStats = threeWayStats;
+      currentBounds = threeWayStats.combinedBounds;
       currentTriangleCount = currentMesh.triangleCount;
-      hudFile.textContent = `${currentDisplayName} (Diff vs ${activeDiffRef})`;
-      diffRefLabel.textContent = activeDiffRef;
+      hudFile.textContent = `${currentDisplayName} (${rangeLabel})`;
+      diffRefLabel.textContent = fromLabel;
       renderer3d.resize();
-      renderer3d.setDiffMeshes(currentMesh, headMesh, preserveCamera, 'overlay');
+      if (isThreeWay) {
+        renderer3d.setThreeWayDiffMeshes(
+          unchangedMesh,
+          addedMesh,
+          removedMesh,
+          currentMesh,
+          headMesh,
+          sameModelPreserveCamera,
+          payload.fallbackReason,
+          'overlay'
+        );
+      } else {
+        renderer3d.setDiffMeshes(currentMesh, headMesh, sameModelPreserveCamera, 'overlay');
+      }
+      applyDiffLayerVisibilityUi();
       hudDiff.classList.remove('hidden');
       btnDiff.classList.add('active');
+      if (timelineLayerChips) timelineLayerChips.classList.remove('hidden');
       setDiffUiMode('overlay');
-      syncPinsAfterRender(wasExternal, '3d');
+      syncPinsAfterRender(wasExternal, '3d', timelineSync.switchedModel);
+      updateHistoricalCustomizerGuard();
       if (!isStandaloneMode) {
-        rpcNotify('ui/notifications/size-changed', { height: 520 });
+        rpcNotify('ui/notifications/size-changed', { height: 560 });
       }
     } catch (err) {
       showEmptyState('Mesh Parse Error', err instanceof Error ? err.message : String(err));
@@ -1183,6 +2334,18 @@ function applyRenderResult(
   }
 
   exitDiffMode(false);
+  const activeIter = getActiveIterationSummary();
+  if (activeIter) {
+    hudFile.textContent = `${currentDisplayName} (${activeIter.label})`;
+    if (payload.dataText) {
+      cacheViewerMesh(
+        currentModelKey,
+        activeIter.id,
+        payload.mode === '2d' ? '2d' : '3d',
+        payload.dataText
+      );
+    }
+  }
   const cachedSuffix = payload.cacheHit ? ' (cached)' : '';
   if (payload.mode === '2d' && payload.dataText) {
     currentMode = '2d';
@@ -1191,9 +2354,10 @@ function applyRenderResult(
     canvas3d.classList.add('hidden');
     viewer2dEl.classList.remove('hidden');
     try {
-      viewer2d.setSvg(payload.dataText, preserveCamera);
+      viewer2d.setSvg(payload.dataText, sameModelPreserveCamera);
       hudStats.textContent = `2D SVG · ${Math.round(payload.durationMs ?? 0)} ms${cachedSuffix}`;
-      syncPinsAfterRender(wasExternal, '2d');
+      syncPinsAfterRender(wasExternal, '2d', timelineSync.switchedModel);
+      updateHistoricalCustomizerGuard();
     } catch (err) {
       showEmptyState('SVG Parse Error', err instanceof Error ? err.message : String(err));
     }
@@ -1206,14 +2370,15 @@ function applyRenderResult(
       currentBounds = mesh.bounds;
       currentTriangleCount = mesh.triangleCount;
       renderer3d.resize();
-      renderer3d.setMesh(mesh, preserveCamera);
+      renderer3d.setMesh(mesh, sameModelPreserveCamera);
       const [sx, sy, sz] = mesh.bounds.size;
       hudStats.textContent =
         `${sx.toFixed(1)} × ${sy.toFixed(1)} × ${sz.toFixed(1)} mm · ` +
         `${mesh.triangleCount.toLocaleString()} tris · ${Math.round(payload.durationMs ?? 0)} ms${cachedSuffix}`;
-      syncPinsAfterRender(wasExternal, '3d');
+      syncPinsAfterRender(wasExternal, '3d', timelineSync.switchedModel);
+      updateHistoricalCustomizerGuard();
       if (!isStandaloneMode) {
-        rpcNotify('ui/notifications/size-changed', { height: 520 });
+        rpcNotify('ui/notifications/size-changed', { height: 560 });
       }
     } catch (err) {
       showEmptyState('Mesh Parse Error', err instanceof Error ? err.message : String(err));
@@ -1228,23 +2393,41 @@ function setDiffUiMode(mode: DiffDisplayMode): void {
   });
   renderer3d.setDiffDisplayMode(mode);
   if (activeDiffStats) {
-    hudStats.textContent = formatDiffHudStats(activeDiffStats, mode, activeDiffRef);
+    if ('computationMode' in activeDiffStats) {
+      hudStats.textContent = formatThreeWayDiffHudStats(
+        activeDiffStats,
+        mode,
+        activeDiffRangeLabel || activeDiffRef
+      );
+    } else {
+      hudStats.textContent = formatDiffHudStats(activeDiffStats, mode, activeDiffRef);
+    }
   }
 }
 
 function exitDiffMode(restoreNormal = true): void {
   activeDiffStats = null;
+  activeDiffRangeLabel = null;
+  activeDiffComputationMode = 'overlay';
   hudDiff.classList.add('hidden');
   btnDiff.classList.remove('active');
+  if (timelineLayerChips) timelineLayerChips.classList.add('hidden');
   if (restoreNormal) {
     renderer3d.clearDiffMode();
-    hudFile.textContent = currentDisplayName;
+    if (timelineSelection && timelineSelection.fromId !== timelineSelection.toId) {
+      timelineSelection = { fromId: timelineSelection.toId, toId: timelineSelection.toId };
+      renderTimelineBar(false);
+    }
+    const activeIter = getActiveIterationSummary();
+    hudFile.textContent = activeIter ? `${currentDisplayName} (${activeIter.label})` : currentDisplayName;
     if (currentBounds) {
       const [sx, sy, sz] = currentBounds.size;
       hudStats.textContent =
         `${sx.toFixed(1)} × ${sy.toFixed(1)} × ${sz.toFixed(1)} mm · ` +
         `${currentTriangleCount.toLocaleString()} tris`;
     }
+    rebuildPinMarkers();
+    updateHistoricalCustomizerGuard();
   }
 }
 
@@ -1268,7 +2451,7 @@ async function requestServerDiff(): Promise<void> {
     if (gen !== renderGeneration) return;
     const sc = res.structuredContent as RenderPayload | undefined;
     if (sc) {
-      applyRenderResult(sc, false);
+      applyRenderResult(sc, true);
     } else {
       setSpinner(false);
     }
@@ -1279,35 +2462,62 @@ async function requestServerDiff(): Promise<void> {
   }
 }
 
+async function fetchDeferredSingleAsset(deferredMeshId: string): Promise<RenderPayload | undefined> {
+  const res = await rpcRequest('tools/call', {
+    name: 'render_scad',
+    arguments: { deferredMeshId },
+  });
+  return res.structuredContent as RenderPayload | undefined;
+}
+
 async function fetchDeferredMesh(
   originPayload: RenderPayload,
   preserveCamera: boolean
 ): Promise<void> {
   const gen = ++renderGeneration;
-  if (originPayload.isDiff && originPayload.deferredMeshId && originPayload.deferredHeadMeshId) {
+  if (originPayload.isDiff) {
     setSpinner(true, 'Loading full diff geometry...');
     try {
-      const [curRes, headRes] = await Promise.all([
-        rpcRequest('tools/call', {
-          name: 'render_scad',
-          arguments: { deferredMeshId: originPayload.deferredMeshId },
-        }),
-        rpcRequest('tools/call', {
-          name: 'render_scad',
-          arguments: { deferredMeshId: originPayload.deferredHeadMeshId },
-        }),
+      const fetchIf = (deferred: boolean | undefined, id: string | undefined) =>
+        deferred && id ? fetchDeferredSingleAsset(id) : Promise.resolve(undefined);
+
+      const [curSc, headSc, unchangedSc, addedSc, removedSc] = await Promise.all([
+        fetchIf(originPayload.meshDeferred, originPayload.deferredMeshId),
+        fetchIf(originPayload.headMeshDeferred, originPayload.deferredHeadMeshId),
+        fetchIf(originPayload.unchangedMeshDeferred, originPayload.deferredUnchangedMeshId),
+        fetchIf(originPayload.addedMeshDeferred, originPayload.deferredAddedMeshId),
+        fetchIf(originPayload.removedMeshDeferred, originPayload.deferredRemovedMeshId),
       ]);
       if (gen !== renderGeneration) return;
-      const curSc = curRes.structuredContent as RenderPayload | undefined;
-      const headSc = headRes.structuredContent as RenderPayload | undefined;
-      if (curSc?.ok && curSc.dataText && headSc?.ok && headSc.dataText) {
+
+      const dataText = originPayload.meshDeferred ? curSc?.dataText : originPayload.dataText;
+      const headDataText = originPayload.headMeshDeferred
+        ? headSc?.dataText
+        : originPayload.headDataText;
+      const unchangedDataText = originPayload.unchangedMeshDeferred
+        ? unchangedSc?.dataText
+        : originPayload.unchangedDataText;
+      const addedDataText = originPayload.addedMeshDeferred
+        ? addedSc?.dataText
+        : originPayload.addedDataText;
+      const removedDataText = originPayload.removedMeshDeferred
+        ? removedSc?.dataText
+        : originPayload.removedDataText;
+
+      if (dataText !== undefined && headDataText !== undefined) {
         applyRenderResult(
           {
             ...originPayload,
             meshDeferred: false,
             headMeshDeferred: false,
-            dataText: curSc.dataText,
-            headDataText: headSc.dataText,
+            unchangedMeshDeferred: false,
+            addedMeshDeferred: false,
+            removedMeshDeferred: false,
+            dataText,
+            headDataText,
+            unchangedDataText,
+            addedDataText,
+            removedDataText,
           },
           preserveCamera
         );
@@ -1323,14 +2533,9 @@ async function fetchDeferredMesh(
   if (originPayload.deferredMeshId) {
     setSpinner(true, 'Loading full geometry...');
     try {
-      const res = await rpcRequest('tools/call', {
-        name: 'render_scad',
-        arguments: { deferredMeshId: originPayload.deferredMeshId },
-      });
+      const sc = await fetchDeferredSingleAsset(originPayload.deferredMeshId);
       if (gen !== renderGeneration) return;
-      const sc = res.structuredContent as RenderPayload | undefined;
       if (sc?.ok && sc.dataText) {
-        // Merge cached geometry back onto originPayload so logs, durationMs, and parameters are preserved
         applyRenderResult(
           {
             ...originPayload,
@@ -1350,7 +2555,10 @@ async function fetchDeferredMesh(
   await requestServerRender(preserveCamera);
 }
 
-function buildRenderArgs(exportFormat?: 'off' | 'stl' | '3mf' | 'svg'): Record<string, unknown> {
+function buildRenderArgs(
+  exportFormat?: 'off' | 'stl' | '3mf' | 'svg',
+  recordTrigger?: 'manual' | 'customizer_save'
+): Record<string, unknown> {
   const args: Record<string, unknown> = {
     displayName: currentDisplayName,
     overrides: customizerOverrides,
@@ -1363,10 +2571,16 @@ function buildRenderArgs(exportFormat?: 'off' | 'stl' | '3mf' | 'svg'): Record<s
   if (exportFormat) {
     args.exportFormat = exportFormat;
   }
+  if (recordTrigger) {
+    args.recordTrigger = recordTrigger;
+  }
   return args;
 }
 
-async function requestServerRender(preserveCamera: boolean): Promise<void> {
+async function requestServerRender(
+  preserveCamera: boolean,
+  recordTrigger?: 'manual' | 'customizer_save'
+): Promise<void> {
   if (!currentProjectId && !currentSourceCode) return;
   const gen = ++renderGeneration;
   const reqKey = `req_${gen}`;
@@ -1376,7 +2590,7 @@ async function requestServerRender(preserveCamera: boolean): Promise<void> {
     const res = await rpcRequest('tools/call', {
       name: 'render_scad',
       arguments: {
-        ...buildRenderArgs(),
+        ...buildRenderArgs(undefined, recordTrigger),
         requestKey: reqKey,
         supersedeKey: getSupersedeKey('render'),
       },
@@ -1402,7 +2616,7 @@ async function triggerExport(format: ExportFormat): Promise<void> {
       const b64 =
         currentMode === '2d'
           ? await viewer2d.capturePngBase64(SNAPSHOT_MAX_WIDTH)
-          : spatialPins.length > 0
+          : getVisibleViewPins().length > 0
             ? renderer3d.captureAnnotatedPngBase64(collectVisiblePinCallouts(), SNAPSHOT_MAX_WIDTH)
             : renderer3d.capturePngBase64(SNAPSHOT_MAX_WIDTH);
       triggerBrowserDownload(
@@ -1471,6 +2685,8 @@ async function captureAndSaveSnapshot(): Promise<CapturedSnapshot> {
     return { pngBase64: null, snapshotPath: null };
   }
 
+  const iterationLabel = activeDiffRangeLabel || getActiveIterationSummary()?.label || undefined;
+
   try {
     const res = await rpcRequest('tools/call', {
       name: 'render_scad',
@@ -1478,6 +2694,7 @@ async function captureAndSaveSnapshot(): Promise<CapturedSnapshot> {
         action: 'save_snapshot',
         projectId: currentProjectId ?? undefined,
         displayName: currentDisplayName,
+        iterationLabel,
         pngBase64,
       },
     });
@@ -1543,6 +2760,57 @@ async function sendUiMessageWithOptionalImage(params: {
   await rpcRequest('ui/message', textOnly);
 }
 
+async function fetchHistoricalPinCodeDiffs(): Promise<HistoricalCodeDiffEntry[]> {
+  if (isStandaloneMode || !currentModelKey || spatialPins.length === 0) {
+    return [];
+  }
+  const latest = getLatestTimelineIteration();
+  const iterIds = new Set<string>();
+  for (const pin of spatialPins) {
+    if (pin.iterationId && (!latest || pin.iterationId !== latest.id)) {
+      iterIds.add(pin.iterationId);
+    }
+  }
+  if (timelineSelection && timelineSelection.fromId !== timelineSelection.toId) {
+    if (!latest || timelineSelection.fromId !== latest.id) {
+      iterIds.add(timelineSelection.fromId);
+    }
+  }
+  if (iterIds.size === 0) {
+    return [];
+  }
+  try {
+    const res = await rpcRequest('tools/call', {
+      name: 'render_scad',
+      arguments: {
+        action: 'get_iteration_diff_context',
+        modelKey: currentModelKey,
+        iterationIds: [...iterIds],
+        targetIterationId: latest?.id,
+        projectId: currentProjectId ?? undefined,
+      },
+    });
+    const sc = res.structuredContent as
+      | {
+          ok?: boolean;
+          diffs?: Array<{ iterationLabel?: string; targetLabel?: string; unifiedDiff?: string }>;
+        }
+      | undefined;
+    if (!sc?.ok || !Array.isArray(sc.diffs)) {
+      return [];
+    }
+    return sc.diffs
+      .filter((d) => typeof d.unifiedDiff === 'string' && d.unifiedDiff.length > 0)
+      .map((d) => ({
+        iterationLabel: d.iterationLabel || 'historical',
+        targetLabel: d.targetLabel || latest?.label || 'latest',
+        unifiedDiff: d.unifiedDiff || '',
+      }));
+  } catch {
+    return [];
+  }
+}
+
 async function dispatchToAgent(
   mode: 'attach' | 'message' | 'new_thread',
   triggerButton?: HTMLButtonElement
@@ -1563,7 +2831,11 @@ async function dispatchToAgent(
 
   button.disabled = true;
   try {
-    const { pngBase64, snapshotPath } = await captureAndSaveSnapshot();
+    const [{ pngBase64, snapshotPath }, historicalCodeDiffs] = await Promise.all([
+      captureAndSaveSnapshot(),
+      fetchHistoricalPinCodeDiffs(),
+    ]);
+    const activeIter = getActiveIterationSummary();
     const fullTelemetryText = formatSpatialPromptPayload({
       displayName: currentDisplayName,
       mode: currentMode,
@@ -1575,6 +2847,9 @@ async function dispatchToAgent(
       measurement: currentMeasurement,
       xrayMode: currentMode === '3d' && renderer3d.isXRayActive(),
       snapshotPath,
+      activeIterationLabel: activeIter?.label,
+      diffRangeLabel: activeDiffRangeLabel ?? undefined,
+      historicalCodeDiffs: historicalCodeDiffs.length > 0 ? historicalCodeDiffs : undefined,
     });
 
     if (mode === 'attach') {
@@ -1589,8 +2864,7 @@ async function dispatchToAgent(
     }
 
     if (mode === 'message') {
-      // Step 1: Silently inject full CAD telemetry into hidden model context so the user's
-      // chat bubble stays clean while the agent receives exact coordinates, normals, and bounds.
+      // Step 1: Silently inject full CAD telemetry & historical .scad diffs into hidden model context
       let hiddenContextSent = false;
       if (canUpdateModelContext) {
         try {
@@ -1701,7 +2975,12 @@ async function loadAntigravityFile(name: string, resourceUri: string): Promise<v
 }
 
 // Toolbar bindings
-btnRender.addEventListener('click', () => void requestServerRender(true));
+btnRender.addEventListener('click', () => {
+  // Always re-render latest workspace/inline source and record as manual iteration
+  pendingNewIterationId = null;
+  restoreDriftPendingIterId = null;
+  void requestServerRender(true, 'manual');
+});
 btnCancelRender?.addEventListener('click', () => {
   const keyToCancel = activeRequestKey;
   renderGeneration++;
@@ -1764,6 +3043,9 @@ function toggleXRayDisplay(): void {
   xrayMode = !xrayMode;
   renderer3d.setXRayMode(xrayMode);
   updateDisplayPopoverUi();
+  if (spatialPins.length > 0) {
+    updatePinOverlayPositions(true);
+  }
 }
 
 function setDisplayPopoverOpen(open: boolean): void {
@@ -1853,6 +3135,7 @@ function syncActivePinNote(noteText: string): void {
     tagEl.title = tooltip;
     tagEl.classList.toggle('pin-tag-has-note', Boolean(pin.note.trim()));
   }
+  schedulePersistPins();
 }
 
 btnPin.addEventListener('click', () => {
@@ -1915,7 +3198,7 @@ btnPinDelete.addEventListener('click', () => {
 });
 
 btnDiff.addEventListener('click', () => {
-  if (renderer3d.isDiffMode()) {
+  if (renderer3d.isDiffMode() || viewer2d.isDiffMode()) {
     exitDiffMode(true);
   } else {
     void requestServerDiff();
@@ -1931,6 +3214,167 @@ document.querySelectorAll<HTMLButtonElement>('.diff-mode-btn').forEach((btn) => 
   });
 });
 
+// Timeline bar controls: layer chips, follow pill, diff-prev, restore, clear, dual thumbs
+document.querySelectorAll<HTMLButtonElement>('.timeline-layer-chip').forEach((chip) => {
+  chip.addEventListener('click', () => {
+    const layer = chip.dataset.layer as keyof DiffLayerVisibility | undefined;
+    if (!layer) return;
+    diffLayerVisibility = {
+      ...diffLayerVisibility,
+      [layer]: !diffLayerVisibility[layer],
+    };
+    applyDiffLayerVisibilityUi();
+  });
+});
+
+timelineFollowPill?.addEventListener('click', () => {
+  const targetId = pendingNewIterationId || getLatestTimelineIteration()?.id;
+  if (!targetId) return;
+  pendingNewIterationId = null;
+  restoreDriftPendingIterId = null;
+  timelineSelection = { fromId: targetId, toId: targetId };
+  renderTimelineBar(true);
+  void loadIterationById(targetId, true);
+});
+
+btnTimelineDiffPrev?.addEventListener('click', () => {
+  const curId = timelineSelection?.toId || activeIterationId || getLatestTimelineIteration()?.id;
+  if (!curId) return;
+  const prev = findPreviousDiffableIteration(timelineIterations, curId);
+  if (!prev) return;
+  commitTimelineSelection({ fromId: prev.id, toId: curId });
+});
+
+btnTimelineRestore?.addEventListener('click', () => {
+  void handleRestoreSelectedIteration();
+});
+
+btnTimelineClear?.addEventListener('click', () => {
+  void handleClearInlineTimeline();
+});
+
+function bindTimelineThumbInteraction(
+  thumbEl: HTMLButtonElement | null,
+  which: 'from' | 'to'
+): void {
+  if (!thumbEl) return;
+
+  thumbEl.addEventListener('pointerdown', (e) => {
+    if (timelineIterations.length === 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    timelineDraggingThumb = which;
+    const { fromIdx, toIdx } = getNormalizedSelectionIndices(timelineSelection);
+    timelineDragSelection = {
+      fromId: timelineIterations[fromIdx]?.id ?? '',
+      toId: timelineIterations[toIdx]?.id ?? '',
+    };
+    thumbEl.classList.add('dragging');
+    timelineTrack?.classList.add('dragging');
+    try {
+      thumbEl.setPointerCapture(e.pointerId);
+    } catch {
+      // Non-fatal in minimal DOM shims
+    }
+  });
+
+  thumbEl.addEventListener('pointermove', (e) => {
+    if (timelineDraggingThumb !== which || !timelineDragSelection) return;
+    const idx = findClosestDiffableTickIndex(e.clientX);
+    if (idx < 0 || !timelineIterations[idx]) return;
+    const pickedId = timelineIterations[idx].id;
+    const nextSel: TimelineSelection =
+      which === 'from'
+        ? { fromId: pickedId, toId: timelineDragSelection.toId }
+        : { fromId: timelineDragSelection.fromId, toId: pickedId };
+
+    if (
+      nextSel.fromId === timelineDragSelection.fromId &&
+      nextSel.toId === timelineDragSelection.toId
+    ) {
+      return;
+    }
+    timelineDragSelection = nextSel;
+    const { fromIdx, toIdx } = getNormalizedSelectionIndices(nextSel);
+    const orderedFrom = timelineIterations[fromIdx]?.id ?? pickedId;
+    const orderedTo = timelineIterations[toIdx]?.id ?? pickedId;
+    positionTimelineThumbsAndRange();
+    if (timelineRangeBadge) {
+      const fLabel = timelineIterations[fromIdx]?.label ?? '';
+      const tLabel = timelineIterations[toIdx]?.label ?? '';
+      timelineRangeBadge.textContent = orderedFrom === orderedTo ? tLabel : `${fLabel} → ${tLabel}`;
+    }
+    previewInstantDragOverlay(orderedFrom, orderedTo);
+  });
+
+  const endThumbDrag = (e: PointerEvent): void => {
+    if (timelineDraggingThumb !== which) return;
+    timelineDraggingThumb = null;
+    thumbEl.classList.remove('dragging');
+    timelineTrack?.classList.remove('dragging');
+    try {
+      if (thumbEl.hasPointerCapture(e.pointerId)) {
+        thumbEl.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Non-fatal
+    }
+    const committed = timelineDragSelection;
+    timelineDragSelection = null;
+    if (committed && committed.fromId && committed.toId) {
+      commitTimelineSelection(committed);
+    } else {
+      positionTimelineThumbsAndRange();
+    }
+  };
+
+  thumbEl.addEventListener('pointerup', endThumbDrag);
+  thumbEl.addEventListener('pointercancel', endThumbDrag);
+
+  thumbEl.addEventListener('keydown', (e) => {
+    if (timelineIterations.length === 0) return;
+    let delta = 0;
+    if (e.key === 'ArrowLeft') delta = -1;
+    else if (e.key === 'ArrowRight') delta = 1;
+    else if (e.key === 'Home') delta = -timelineIterations.length;
+    else if (e.key === 'End') delta = timelineIterations.length;
+    else return;
+
+    e.preventDefault();
+    const { fromIdx, toIdx } = getNormalizedSelectionIndices(timelineSelection);
+    let cur = which === 'from' ? fromIdx : toIdx;
+    const step = delta < 0 ? -1 : 1;
+    if (e.key === 'Home') {
+      cur = timelineIterations.findIndex((it) => isDiffableIteration(it));
+    } else if (e.key === 'End') {
+      for (let i = timelineIterations.length - 1; i >= 0; i--) {
+        if (isDiffableIteration(timelineIterations[i])) {
+          cur = i;
+          break;
+        }
+      }
+    } else {
+      let next = cur + step;
+      while (next >= 0 && next < timelineIterations.length && !isDiffableIteration(timelineIterations[next])) {
+        next += step;
+      }
+      if (next >= 0 && next < timelineIterations.length) {
+        cur = next;
+      }
+    }
+    if (cur < 0 || cur >= timelineIterations.length) return;
+    const pickedId = timelineIterations[cur].id;
+    const nextSel: TimelineSelection =
+      which === 'from'
+        ? { fromId: pickedId, toId: timelineIterations[toIdx]?.id ?? pickedId }
+        : { fromId: timelineIterations[fromIdx]?.id ?? pickedId, toId: pickedId };
+    commitTimelineSelection(nextSel);
+  });
+}
+
+bindTimelineThumbInteraction(timelineThumbFrom, 'from');
+bindTimelineThumbInteraction(timelineThumbTo, 'to');
+
 exportSelect.addEventListener('change', () => {
   const fmt = exportSelect.value as ExportFormat | '';
   exportSelect.value = '';
@@ -1943,6 +3387,7 @@ btnCustomizer.addEventListener('click', () => {
   renderer3d.resize();
 });
 btnCustomizerReset.addEventListener('click', () => {
+  if (isViewingHistoricalIteration()) return;
   if (customizerDebounce) {
     clearTimeout(customizerDebounce);
     customizerDebounce = undefined;
@@ -1952,6 +3397,7 @@ btnCustomizerReset.addEventListener('click', () => {
   void requestServerRender(true);
 });
 btnCustomizerSave.addEventListener('click', async () => {
+  if (isViewingHistoricalIteration()) return;
   if (customizerDebounce) {
     clearTimeout(customizerDebounce);
     customizerDebounce = undefined;
@@ -1966,7 +3412,7 @@ btnCustomizerSave.addEventListener('click', async () => {
     currentSourceCode = updated;
     customizerOverrides = {};
     customizerSchemaKey = '';
-    await requestServerRender(true);
+    await requestServerRender(true, 'customizer_save');
   } catch (err) {
     renderConsoleLogs([], `Save failed: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -2021,12 +3467,17 @@ window.addEventListener('message', (event: MessageEvent<JsonRpcMessage>) => {
   }
 });
 
-const resizeObserver = new ResizeObserver(() => renderer3d.resize());
+const resizeObserver = new ResizeObserver(() => {
+  renderer3d.resize();
+  positionTimelineThumbsAndRange();
+});
 resizeObserver.observe(viewportContainer);
 
 window.addEventListener('unload', () => {
   if (pinRaycastTimer) clearTimeout(pinRaycastTimer);
   if (pinLimitTimer) clearTimeout(pinLimitTimer);
+  if (pinsSaveTimer) clearTimeout(pinsSaveTimer);
+  if (customizerDebounce) clearTimeout(customizerDebounce);
   resizeObserver.disconnect();
   renderer3d.dispose();
 });

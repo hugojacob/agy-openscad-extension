@@ -34,6 +34,17 @@ description: >-
    artifact/output directory so they can open it directly in a browser or artifact viewer).
 6. When the user wants to visually compare geometric changes against Git `HEAD`
    (or another ref like `HEAD~1` or `main`), or compare before/after OpenSCAD
-   snippets, call `diff_openscad`. It renders the working/after model in green
-   overlaid with the before/`HEAD` model in translucent red, with interactive
-   **Overlay / After / Before** toggles in the viewer.
+   snippets, call `diff_openscad`. It computes a 3-way Manifold CSG diff (or 2D
+   SVG boolean diff) highlighting added geometry in green, removed geometry in
+   ghost red, and unchanged geometry in neutral slate — with full **X-Ray (`X`)**
+   Fresnel support and `Unchanged / Added / Removed` layer toggles.
+7. Every `preview_openscad` call (as well as manual renders, Customizer saves,
+   and syntax-error attempts) is recorded in a per-model **iteration timeline**
+   (up to 50 disk-persisted iterations). Users can scrub or drag the dual-thumb
+   timeline slider to diff any two iterations (`HEAD` or `v1..vN`), inspect
+   internal cavities in X-Ray Diff mode, and restore earlier iterations.
+8. When the user sends spatial pinpoints placed on an older iteration or Diff
+   view (e.g., `#1 [v2]` or `#2 [v3→v8, removed]`), check the hidden model
+   context for exact 3D coordinates, surface normals, diff channel role, and
+   compact unified `.scad` diffs comparing the pinned iteration against the
+   latest source before editing the `.scad` file.

@@ -1037,3 +1037,734 @@ test('repository files, manifests, and built plugin outputs declare MIT License,
   }
 });
 
+function openMcpSession(serverPath: string, extraEnv: NodeJS.ProcessEnv = {}) {
+  const child = spawn('node', [serverPath], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, PLUGIN_ROOT: PLUGIN_DIR, ...extraEnv },
+  });
+  const pending = new Map<number, (msg: Record<string, unknown>) => void>();
+  const buffered = new Map<number, Record<string, unknown>>();
+  let nextId = 1;
+  let lineBuf = '';
+
+  child.stdout.on('data', (chunk: Buffer) => {
+    lineBuf += chunk.toString('utf8');
+    const lines = lineBuf.split('\n');
+    lineBuf = lines.pop() ?? '';
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const parsed = JSON.parse(line) as Record<string, unknown>;
+      const msgId = parsed.id as number | undefined;
+      if (msgId !== undefined) {
+        const resolveWaiter = pending.get(msgId);
+        if (resolveWaiter) {
+          pending.delete(msgId);
+          resolveWaiter(parsed);
+        } else {
+          buffered.set(msgId, parsed);
+        }
+      }
+    }
+  });
+
+  const call = (
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs = 20_000
+  ): Promise<Record<string, unknown>> => {
+    const id = nextId++;
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    const existing = buffered.get(id);
+    if (existing) {
+      buffered.delete(id);
+      return Promise.resolve(existing);
+    }
+    return new Promise((resolveDone, rejectDone) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        rejectDone(new Error(`Timed out waiting for MCP response to ${method} (id=${id})`));
+      }, timeoutMs);
+      pending.set(id, (msg) => {
+        clearTimeout(timer);
+        resolveDone(msg);
+      });
+    });
+  };
+
+  const callTool = async (
+    name: string,
+    args: Record<string, unknown>,
+    timeoutMs = 20_000
+  ): Promise<{
+    isError: boolean;
+    content: Array<{ type: string; text: string }>;
+    structuredContent: Record<string, unknown>;
+  }> => {
+    const resp = await call('tools/call', { name, arguments: args }, timeoutMs);
+    assert.ok(resp.result, `Expected tool result for ${name}, got ${JSON.stringify(resp)}`);
+    return resp.result as {
+      isError: boolean;
+      content: Array<{ type: string; text: string }>;
+      structuredContent: Record<string, unknown>;
+    };
+  };
+
+  const close = async (): Promise<void> => {
+    if (child.exitCode !== null) return;
+    await new Promise<void>((resolveExit) => {
+      const timer = setTimeout(() => {
+        if (child.exitCode === null) child.kill();
+        resolveExit();
+      }, 3000);
+      child.once('exit', () => {
+        clearTimeout(timer);
+        resolveExit();
+      });
+      child.stdin.end();
+    });
+  };
+
+  return { call, callTool, close };
+}
+
+test('mcp-server exposes strictly 4 tools with all 10 consolidated render_scad actions and parameter schemas', async () => {
+  const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
+  const session = openMcpSession(serverPath);
+  try {
+    await session.call('initialize', { protocolVersion: '2025-03-26' });
+    const listResp = await session.call('tools/list', {});
+    const tools = (listResp.result as { tools: Array<Record<string, unknown>> }).tools;
+    assert.equal(tools.length, 4, 'Strictly 4 tools must be exposed (zero new visibility:app tools)');
+    assert.deepEqual(
+      tools.map((t) => t.name),
+      ['preview_openscad', 'diff_openscad', 'view_scad_file', 'render_scad']
+    );
+
+    const renderTool = tools.find((t) => t.name === 'render_scad')!;
+    const props = (
+      renderTool.inputSchema as { properties: Record<string, { enum?: string[] }> }
+    ).properties;
+    assert.deepEqual(props.action.enum, [
+      'render',
+      'cancel',
+      'save_snapshot',
+      'list_iterations',
+      'get_iteration',
+      'diff_iterations',
+      'clear_iterations',
+      'restore_iteration',
+      'save_pins',
+      'get_iteration_diff_context',
+    ]);
+    for (const key of [
+      'recordTrigger',
+      'iterationLabel',
+      'modelKey',
+      'iterationId',
+      'fromIterationId',
+      'toIterationId',
+      'mode',
+      'ref',
+      'expectedCurrentDepsSha256',
+      'force',
+      'pins',
+      'iterationIds',
+      'targetIterationId',
+      'maxChars',
+    ]) {
+      assert.ok(props[key], `render_scad inputSchema missing property "${key}"`);
+    }
+  } finally {
+    await session.close();
+  }
+});
+
+test('mcp-server enforces iteration recording trigger matrix, dedup, error ticks, and cross-restart persistence', async (t) => {
+  const hasWasm =
+    existsSync(join(PLUGIN_DIR, 'wasm/openscad.js')) &&
+    existsSync(join(PLUGIN_DIR, 'wasm/openscad.wasm'));
+  if (!hasWasm) {
+    t.skip('Skipping live recording trigger test because antigravity-plugin/wasm/ is not populated');
+    return;
+  }
+
+  const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
+  const tmpPluginData = mkdtempSync(join(tmpdir(), 'openscad-mcp-iter-rec-'));
+
+  try {
+    const s1 = openMcpSession(serverPath, { PLUGIN_DATA: tmpPluginData });
+    let modelKey = '';
+    let v1Id = '';
+    let v5ErrId = '';
+    try {
+      await s1.call('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: { extensions: { 'io.modelcontextprotocol/ui': {} } },
+      });
+
+      // v1 via preview_openscad (llm)
+      const rV1 = await s1.callTool('preview_openscad', {
+        code: 'cube([10, 10, 10]);',
+        displayName: 'trigger_box.scad',
+      });
+      assert.equal(rV1.isError, false);
+      modelKey = String(rV1.structuredContent.modelKey);
+      assert.match(modelKey, /^[0-9a-f]{64}$/);
+
+      // Duplicate consecutive depsSha256 -> deduplicated (still 1 entry)
+      const rDup = await s1.callTool('preview_openscad', {
+        code: 'cube([10, 10, 10]);',
+        displayName: 'trigger_box.scad',
+      });
+      const dupIters = (rDup.structuredContent.timeline as { iterations: Array<{ id: string }> })
+        .iterations;
+      assert.equal(dupIters.length, 1);
+
+      // v2 via preview_openscad (llm)
+      await s1.callTool('preview_openscad', {
+        code: 'cube([15, 10, 10]);',
+        displayName: 'trigger_box.scad',
+      });
+
+      // Live slider drag (no recordTrigger) -> MUST NOT record
+      const rDrag = await s1.callTool('render_scad', {
+        code: 'cube([17, 10, 10]);',
+        displayName: 'trigger_box.scad',
+      });
+      assert.equal(rDrag.structuredContent.timeline, undefined);
+
+      // Spoofed recordTrigger='llm' from iframe -> MUST NOT record
+      const rSpoof = await s1.callTool('render_scad', {
+        code: 'cube([18, 10, 10]);',
+        displayName: 'trigger_box.scad',
+        recordTrigger: 'llm',
+      });
+      assert.equal(rSpoof.structuredContent.timeline, undefined);
+
+      // view_scad_file -> MUST NOT record
+      await s1.callTool('view_scad_file', {
+        file: { name: 'trigger_box.scad', resourceUri: 'antigravity-file://9/trigger_box.scad' },
+      });
+
+      // v3 via manual Render click
+      await s1.callTool('render_scad', {
+        code: 'cube([20, 10, 10]);',
+        displayName: 'trigger_box.scad',
+        recordTrigger: 'manual',
+      });
+
+      // v4 via Customizer Save
+      await s1.callTool('render_scad', {
+        code: 'w = 24; // [10:40]\ncube([w, 10, 10]);',
+        displayName: 'trigger_box.scad',
+        recordTrigger: 'customizer_save',
+      });
+
+      // v5 syntax error tick (status: 'error')
+      const rErr = await s1.callTool('preview_openscad', {
+        code: 'cube([25, 10, 10]',
+        displayName: 'trigger_box.scad',
+      });
+      assert.equal(rErr.isError, true);
+      assert.equal(rErr.structuredContent.ok, false);
+      const iters = (
+        rErr.structuredContent.timeline as {
+          iterations: Array<{ id: string; label: string; trigger: string; status: string }>;
+        }
+      ).iterations;
+      assert.equal(iters.length, 5);
+      assert.deepEqual(
+        iters.map((it) => `${it.label}:${it.trigger}:${it.status}`),
+        ['v1:llm:ok', 'v2:llm:ok', 'v3:manual:ok', 'v4:customizer_save:ok', 'v5:llm:error']
+      );
+      v1Id = iters[0].id;
+      v5ErrId = iters[4].id;
+    } finally {
+      await s1.close();
+    }
+
+    // Restart MCP server with identical PLUGIN_DATA and verify reload + error tick handling
+    const s2 = openMcpSession(serverPath, { PLUGIN_DATA: tmpPluginData });
+    try {
+      await s2.call('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: { extensions: { 'io.modelcontextprotocol/ui': {} } },
+      });
+
+      const listed = await s2.callTool('render_scad', { action: 'list_iterations', modelKey });
+      assert.equal(listed.isError, false);
+      assert.equal((listed.structuredContent.iterations as unknown[]).length, 5);
+
+      const gotV1 = await s2.callTool('render_scad', {
+        action: 'get_iteration',
+        modelKey,
+        iterationId: v1Id,
+      });
+      assert.equal(gotV1.isError, false);
+      assert.equal(gotV1.structuredContent.status, 'ok');
+      assert.ok(String(gotV1.structuredContent.dataText).includes('OFF'));
+      assert.equal(gotV1.structuredContent.sourceCode, 'cube([10, 10, 10]);');
+
+      const gotV5 = await s2.callTool('render_scad', {
+        action: 'get_iteration',
+        modelKey,
+        iterationId: v5ErrId,
+      });
+      assert.equal(gotV5.isError, false);
+      assert.equal(gotV5.structuredContent.status, 'error');
+      assert.ok(gotV5.structuredContent.errorSummary);
+      assert.equal(gotV5.structuredContent.sourceCode, 'cube([25, 10, 10]');
+
+      const diffErr = await s2.callTool('render_scad', {
+        action: 'diff_iterations',
+        modelKey,
+        fromIterationId: v1Id,
+        toIterationId: v5ErrId,
+      });
+      assert.equal(diffErr.isError, true);
+      assert.equal(diffErr.structuredContent.ok, false);
+      assert.match(String(diffErr.structuredContent.error), /error iteration/i);
+    } finally {
+      await s2.close();
+    }
+  } finally {
+    rmSync(tmpPluginData, { recursive: true, force: true });
+  }
+});
+
+test('mcp-server live 3-way CSG diff (diff_openscad & diff_iterations), internal cavity, Git HEAD baseline, non-manifold fallback, overlay mode, and 2D SVG diff', async (t) => {
+  const hasWasm =
+    existsSync(join(PLUGIN_DIR, 'wasm/openscad.js')) &&
+    existsSync(join(PLUGIN_DIR, 'wasm/openscad.wasm'));
+  if (!hasWasm) {
+    t.skip('Skipping live 3-way CSG / 2D SVG MCP test because antigravity-plugin/wasm/ is not populated');
+    return;
+  }
+
+  const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
+  const tmpPluginData = mkdtempSync(join(tmpdir(), 'openscad-mcp-diff3-data-'));
+  const tmpRepo = mkdtempSync(join(tmpdir(), 'openscad-mcp-diff3-repo-'));
+
+  try {
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    };
+    execFileSync('git', ['init'], { cwd: tmpRepo, env: gitEnv, stdio: 'ignore' });
+    const partPath = join(tmpRepo, 'block.scad');
+    writeFileSync(partPath, 'cube(20);\n'); // 8000 mm^3 at HEAD
+    execFileSync('git', ['add', 'block.scad'], { cwd: tmpRepo, env: gitEnv, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'base block'], { cwd: tmpRepo, env: gitEnv, stdio: 'ignore' });
+
+    const cavityBossCode =
+      'difference() { union() { cube(20); translate([20, 5, 5]) cube(10); } translate([5, 5, 5]) cube(10); }\n';
+    writeFileSync(partPath, cavityBossCode);
+
+    const openNonManifoldCode =
+      'polyhedron(points=[[0,0,0],[10,0,0],[10,10,0],[0,10,0],[0,0,10],[10,0,10],[10,10,10],[0,10,10]], faces=[[0,3,2,1],[0,1,5,4],[2,3,7,6],[1,2,6,5],[0,4,7,3]]);\n';
+
+    const session = openMcpSession(serverPath, { PLUGIN_DATA: tmpPluginData });
+    try {
+      await session.call('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: { extensions: { 'io.modelcontextprotocol/ui': {} } },
+      });
+
+      // 1. Upgraded diff_openscad on Git-tracked file with internal cavity + boss (read-only)
+      const gitDiff = await session.callTool('diff_openscad', { filePath: partPath });
+      assert.equal(gitDiff.isError, false);
+      const gd = gitDiff.structuredContent;
+      assert.equal(gd.isDiff, true);
+      assert.equal(gd.headRef, 'HEAD');
+      assert.equal(gd.computationMode, 'csg3');
+      assert.ok(String(gd.dataText).includes('OFF'));
+      assert.ok(String(gd.headDataText).includes('OFF'));
+      assert.ok(String(gd.unchangedDataText).includes('OFF'));
+      assert.ok(String(gd.addedDataText).includes('OFF'));
+      assert.ok(String(gd.removedDataText).includes('OFF'));
+      const stats = gd.diffStats as {
+        deltaSize: [number, number, number];
+        unchangedVolumeMm3: number;
+        addedVolumeMm3: number;
+        removedVolumeMm3: number;
+        removedTriangles: number;
+      };
+      assert.ok(stats.removedTriangles > 0);
+      assert.ok(Math.abs(stats.unchangedVolumeMm3 - 7000) < 1);
+      assert.ok(Math.abs(stats.addedVolumeMm3 - 1000) < 1);
+      assert.ok(Math.abs(stats.removedVolumeMm3 - 1000) < 1);
+      assert.deepEqual(stats.deltaSize, [10, 0, 0]);
+
+      // 2. Preview working tree records v1 with synthetic Git HEAD prepended at index 0
+      const previewRec = await session.callTool('preview_openscad', { filePath: partPath });
+      const modelKey = String(previewRec.structuredContent.modelKey);
+      const v1Id = String(previewRec.structuredContent.iterationId);
+      const tl = previewRec.structuredContent.timeline as {
+        hasGitHead: boolean;
+        iterations: Array<{ id: string; label: string }>;
+      };
+      assert.equal(tl.hasGitHead, true);
+      assert.deepEqual(
+        tl.iterations.map((it) => `${it.id}:${it.label}`),
+        ['git_head:HEAD', `${v1Id}:v1`]
+      );
+
+      // 3. diff_iterations (git_head -> v1) in both 'overlay' and 'csg3' modes
+      const iterOverlay = await session.callTool('render_scad', {
+        action: 'diff_iterations',
+        modelKey,
+        fromIterationId: 'git_head',
+        toIterationId: v1Id,
+        mode: 'overlay',
+      });
+      assert.equal(iterOverlay.isError, false);
+      assert.equal(iterOverlay.structuredContent.computationMode, 'overlay');
+      assert.equal(iterOverlay.structuredContent.fromLabel, 'HEAD');
+      assert.equal(iterOverlay.structuredContent.toLabel, 'v1');
+      assert.ok(String(iterOverlay.structuredContent.dataText).includes('OFF'));
+      assert.ok(String(iterOverlay.structuredContent.headDataText).includes('OFF'));
+
+      const iterCsg3 = await session.callTool('render_scad', {
+        action: 'diff_iterations',
+        modelKey,
+        fromIterationId: 'git_head',
+        toIterationId: v1Id,
+        mode: 'csg3',
+      });
+      assert.equal(iterCsg3.isError, false);
+      assert.equal(iterCsg3.structuredContent.computationMode, 'csg3');
+      assert.ok(String(iterCsg3.structuredContent.removedDataText).includes('OFF'));
+      const iterStats = iterCsg3.structuredContent.diffStats as {
+        removedVolumeMm3: number;
+        addedVolumeMm3: number;
+      };
+      assert.ok(Math.abs(iterStats.removedVolumeMm3 - 1000) < 1);
+      assert.ok(Math.abs(iterStats.addedVolumeMm3 - 1000) < 1);
+
+      // 4. Non-manifold auto-fallback
+      const nmDiff = await session.callTool('diff_openscad', {
+        beforeCode: openNonManifoldCode,
+        afterCode: 'cube(20);',
+        displayName: 'open_mesh.scad',
+      });
+      assert.equal(nmDiff.isError, false);
+      assert.equal(nmDiff.structuredContent.ok, true);
+      assert.equal(nmDiff.structuredContent.computationMode, 'overlay');
+      assert.equal(nmDiff.structuredContent.fallbackReason, 'non_manifold');
+
+      // 5. 2D SVG diff with empty removed channel ("not a 2D object" -> "")
+      const svgDiff = await session.callTool('diff_openscad', {
+        beforeCode: 'square(10);',
+        afterCode: 'square(20);',
+        displayName: 'plate2d.scad',
+      });
+      assert.equal(svgDiff.isError, false);
+      assert.equal(svgDiff.structuredContent.mode, '2d');
+      assert.equal(svgDiff.structuredContent.format, 'svg');
+      assert.equal(svgDiff.structuredContent.computationMode, 'csg3');
+      assert.ok(String(svgDiff.structuredContent.unchangedDataText).includes('<path'));
+      assert.ok(String(svgDiff.structuredContent.addedDataText).includes('<path'));
+      assert.equal(svgDiff.structuredContent.removedDataText, '');
+    } finally {
+      await session.close();
+    }
+  } finally {
+    rmSync(tmpPluginData, { recursive: true, force: true });
+    rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test('mcp-server consolidated actions: restore_iteration drift guard, save_pins persistence, get_iteration_diff_context, clear_iterations, save_snapshot iterationLabel, and cross-restart iter: deferred mesh', async (t) => {
+  const hasWasm =
+    existsSync(join(PLUGIN_DIR, 'wasm/openscad.js')) &&
+    existsSync(join(PLUGIN_DIR, 'wasm/openscad.wasm'));
+  if (!hasWasm) {
+    t.skip('Skipping live consolidated actions test because antigravity-plugin/wasm/ is not populated');
+    return;
+  }
+
+  const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
+  const tmpPluginData = mkdtempSync(join(tmpdir(), 'openscad-mcp-actions-data-'));
+  const tmpProj = mkdtempSync(join(tmpdir(), 'openscad-mcp-actions-proj-'));
+
+  const makePng = (): string => {
+    const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const ihdrLen = Buffer.alloc(4);
+    ihdrLen.writeUInt32BE(13, 0);
+    const ihdrType = Buffer.from('IHDR', 'ascii');
+    const ihdrData = Buffer.alloc(13);
+    ihdrData.writeUInt32BE(320, 0);
+    ihdrData.writeUInt32BE(240, 4);
+    ihdrData[8] = 8;
+    ihdrData[9] = 6;
+    const ihdrCrc = Buffer.alloc(4);
+    const iend = Buffer.from([
+      0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ]);
+    return Buffer.concat([sig, ihdrLen, ihdrType, ihdrData, ihdrCrc, iend]).toString('base64');
+  };
+
+  try {
+    const scadPath = join(tmpProj, 'bracket.scad');
+    const otherPath = join(tmpProj, 'other.scad');
+    const v1Code = 'width = 10;\ncube([width, 10, 10]);\n';
+    const v2Code = 'width = 25;\ncube([width, 10, 10]);\n';
+    const driftedCode = 'width = 99; // external edit\ncube([width, 10, 10]);\n';
+    writeFileSync(scadPath, v1Code, 'utf8');
+    writeFileSync(otherPath, 'cube(5);\n', 'utf8');
+
+    let modelKey = '';
+    let v1Id = '';
+    let hugeDeferredId = '';
+
+    // Session 1: record v1, v2, large >750 KiB mesh, save_pins, diff context, snapshot tag, security checks
+    const s1 = openMcpSession(serverPath, { PLUGIN_DATA: tmpPluginData });
+    try {
+      await s1.call('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: { extensions: { 'io.modelcontextprotocol/ui': {} } },
+      });
+
+      const rV1 = await s1.callTool('preview_openscad', { filePath: scadPath });
+      modelKey = String(rV1.structuredContent.modelKey);
+      v1Id = String(rV1.structuredContent.iterationId);
+
+      const rOther = await s1.callTool('preview_openscad', { filePath: otherPath });
+      const liveOtherProjId = String(rOther.structuredContent.projectId);
+
+      const rHuge = await s1.callTool('preview_openscad', {
+        code: 'sphere(r=20, $fn=180);',
+        displayName: 'huge_mesh.scad',
+      });
+      assert.equal(rHuge.isError, false);
+      assert.equal(rHuge.structuredContent.meshDeferred, true, 'Large >750 KiB OFF must defer');
+      assert.equal(rHuge.structuredContent.dataText, undefined);
+      hugeDeferredId = String(rHuge.structuredContent.deferredMeshId ?? '');
+      assert.match(hugeDeferredId, /^iter:[0-9a-f]{64}:iter_\d{4,}_[0-9a-f]{8}$/);
+
+      // Update file on disk to v2 and record
+      writeFileSync(scadPath, v2Code, 'utf8');
+      await s1.callTool('preview_openscad', { filePath: scadPath });
+
+      // Live mismatched projectId rejected
+      const mismatchRes = await s1.callTool('render_scad', {
+        action: 'restore_iteration',
+        modelKey,
+        iterationId: v1Id,
+        projectId: liveOtherProjId,
+        force: true,
+      });
+      assert.equal(mismatchRes.isError, true);
+      assert.match(String(mismatchRes.structuredContent.error), /does not match modelKey/i);
+
+      // save_pins
+      const savedPins = await s1.callTool('render_scad', {
+        action: 'save_pins',
+        modelKey,
+        pins: [
+          {
+            uid: 'pin_hist',
+            number: 1,
+            point: [5, 5, 10],
+            normal: [0, 0, 1],
+            faceLabel: '+Z top',
+            boundsOffsets: null,
+            note: 'Chamfer top edge from v1',
+            priorTurn: false,
+            iterationId: v1Id,
+            iterationIndex: 1,
+            iterationLabel: 'v1',
+            diffRangeLabel: 'v1→v2',
+            diffRole: 'removed',
+          },
+        ],
+      });
+      assert.equal(savedPins.isError, false);
+      assert.equal(savedPins.structuredContent.savedCount, 1);
+
+      // get_iteration_diff_context
+      const diffCtx = await s1.callTool('render_scad', {
+        action: 'get_iteration_diff_context',
+        modelKey,
+        iterationIds: [v1Id],
+      });
+      assert.equal(diffCtx.isError, false);
+      const diffs = diffCtx.structuredContent.diffs as Array<{ unifiedDiff: string }>;
+      assert.equal(diffs.length, 1);
+      assert.ok(diffs[0].unifiedDiff.includes('--- v1'));
+      assert.ok(diffs[0].unifiedDiff.includes('+++ v2'));
+      assert.ok(diffs[0].unifiedDiff.includes('@@'));
+
+      // save_snapshot with iterationLabel
+      const snapTagged = await s1.callTool('render_scad', {
+        action: 'save_snapshot',
+        displayName: 'bracket.scad',
+        iterationLabel: 'v1→v2',
+        pngBase64: makePng(),
+      });
+      assert.equal(snapTagged.isError, false);
+      assert.match(String(snapTagged.structuredContent.snapshotPath), /-bracket-v1-to-v2\.png$/);
+
+      // Path traversal modelKey rejected
+      const traversalRes = await s1.callTool('render_scad', {
+        action: 'clear_iterations',
+        modelKey: '../escape',
+      });
+      assert.equal(traversalRes.isError, true);
+    } finally {
+      await s1.close();
+    }
+
+    // Introduce external disk drift before Session 2 (cold server restart!)
+    writeFileSync(scadPath, driftedCode, 'utf8');
+
+    const s2 = openMcpSession(serverPath, { PLUGIN_DATA: tmpPluginData });
+    try {
+      await s2.call('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: { extensions: { 'io.modelcontextprotocol/ui': {} } },
+      });
+
+      // Fetch >750 KiB iter: deferred mesh on a COLD restart (empty RAM cache)
+      const deferredReload = await s2.callTool('render_scad', { deferredMeshId: hugeDeferredId });
+      assert.equal(deferredReload.isError, false);
+      assert.equal(deferredReload.structuredContent.ok, true);
+      assert.ok(String(deferredReload.structuredContent.dataText).includes('OFF'));
+      assert.ok(
+        Buffer.byteLength(String(deferredReload.structuredContent.dataText), 'utf8') > 750 * 1024
+      );
+
+      // list_iterations reloads persisted pins across restart
+      const listReload = await s2.callTool('render_scad', { action: 'list_iterations', modelKey });
+      const persistedPins = listReload.structuredContent.persistedPins as Array<{
+        uid: string;
+        diffRole?: string;
+      }>;
+      assert.equal(persistedPins.length, 1);
+      assert.equal(persistedPins[0].uid, 'pin_hist');
+      assert.equal(persistedPins[0].diffRole, 'removed');
+
+      // restore_iteration WITHOUT force detects drift cleanly without overwriting disk
+      const driftRes = await s2.callTool('render_scad', {
+        action: 'restore_iteration',
+        modelKey,
+        iterationId: v1Id,
+      });
+      assert.equal(driftRes.isError, false);
+      assert.equal(driftRes.structuredContent.ok, true);
+      assert.equal(driftRes.structuredContent.restored, false);
+      assert.equal(driftRes.structuredContent.driftDetected, true);
+      assert.equal(driftRes.structuredContent.sourceCode, v1Code);
+      assert.equal(driftRes.structuredContent.label, 'v1');
+      assert.match(String(driftRes.structuredContent.currentDepsSha256), /^[0-9a-f]{64}$/);
+      assert.equal(readFileSync(scadPath, 'utf8'), driftedCode, 'Drift guard must not overwrite disk');
+
+      // restore_iteration WITH force: true atomically restores v1Code on disk
+      const forceRes = await s2.callTool('render_scad', {
+        action: 'restore_iteration',
+        modelKey,
+        iterationId: v1Id,
+        force: true,
+      });
+      assert.equal(forceRes.isError, false);
+      assert.equal(forceRes.structuredContent.ok, true);
+      assert.equal(forceRes.structuredContent.restored, true);
+      assert.equal(forceRes.structuredContent.driftDetected, false);
+      assert.equal(readFileSync(scadPath, 'utf8'), v1Code);
+
+      // clear_iterations clears persisted timeline
+      const clearRes = await s2.callTool('render_scad', { action: 'clear_iterations', modelKey });
+      assert.equal(clearRes.structuredContent.cleared, true);
+      const afterClear = await s2.callTool('render_scad', { action: 'list_iterations', modelKey });
+      assert.equal((afterClear.structuredContent.iterations as unknown[]).length, 0);
+    } finally {
+      await s2.close();
+    }
+  } finally {
+    rmSync(tmpPluginData, { recursive: true, force: true });
+    rmSync(tmpProj, { recursive: true, force: true });
+  }
+});
+
+test('mcp-server standalone CLI HTML embeds tracked timeline capped at <=10 iterations while keeping live structuredContent lean', async (t) => {
+  const hasWasm =
+    existsSync(join(PLUGIN_DIR, 'wasm/openscad.js')) &&
+    existsSync(join(PLUGIN_DIR, 'wasm/openscad.wasm'));
+  if (!hasWasm) {
+    t.skip('Skipping live standalone HTML timeline test because antigravity-plugin/wasm/ is not populated');
+    return;
+  }
+
+  const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
+  const tmpPluginData = mkdtempSync(join(tmpdir(), 'openscad-mcp-html10-data-'));
+  const tmpHtmlDir = mkdtempSync(join(tmpdir(), 'openscad-mcp-html10-out-'));
+  const htmlPath = join(tmpHtmlDir, 'timeline_cli.html');
+
+  const session = openMcpSession(serverPath, { PLUGIN_DATA: tmpPluginData });
+  try {
+    await session.call('initialize', { protocolVersion: '2025-03-26', capabilities: {} });
+
+    let lastRes:
+      | {
+          isError: boolean;
+          structuredContent: Record<string, unknown>;
+        }
+      | undefined;
+
+    for (let i = 1; i <= 12; i++) {
+      lastRes = await session.callTool('preview_openscad', {
+        code: `cube([${10 + i}, 10, 10]);`,
+        displayName: 'cli_timeline.scad',
+        outputHtmlPath: htmlPath,
+      });
+      assert.equal(lastRes.isError, false);
+    }
+
+    assert.ok(lastRes);
+    assert.equal(lastRes.structuredContent.previewHtmlPath, htmlPath);
+    const liveTl = lastRes.structuredContent.timeline as {
+      iterations: Array<{ label: string }>;
+      standaloneEntries?: unknown;
+    };
+    assert.equal(liveTl.iterations.length, 12);
+    // Live MCP JSON-RPC payload MUST NOT bloat with standalone entries
+    assert.equal(liveTl.standaloneEntries, undefined);
+    assert.equal(lastRes.structuredContent.standaloneTimeline, undefined);
+
+    const htmlText = readFileSync(htmlPath, 'utf8');
+    assert.ok(Buffer.byteLength(htmlText, 'utf8') < 10 * 1024 * 1024);
+
+    const match = htmlText.match(
+      /window\.__OPENSCAD_PRELOADED_PAYLOAD__\s*=\s*(\{[\s\S]*?\});<\/script>/
+    );
+    assert.ok(match, 'Standalone HTML must contain window.__OPENSCAD_PRELOADED_PAYLOAD__');
+    const preloaded = JSON.parse(match[1]) as {
+      timeline?: { standaloneEntries?: Array<{ label: string; dataText?: string; sourceCode?: string }> };
+      standaloneTimeline?: Array<{ label: string; dataText?: string; sourceCode?: string }>;
+    };
+
+    const entries = preloaded.timeline?.standaloneEntries ?? [];
+    const topLevelEntries = preloaded.standaloneTimeline ?? [];
+    assert.equal(entries.length, 10, 'Standalone HTML timeline must be capped at 10 iterations');
+    assert.equal(topLevelEntries.length, 10);
+    assert.deepEqual(
+      entries.map((e) => e.label),
+      ['v3', 'v4', 'v5', 'v6', 'v7', 'v8', 'v9', 'v10', 'v11', 'v12']
+    );
+    assert.deepEqual(
+      topLevelEntries.map((e) => e.label),
+      ['v3', 'v4', 'v5', 'v6', 'v7', 'v8', 'v9', 'v10', 'v11', 'v12']
+    );
+    assert.ok(entries[0].dataText?.includes('OFF'));
+    assert.ok(entries[9].sourceCode?.includes('22'));
+  } finally {
+    await session.close();
+    rmSync(tmpPluginData, { recursive: true, force: true });
+    rmSync(tmpHtmlDir, { recursive: true, force: true });
+  }
+});
+
+

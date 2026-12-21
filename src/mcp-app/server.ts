@@ -3,31 +3,64 @@
 // Licensed under the MIT License. See LICENSE for details.
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { computeDiffStats, formatSignedDelta, isValidGitRef } from '../shared/geometryDiff.ts';
-import { parseOffMesh } from '../shared/offParser.ts';
+import {
+  computeThreeWayDiffStats,
+  formatSignedDelta,
+  isValidGitRef,
+  type ThreeWayDiffStats,
+} from '../shared/geometryDiff.ts';
+import {
+  STANDALONE_MAX_ITERATIONS,
+  isDiffableIteration,
+  selectStandaloneTimelineEntries,
+} from '../shared/iterationHistory.ts';
+import { parseOffMesh, type ParsedMesh } from '../shared/offParser.ts';
 import {
   extractDependencies,
   formatOpenScadValue,
   parseCustomizerParameters,
 } from '../shared/openscadParser.ts';
-import type { RenderBackend, WorkspaceFilePayload } from '../shared/protocol.ts';
+import type {
+  BoundingBox,
+  CustomizerParameter,
+  DiffComputationMode,
+  IterationSummary,
+  LogEntry,
+  RenderBackend,
+  StandaloneTimelineEntry,
+  ThreeWayDiffPayload,
+  TimelineMetadata,
+  WorkspaceFilePayload,
+} from '../shared/protocol.ts';
+import {
+  IterationStore,
+  VALID_MODEL_KEY_RE,
+  computeModelKey,
+  isValidIterationId,
+  isValidModelKey,
+} from './iterationStore.ts';
 import { saveSnapshotPng } from './snapshotStore.ts';
 import {
   WasmWorkerPool,
   computeDepsSha256,
+  computeThreeWayMeshDiff,
+  computeTwoWaySvgDiff,
   resolveWorkerScriptPath,
   type CustomizerOverrideValue,
   type WasmRenderResponse,
@@ -38,6 +71,12 @@ const VIEWER_RESOURCE_URI = 'ui://openscad/viewer.html';
 const SERVER_INFO = { name: 'openscad-preview', version: '1.3.0' };
 const MAX_INLINE_MESH_BYTES = 750 * 1024; // Stay well under Antigravity's 1 MiB trajectory step limit
 const VALID_DEFINE_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const SERVER_DEFERRED_CACHE_MAX_ENTRIES = 64;
+const SERVER_DEFERRED_CACHE_MAX_BYTES = 48 * 1024 * 1024; // 48 MiB
+const SERVER_STANDALONE_TIMELINE_MAX_MESH_BYTES = Math.floor(3.5 * 1024 * 1024); // 3.5 MiB so dual keys stay well under 10 MiB HTML cap
+const SERVER_ITER_DEFERRED_ID_RE = /^iter:([0-9a-f]{64}):(iter_\d{4,}_[0-9a-f]{8})$/;
+const SERVER_MAX_DIFF_CONTEXT_IDS = 16;
+
 let clientSupportsUi = false;
 
 interface JsonRpcRequest {
@@ -48,6 +87,7 @@ interface JsonRpcRequest {
 }
 
 let wasmPool: WasmWorkerPool | null = null;
+let iterationStore: IterationStore | null = null;
 let cachedFonts: BundledFontData[] | null = null;
 const known2dRenderKeys = new Set<string>();
 
@@ -140,9 +180,11 @@ interface CachedDeferredAsset {
   mode: '3d' | '2d';
   format: 'off' | 'svg';
   dataText: string;
+  byteSize: number;
 }
 
 const deferredMeshCache = new Map<string, CachedDeferredAsset>();
+let deferredMeshCacheBytes = 0;
 let deferredCounter = 0;
 
 /** Maps opaque projectId -> model-authorized .scad filePath (prevents arbitrary iframe file reads) */
@@ -164,14 +206,60 @@ function registerAuthorizedProject(absFilePath: string): string {
   return id;
 }
 
-function cacheDeferredAsset(asset: CachedDeferredAsset): string {
-  const id = `mesh_${++deferredCounter}`;
-  deferredMeshCache.set(id, asset);
-  if (deferredMeshCache.size > 5) {
-    const oldest = deferredMeshCache.keys().next().value;
-    if (oldest) deferredMeshCache.delete(oldest);
+function serverGetDeferredAsset(id: string): CachedDeferredAsset | undefined {
+  const existing = deferredMeshCache.get(id);
+  if (!existing) {
+    return undefined;
   }
+  // Promote to MRU tail
+  deferredMeshCache.delete(id);
+  deferredMeshCache.set(id, existing);
+  return existing;
+}
+
+function serverEvictModelDeferredAssets(modelKey: string): void {
+  const prefix = `iter:${modelKey}:`;
+  for (const [key, val] of deferredMeshCache.entries()) {
+    if (key.startsWith(prefix)) {
+      deferredMeshCache.delete(key);
+      deferredMeshCacheBytes = Math.max(0, deferredMeshCacheBytes - val.byteSize);
+    }
+  }
+}
+
+function cacheDeferredAsset(
+  asset: { mode: '3d' | '2d'; format: 'off' | 'svg'; dataText: string },
+  explicitId?: string
+): string {
+  const id = explicitId || `mesh_${++deferredCounter}`;
+  const byteSize = Math.max(64, Buffer.byteLength(asset.dataText, 'utf8'));
+
+  const prev = deferredMeshCache.get(id);
+  if (prev) {
+    deferredMeshCacheBytes = Math.max(0, deferredMeshCacheBytes - prev.byteSize);
+    deferredMeshCache.delete(id);
+  }
+
+  while (
+    deferredMeshCache.size > 0 &&
+    (deferredMeshCache.size >= SERVER_DEFERRED_CACHE_MAX_ENTRIES ||
+      deferredMeshCacheBytes + byteSize > SERVER_DEFERRED_CACHE_MAX_BYTES)
+  ) {
+    const oldestKey = deferredMeshCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = deferredMeshCache.get(oldestKey)!;
+    deferredMeshCache.delete(oldestKey);
+    deferredMeshCacheBytes = Math.max(0, deferredMeshCacheBytes - oldest.byteSize);
+  }
+
+  deferredMeshCache.set(id, { ...asset, byteSize });
+  deferredMeshCacheBytes += byteSize;
   return id;
+}
+
+function serverMakeDiffDeferredKey(dataText: string, role: string): string {
+  const digest = createHash('sha256').update(dataText, 'utf8').digest('hex').slice(0, 16);
+  return `diff:${digest}:${role}`;
 }
 
 const TEXT_EXTENSIONS = new Set(['.scad', '.txt', '.dat', '.svg', '.dxf', '.off', '.csv']);
@@ -212,6 +300,13 @@ function getWasmPool(): WasmWorkerPool {
     });
   }
   return wasmPool;
+}
+
+function getIterationStore(): IterationStore {
+  if (!iterationStore) {
+    iterationStore = new IterationStore();
+  }
+  return iterationStore;
 }
 
 function remember2dRenderKey(key: string): void {
@@ -323,10 +418,96 @@ async function runOpenScad(params: {
   preRunEnv?: Record<string, string>;
   timeoutMs?: number;
   supersedeKey?: string;
+  supersedeGroupId?: string;
   requestKey?: string;
   rpcRequestId?: string | number;
 }): Promise<WasmRenderResponse> {
   return await getWasmPool().render(params);
+}
+
+function serverBuildDefineArgs(
+  backend: RenderBackend,
+  overrides: Record<string, CustomizerOverrideValue>
+): string[] {
+  const args = [`--backend=${backend}`];
+  for (const [k, v] of Object.entries(overrides)) {
+    if (VALID_DEFINE_KEY.test(k)) {
+      args.push('-D', `${k}=${formatOpenScadValue(v)}`);
+    }
+  }
+  return args;
+}
+
+async function serverRenderOffWith2dFallback(params: {
+  files: WorkspaceFilePayload[];
+  entryFile: string;
+  backend: RenderBackend;
+  overrides: Record<string, CustomizerOverrideValue>;
+  timeoutMs?: number;
+  supersedeKey?: string;
+  supersedeGroupId?: string;
+  requestKey?: string;
+  rpcRequestId?: string | number;
+}): Promise<{
+  result: WasmRenderResponse;
+  mode: '3d' | '2d';
+  format: 'off' | 'svg';
+}> {
+  const baseArgs = serverBuildDefineArgs(params.backend, params.overrides);
+  const precomputedDepsHash = computeDepsSha256({
+    entryFile: params.entryFile,
+    files: params.files,
+    overrides: params.overrides,
+  });
+  const known2dKey = `${precomputedDepsHash}:${params.backend}`;
+  const prefer2dDirect = known2dRenderKeys.has(known2dKey);
+  const initialFmt: 'off' | 'svg' = prefer2dDirect ? 'svg' : 'off';
+
+  let result = await runOpenScad({
+    files: params.files,
+    entryFile: params.entryFile,
+    backend: params.backend,
+    args: [...baseArgs],
+    overrides: params.overrides,
+    outputs: [{ path: `/out/model.${initialFmt}`, exportFormat: initialFmt }],
+    timeoutMs: params.timeoutMs,
+    supersedeKey: params.supersedeKey,
+    supersedeGroupId: params.supersedeGroupId,
+    requestKey: params.requestKey,
+    rpcRequestId: params.rpcRequestId,
+  });
+
+  let mode: '3d' | '2d' = initialFmt === 'svg' ? '2d' : '3d';
+  let format: 'off' | 'svg' = initialFmt;
+
+  if (
+    !result.ok &&
+    !result.cancelled &&
+    !result.timedOut &&
+    format === 'off' &&
+    result.rawOutput.some((l) => /not a 3D object/i.test(l))
+  ) {
+    result = await runOpenScad({
+      files: params.files,
+      entryFile: params.entryFile,
+      backend: params.backend,
+      args: [...baseArgs],
+      overrides: params.overrides,
+      outputs: [{ path: '/out/model.svg', exportFormat: 'svg' }],
+      timeoutMs: params.timeoutMs,
+      supersedeKey: params.supersedeKey,
+      supersedeGroupId: params.supersedeGroupId,
+      requestKey: params.requestKey,
+      rpcRequestId: params.rpcRequestId,
+    });
+    mode = '2d';
+    format = 'svg';
+    if (result.ok) {
+      remember2dRenderKey(known2dKey);
+    }
+  }
+
+  return { result, mode, format };
 }
 
 function sanitizeOverrides(
@@ -352,6 +533,455 @@ function sanitizeOverrides(
   return clean;
 }
 
+function serverIsValidIterationId(id: string): boolean {
+  return id === 'git_head' || isValidIterationId(id);
+}
+
+function serverResolveAuthorizedFileForModel(
+  modelKey: string,
+  projectId?: string
+): string | undefined {
+  if (projectId) {
+    const projPath = authorizedProjects.get(projectId);
+    if (!projPath) {
+      throw new Error(`Unknown or expired projectId: "${projectId}"`);
+    }
+    const expectedKey = computeModelKey({ filePath: projPath }).modelKey;
+    if (modelKey && modelKey !== expectedKey) {
+      throw new Error(`projectId "${projectId}" does not match modelKey "${modelKey}".`);
+    }
+    return projPath;
+  }
+
+  if (modelKey && isValidModelKey(modelKey)) {
+    const info = getIterationStore().getModelInfo(modelKey);
+    if (info?.filePath && info.filePath.toLowerCase().endsWith('.scad')) {
+      if (existsSync(info.filePath)) {
+        const real = realpathSync(info.filePath);
+        if (computeModelKey({ filePath: real }).modelKey === modelKey) {
+          return real;
+        }
+        return undefined;
+      }
+      return info.filePath;
+    }
+  }
+
+  return undefined;
+}
+
+function serverResolveGitHeadSummary(
+  absFilePath: string | undefined,
+  displayName: string,
+  defaultMode: '3d' | '2d',
+  ref = 'HEAD'
+): { summary: IterationSummary; sourceCode: string; ref: string } | null {
+  if (!absFilePath || !existsSync(absFilePath)) {
+    return null;
+  }
+  const gitRes = readFileAtGitRefNode(absFilePath, ref);
+  if (!gitRes.ok) {
+    return null;
+  }
+
+  let headFiles: WorkspaceFilePayload[];
+  let entryFile = basename(absFilePath) || 'main.scad';
+  try {
+    const bundle = collectLocalFileBundle(absFilePath);
+    entryFile = bundle.entryFile;
+    headFiles = bundle.files.map((f) =>
+      f.path === entryFile ? { ...f, content: gitRes.content, encoding: 'utf8' as const } : f
+    );
+  } catch {
+    headFiles = [{ path: entryFile, content: gitRes.content, encoding: 'utf8' }];
+  }
+
+  const headDepsSha256 = computeDepsSha256({
+    entryFile,
+    files: headFiles,
+    overrides: {},
+  });
+
+  return {
+    summary: {
+      id: 'git_head',
+      index: 0,
+      label: gitRes.ref === 'HEAD' ? 'HEAD' : gitRes.ref,
+      timestamp: 0,
+      trigger: 'git_head',
+      status: 'ok',
+      mode: defaultMode,
+      depsSha256: headDepsSha256,
+      displayName,
+      hasCachedMesh: false,
+    },
+    sourceCode: gitRes.content,
+    ref: gitRes.ref,
+  };
+}
+
+function serverBuildTimelineMetadata(params: {
+  modelKey: string;
+  isInline: boolean;
+  absFilePath?: string;
+  displayName: string;
+  activeIterationId?: string;
+  recordedIterations?: IterationSummary[];
+  ref?: string;
+}): TimelineMetadata {
+  const store = getIterationStore();
+  const recorded = params.recordedIterations ?? store.listIterations(params.modelKey);
+  const persistedPins = store.getPins(params.modelKey);
+  const latestMode: '3d' | '2d' =
+    recorded.length > 0 ? recorded[recorded.length - 1].mode : '3d';
+
+  const gitHead = !params.isInline
+    ? serverResolveGitHeadSummary(
+        params.absFilePath,
+        params.displayName,
+        latestMode,
+        params.ref ?? 'HEAD'
+      )
+    : null;
+
+  const iterations: IterationSummary[] = gitHead ? [gitHead.summary, ...recorded] : [...recorded];
+
+  return {
+    modelKey: params.modelKey,
+    hasGitHead: Boolean(gitHead),
+    isInline: params.isInline,
+    iterations,
+    ...(params.activeIterationId ? { activeIterationId: params.activeIterationId } : {}),
+    persistedPins,
+  };
+}
+
+function serverBuildStandaloneTimeline(params: {
+  modelKey: string;
+  timeline: TimelineMetadata;
+  activeIds: readonly string[];
+  inlineMeshes?: Record<string, string>;
+  inlineSources?: Record<string, string>;
+}): StandaloneTimelineEntry[] {
+  const store = getIterationStore();
+  const selected = selectStandaloneTimelineEntries(
+    params.timeline.iterations,
+    params.activeIds,
+    STANDALONE_MAX_ITERATIONS
+  );
+
+  interface HydratedSlot {
+    entry: StandaloneTimelineEntry;
+    candidateMesh?: string;
+  }
+
+  const slots: HydratedSlot[] = selected.map((summary) => {
+    const inlineMesh =
+      params.inlineMeshes && Object.hasOwn(params.inlineMeshes, summary.id)
+        ? params.inlineMeshes[summary.id]
+        : undefined;
+    const inlineSource =
+      params.inlineSources && Object.hasOwn(params.inlineSources, summary.id)
+        ? params.inlineSources[summary.id]
+        : undefined;
+
+    if (summary.id === 'git_head') {
+      return {
+        entry: {
+          ...summary,
+          ...(inlineSource !== undefined ? { sourceCode: inlineSource } : {}),
+          hasCachedMesh: Boolean(inlineMesh),
+        },
+        candidateMesh: inlineMesh,
+      };
+    }
+
+    if (isValidIterationId(summary.id)) {
+      const loaded = store.getIteration(params.modelKey, summary.id);
+      if (loaded) {
+        const mesh = inlineMesh ?? loaded.dataText;
+        return {
+          entry: {
+            ...loaded.summary,
+            sourceCode: loaded.sourceCode,
+            logs: loaded.logs,
+            hasCachedMesh: false,
+          },
+          candidateMesh: mesh,
+        };
+      }
+    }
+
+    return {
+      entry: {
+        ...summary,
+        ...(inlineSource !== undefined ? { sourceCode: inlineSource } : {}),
+        hasCachedMesh: false,
+      },
+      candidateMesh: inlineMesh,
+    };
+  });
+
+  // Hydrate meshes within 3.5 MiB budget: activeIds first, then remaining newest-first
+  const activeSet = new Set(params.activeIds);
+  const priorityOrder: number[] = [];
+  for (let i = 0; i < slots.length; i++) {
+    if (activeSet.has(slots[i].entry.id)) {
+      priorityOrder.push(i);
+    }
+  }
+  for (let i = slots.length - 1; i >= 0; i--) {
+    if (!activeSet.has(slots[i].entry.id)) {
+      priorityOrder.push(i);
+    }
+  }
+
+  let usedMeshBytes = 0;
+  for (const idx of priorityOrder) {
+    const slot = slots[idx];
+    if (!slot.candidateMesh) continue;
+    const bytes = Buffer.byteLength(slot.candidateMesh, 'utf8');
+    if (usedMeshBytes + bytes <= SERVER_STANDALONE_TIMELINE_MAX_MESH_BYTES) {
+      slot.entry.dataText = slot.candidateMesh;
+      slot.entry.hasCachedMesh = true;
+      usedMeshBytes += bytes;
+    } else {
+      slot.entry.hasCachedMesh = false;
+    }
+  }
+
+  return slots.map((s) => s.entry);
+}
+
+async function serverResolvePersistedIterationMesh(
+  modelKey: string,
+  iterationId: string,
+  options?: {
+    timeoutMs?: number;
+    supersedeKey?: string;
+    supersedeGroupId?: string;
+    requestKey?: string;
+    rpcRequestId?: string | number;
+  }
+): Promise<{
+  mode: '3d' | '2d';
+  format: 'off' | 'svg';
+  dataText: string;
+  bounds?: BoundingBox;
+  triangleCount?: number;
+  cacheHit: boolean;
+} | null> {
+  if (!isValidModelKey(modelKey) || !isValidIterationId(iterationId)) {
+    return null;
+  }
+  const store = getIterationStore();
+  const loaded = store.getIteration(modelKey, iterationId);
+  if (!loaded || loaded.summary.status !== 'ok') {
+    return null;
+  }
+  if (!loaded.needsRerender && loaded.dataText !== undefined) {
+    return {
+      mode: loaded.summary.mode,
+      format: loaded.format,
+      dataText: loaded.dataText,
+      bounds: loaded.summary.bounds,
+      triangleCount: loaded.summary.triangleCount,
+      cacheHit: true,
+    };
+  }
+
+  // Transparently re-render evicted mesh from stored .scad bundle via WASM
+  const rendered = await serverRenderOffWith2dFallback({
+    files: loaded.files,
+    entryFile: loaded.entryFile,
+    backend: loaded.backend,
+    overrides: loaded.overrides,
+    timeoutMs: options?.timeoutMs,
+    supersedeKey: options?.supersedeKey,
+    supersedeGroupId: options?.supersedeGroupId,
+    requestKey: options?.requestKey,
+    rpcRequestId: options?.rpcRequestId,
+  });
+
+  if (!rendered.result.ok || !rendered.result.data) {
+    return null;
+  }
+
+  const dataText = Buffer.from(rendered.result.data).toString('utf8');
+  let bounds: BoundingBox | undefined = loaded.summary.bounds;
+  let triangleCount: number | undefined = loaded.summary.triangleCount;
+  if (rendered.format === 'off') {
+    try {
+      const parsed = parseOffMesh(dataText);
+      bounds = parsed.bounds;
+      triangleCount = parsed.triangleCount;
+    } catch {
+      // Preserve prior metadata if parse fails
+    }
+  }
+
+  store.cacheIterationMesh(modelKey, iterationId, {
+    mode: rendered.mode,
+    format: rendered.format,
+    dataText,
+    bounds,
+    triangleCount,
+  });
+
+  return {
+    mode: rendered.mode,
+    format: rendered.format,
+    dataText,
+    bounds,
+    triangleCount,
+    cacheHit: rendered.result.cacheHit,
+  };
+}
+
+interface ServerDiffChannelBudgetResult {
+  dataText?: string;
+  headDataText?: string;
+  unchangedDataText?: string;
+  addedDataText?: string;
+  removedDataText?: string;
+  meshDeferred: boolean;
+  deferredMeshId?: string;
+  headMeshDeferred: boolean;
+  deferredHeadMeshId?: string;
+  unchangedMeshDeferred?: boolean;
+  deferredUnchangedMeshId?: string;
+  addedMeshDeferred?: boolean;
+  deferredAddedMeshId?: string;
+  removedMeshDeferred?: boolean;
+  deferredRemovedMeshId?: string;
+}
+
+function serverApplyDiffInlineBudget(params: {
+  mode: '3d' | '2d';
+  format: 'off' | 'svg';
+  computationMode: DiffComputationMode;
+  omitLargeMesh: boolean;
+  afterText: string;
+  beforeText: string;
+  unchangedText?: string;
+  addedText?: string;
+  removedText?: string;
+  afterDeferredKey?: string;
+  beforeDeferredKey?: string;
+}): ServerDiffChannelBudgetResult {
+  const isCsg3 = params.computationMode === 'csg3';
+  const unchangedStr = isCsg3 ? (params.unchangedText ?? '') : undefined;
+  const addedStr = isCsg3 ? (params.addedText ?? '') : undefined;
+  const removedStr = isCsg3 ? (params.removedText ?? '') : undefined;
+
+  let totalBytes =
+    Buffer.byteLength(params.afterText, 'utf8') + Buffer.byteLength(params.beforeText, 'utf8');
+  if (unchangedStr) totalBytes += Buffer.byteLength(unchangedStr, 'utf8');
+  if (addedStr) totalBytes += Buffer.byteLength(addedStr, 'utf8');
+  if (removedStr) totalBytes += Buffer.byteLength(removedStr, 'utf8');
+
+  if (!params.omitLargeMesh || totalBytes <= MAX_INLINE_MESH_BYTES) {
+    return {
+      dataText: params.afterText,
+      headDataText: params.beforeText,
+      ...(isCsg3
+        ? {
+            unchangedDataText: unchangedStr,
+            addedDataText: addedStr,
+            removedDataText: removedStr,
+            unchangedMeshDeferred: false,
+            addedMeshDeferred: false,
+            removedMeshDeferred: false,
+          }
+        : {}),
+      meshDeferred: false,
+      headMeshDeferred: false,
+    };
+  }
+
+  // Defer ALL non-empty channels together (preserving pre-M4 viewer.ts compatibility on dataText+headDataText)
+  const afterKey = params.afterDeferredKey || serverMakeDiffDeferredKey(params.afterText, 'after');
+  const beforeKey =
+    params.beforeDeferredKey || serverMakeDiffDeferredKey(params.beforeText, 'before');
+
+  const deferredMeshId = cacheDeferredAsset(
+    { mode: params.mode, format: params.format, dataText: params.afterText },
+    afterKey
+  );
+  const deferredHeadMeshId = cacheDeferredAsset(
+    { mode: params.mode, format: params.format, dataText: params.beforeText },
+    beforeKey
+  );
+
+  const out: ServerDiffChannelBudgetResult = {
+    dataText: undefined,
+    headDataText: undefined,
+    meshDeferred: true,
+    deferredMeshId,
+    headMeshDeferred: true,
+    deferredHeadMeshId,
+  };
+
+  if (isCsg3) {
+    if (unchangedStr && unchangedStr.length > 0) {
+      out.unchangedDataText = undefined;
+      out.unchangedMeshDeferred = true;
+      out.deferredUnchangedMeshId = cacheDeferredAsset(
+        { mode: params.mode, format: params.format, dataText: unchangedStr },
+        serverMakeDiffDeferredKey(unchangedStr, 'unchanged')
+      );
+    } else {
+      out.unchangedDataText = '';
+      out.unchangedMeshDeferred = false;
+    }
+
+    if (addedStr && addedStr.length > 0) {
+      out.addedDataText = undefined;
+      out.addedMeshDeferred = true;
+      out.deferredAddedMeshId = cacheDeferredAsset(
+        { mode: params.mode, format: params.format, dataText: addedStr },
+        serverMakeDiffDeferredKey(addedStr, 'added')
+      );
+    } else {
+      out.addedDataText = '';
+      out.addedMeshDeferred = false;
+    }
+
+    if (removedStr && removedStr.length > 0) {
+      out.removedDataText = undefined;
+      out.removedMeshDeferred = true;
+      out.deferredRemovedMeshId = cacheDeferredAsset(
+        { mode: params.mode, format: params.format, dataText: removedStr },
+        serverMakeDiffDeferredKey(removedStr, 'removed')
+      );
+    } else {
+      out.removedDataText = '';
+      out.removedMeshDeferred = false;
+    }
+  }
+
+  return out;
+}
+
+function serverWriteFileAtomic(absPath: string, content: string): void {
+  const dir = dirname(absPath);
+  const tmpPath = join(
+    dir,
+    `.${basename(absPath)}.openscad-restore-${process.pid}-${Date.now()}.tmp`
+  );
+  try {
+    writeFileSync(tmpPath, content, 'utf8');
+    renameSync(tmpPath, absPath);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup error
+    }
+    throw err;
+  }
+}
+
 async function evaluateScad(params: {
   code?: string;
   filePath?: string;
@@ -363,6 +993,7 @@ async function evaluateScad(params: {
   omitLargeMesh?: boolean;
   writeHtmlPreview?: boolean;
   outputHtmlPath?: string;
+  recordTrigger?: 'llm' | 'manual' | 'customizer_save';
   requestKey?: string;
   supersedeKey?: string;
   timeoutMs?: number;
@@ -377,6 +1008,7 @@ async function evaluateScad(params: {
   let sourceCode = params.code ?? '';
   let files: WorkspaceFilePayload[] = [];
   let projectId: string | undefined = params.projectId;
+  let absEntry: string | undefined;
 
   if (!params.filePath && !projectId && !sourceCode.trim()) {
     return {
@@ -410,6 +1042,7 @@ async function evaluateScad(params: {
 
     if (resolvedFilePath) {
       const bundle = collectLocalFileBundle(resolvedFilePath);
+      absEntry = bundle.absEntry;
       entryFile = bundle.entryFile;
       sourceCode = bundle.sourceCode;
       files = bundle.files;
@@ -419,13 +1052,16 @@ async function evaluateScad(params: {
       files = [{ path: entryFile, content: sourceCode, encoding: 'utf8' }];
     }
 
+    const shouldRecord =
+      Boolean(params.recordTrigger) &&
+      (!params.exportFormat || params.exportFormat === 'off' || params.exportFormat === 'svg');
+    const modelIdentity = computeModelKey({
+      filePath: absEntry,
+      displayName,
+    });
+
     const parameters = parseCustomizerParameters(sourceCode);
-    const baseArgs = [`--backend=${backend}`];
-    for (const [k, v] of Object.entries(overrides)) {
-      if (VALID_DEFINE_KEY.test(k)) {
-        baseArgs.push('-D', `${k}=${formatOpenScadValue(v)}`);
-      }
-    }
+    const baseArgs = serverBuildDefineArgs(backend, overrides);
 
     const precomputedDepsHash = computeDepsSha256({ entryFile, files, overrides });
     const known2dKey = `${precomputedDepsHash}:${backend}`;
@@ -475,6 +1111,7 @@ async function evaluateScad(params: {
       }
     }
 
+    // Measure render duration BEFORE disk persistence or HTML export so cache hits stay <10 ms
     const durationMs = Math.round(performance.now() - start);
     if (!result.ok || !result.data) {
       const errText =
@@ -486,6 +1123,42 @@ async function evaluateScad(params: {
         : result.timedOut
           ? 'OpenSCAD render timed out'
           : 'OpenSCAD render failed';
+
+      let errorTimeline: TimelineMetadata | undefined;
+      let recordedErrorId: string | undefined;
+      if (shouldRecord && !result.cancelled && !result.superseded && params.recordTrigger) {
+        try {
+          const rec = getIterationStore().recordIteration({
+            filePath: absEntry,
+            displayName,
+            trigger: params.recordTrigger,
+            status: 'error',
+            mode,
+            format: mode === '2d' ? 'svg' : 'off',
+            backend,
+            depsSha256: result.depsSha256,
+            entryFile,
+            sourceCode,
+            files,
+            overrides,
+            parameters,
+            logs: result.logs,
+            errorSummary: errText,
+          });
+          recordedErrorId = rec.iteration.id;
+          errorTimeline = serverBuildTimelineMetadata({
+            modelKey: rec.modelKey,
+            isInline: rec.isInline,
+            absFilePath: absEntry,
+            displayName,
+            activeIterationId: rec.iteration.id,
+            recordedIterations: rec.iterations,
+          });
+        } catch {
+          // Never mask original render error if timeline storage fails
+        }
+      }
+
       return {
         isError: !result.cancelled,
         content: [{ type: 'text', text: `${prefix} (${durationMs} ms): ${errText}` }],
@@ -498,6 +1171,9 @@ async function evaluateScad(params: {
           displayName,
           sourceCode,
           projectId,
+          ...(shouldRecord ? { modelKey: modelIdentity.modelKey } : {}),
+          ...(recordedErrorId ? { iterationId: recordedErrorId } : {}),
+          ...(errorTimeline ? { timeline: errorTimeline } : {}),
           parameters,
           overrides,
           logs: result.logs,
@@ -509,7 +1185,7 @@ async function evaluateScad(params: {
     }
 
     let summary = `Rendered ${displayName} (${mode.toUpperCase()} ${actualFormat.toUpperCase()}) in ${durationMs} ms.`;
-    let bounds: ReturnType<typeof parseOffMesh>['bounds'] | undefined;
+    let bounds: BoundingBox | undefined;
     let triangleCount: number | undefined;
     let dataText: string | undefined;
     let fullDataText: string | undefined;
@@ -527,21 +1203,71 @@ async function evaluateScad(params: {
         `Rendered ${displayName} in ${durationMs} ms${result.cacheHit ? ' (cached)' : ''} — ` +
         `${sx.toFixed(1)} × ${sy.toFixed(1)} × ${sz.toFixed(1)} mm, ` +
         `${mesh.triangleCount.toLocaleString()} triangles.`;
-      if (!params.omitLargeMesh || result.data.byteLength <= MAX_INLINE_MESH_BYTES) {
-        dataText = offStr;
-      } else {
-        deferredMeshId = cacheDeferredAsset({ mode: '3d', format: 'off', dataText: offStr });
-      }
     } else if (actualFormat === 'svg') {
-      const svgStr = Buffer.from(result.data).toString('utf8');
-      fullDataText = svgStr;
-      if (!params.omitLargeMesh || result.data.byteLength <= MAX_INLINE_MESH_BYTES) {
-        dataText = svgStr;
-      } else {
-        deferredMeshId = cacheDeferredAsset({ mode: '2d', format: 'svg', dataText: svgStr });
-      }
+      fullDataText = Buffer.from(result.data).toString('utf8');
     } else {
       dataBase64 = Buffer.from(result.data).toString('base64');
+    }
+
+    let timeline: TimelineMetadata | undefined;
+    let activeIterationId: string | undefined;
+    let recordedModelKey: string | undefined;
+
+    if (
+      shouldRecord &&
+      params.recordTrigger &&
+      (actualFormat === 'off' || actualFormat === 'svg') &&
+      fullDataText !== undefined
+    ) {
+      try {
+        const rec = getIterationStore().recordIteration({
+          filePath: absEntry,
+          displayName,
+          trigger: params.recordTrigger,
+          status: 'ok',
+          mode,
+          format: actualFormat,
+          backend,
+          depsSha256: result.depsSha256,
+          entryFile,
+          sourceCode,
+          files,
+          overrides,
+          parameters,
+          logs: result.logs,
+          triangleCount,
+          bounds,
+          dataText: fullDataText,
+        });
+        recordedModelKey = rec.modelKey;
+        activeIterationId = rec.iteration.id;
+        timeline = serverBuildTimelineMetadata({
+          modelKey: rec.modelKey,
+          isInline: rec.isInline,
+          absFilePath: absEntry,
+          displayName,
+          activeIterationId: rec.iteration.id,
+          recordedIterations: rec.iterations,
+        });
+      } catch {
+        // Proceed without failing render if disk store is unavailable
+      }
+    }
+
+    if ((actualFormat === 'off' || actualFormat === 'svg') && fullDataText !== undefined) {
+      const byteLen = Buffer.byteLength(fullDataText, 'utf8');
+      if (!params.omitLargeMesh || byteLen <= MAX_INLINE_MESH_BYTES) {
+        dataText = fullDataText;
+      } else {
+        const iterDeferredKey =
+          recordedModelKey && activeIterationId
+            ? `iter:${recordedModelKey}:${activeIterationId}`
+            : undefined;
+        deferredMeshId = cacheDeferredAsset(
+          { mode, format: actualFormat, dataText: fullDataText },
+          iterDeferredKey
+        );
+      }
     }
 
     const warnCount = result.logs.filter((l) => l.severity === 'warning').length;
@@ -556,6 +1282,8 @@ async function evaluateScad(params: {
       displayName,
       sourceCode,
       projectId,
+      ...(recordedModelKey ? { modelKey: recordedModelKey } : {}),
+      ...(activeIterationId ? { iterationId: activeIterationId } : {}),
       parameters,
       overrides,
       bounds,
@@ -568,6 +1296,7 @@ async function evaluateScad(params: {
       dataBase64,
       meshDeferred: (actualFormat === 'off' || actualFormat === 'svg') && dataText === undefined,
       deferredMeshId,
+      ...(timeline ? { timeline } : {}),
     };
 
     if (
@@ -576,12 +1305,38 @@ async function evaluateScad(params: {
       fullDataText
     ) {
       try {
+        let standaloneTimeline: StandaloneTimelineEntry[] | undefined;
+        let htmlTimeline: TimelineMetadata | undefined = timeline;
+
+        if (timeline && recordedModelKey) {
+          let inlineSources: Record<string, string> | undefined;
+          if (timeline.hasGitHead && absEntry) {
+            const gitHeadRes = readFileAtGitRefNode(absEntry, 'HEAD');
+            if (gitHeadRes.ok) {
+              inlineSources = { git_head: gitHeadRes.content };
+            }
+          }
+          standaloneTimeline = serverBuildStandaloneTimeline({
+            modelKey: recordedModelKey,
+            timeline,
+            activeIds: activeIterationId ? [activeIterationId] : [],
+            inlineMeshes: activeIterationId ? { [activeIterationId]: fullDataText } : undefined,
+            inlineSources,
+          });
+          htmlTimeline = {
+            ...timeline,
+            standaloneEntries: standaloneTimeline,
+          };
+        }
+
         const previewHtmlPath = writeStandalonePreviewHtml(
           {
             ...structuredContent,
             dataText: fullDataText,
             meshDeferred: false,
             deferredMeshId: undefined,
+            ...(htmlTimeline ? { timeline: htmlTimeline } : {}),
+            ...(standaloneTimeline ? { standaloneTimeline } : {}),
           },
           displayName,
           params.outputHtmlPath
@@ -706,6 +1461,183 @@ function readFileAtGitRefNode(
   }
 }
 
+async function serverExecuteDiffComputation(params: {
+  mode: '3d' | '2d';
+  requestedMode: DiffComputationMode;
+  beforeText: string;
+  afterText: string;
+  backend: RenderBackend;
+  timeoutMs?: number;
+  supersedeKey?: string;
+  requestKey?: string;
+  rpcRequestId?: string | number;
+}): Promise<{
+  ok: boolean;
+  cancelled?: boolean;
+  superseded?: boolean;
+  timedOut?: boolean;
+  error?: string;
+  computationMode: DiffComputationMode;
+  fallbackReason?: string;
+  unchangedText?: string;
+  addedText?: string;
+  removedText?: string;
+  diffStats?: ThreeWayDiffStats;
+  currentMesh?: ParsedMesh;
+  headMesh?: ParsedMesh;
+  logs: LogEntry[];
+  csgCacheHit: boolean;
+}> {
+  if (params.mode === '3d') {
+    const currentMesh = parseOffMesh(params.afterText);
+    const headMesh = parseOffMesh(params.beforeText);
+
+    if (params.requestedMode === 'overlay') {
+      const diffStats = computeThreeWayDiffStats({
+        currentMesh,
+        headMesh,
+        computationMode: 'overlay',
+      });
+      return {
+        ok: true,
+        computationMode: 'overlay',
+        diffStats,
+        currentMesh,
+        headMesh,
+        logs: [],
+        csgCacheHit: false,
+      };
+    }
+
+    const csgRes = await computeThreeWayMeshDiff(
+      getWasmPool(),
+      params.beforeText,
+      params.afterText,
+      {
+        backend: params.backend,
+        timeoutMs: params.timeoutMs,
+        supersedeKey: params.supersedeKey,
+        requestKey: params.requestKey,
+        rpcRequestId: params.rpcRequestId,
+      }
+    );
+
+    if (csgRes.cancelled || csgRes.superseded) {
+      return {
+        ok: false,
+        cancelled: true,
+        superseded: Boolean(csgRes.superseded),
+        error: csgRes.error || 'OpenSCAD diff cancelled.',
+        computationMode: 'overlay',
+        currentMesh,
+        headMesh,
+        logs: csgRes.logs,
+        csgCacheHit: false,
+      };
+    }
+
+    if (!csgRes.ok) {
+      const fallbackStats = computeThreeWayDiffStats({
+        currentMesh,
+        headMesh,
+        computationMode: 'overlay',
+        fallbackReason: csgRes.fallbackReason || 'csg_failed',
+      });
+      return {
+        ok: true,
+        computationMode: 'overlay',
+        fallbackReason: csgRes.fallbackReason || 'csg_failed',
+        diffStats: fallbackStats,
+        currentMesh,
+        headMesh,
+        logs: csgRes.logs,
+        csgCacheHit: false,
+      };
+    }
+
+    const diffStats =
+      csgRes.diffStats ??
+      computeThreeWayDiffStats({
+        currentMesh,
+        headMesh,
+        computationMode: csgRes.computationMode,
+        fallbackReason: csgRes.fallbackReason,
+      });
+
+    return {
+      ok: true,
+      timedOut: csgRes.timedOut,
+      computationMode: csgRes.computationMode,
+      fallbackReason: csgRes.fallbackReason,
+      unchangedText: csgRes.computationMode === 'csg3' ? csgRes.unchangedOff : undefined,
+      addedText: csgRes.computationMode === 'csg3' ? csgRes.addedOff : undefined,
+      removedText: csgRes.computationMode === 'csg3' ? csgRes.removedOff : undefined,
+      diffStats,
+      currentMesh,
+      headMesh,
+      logs: csgRes.logs,
+      csgCacheHit: csgRes.cacheHit,
+    };
+  }
+
+  // 2D SVG diff
+  if (params.requestedMode === 'overlay') {
+    return {
+      ok: true,
+      computationMode: 'overlay',
+      logs: [],
+      csgCacheHit: false,
+    };
+  }
+
+  const svgRes = await computeTwoWaySvgDiff(
+    getWasmPool(),
+    params.beforeText,
+    params.afterText,
+    {
+      backend: params.backend,
+      timeoutMs: params.timeoutMs,
+      supersedeKey: params.supersedeKey,
+      requestKey: params.requestKey,
+      rpcRequestId: params.rpcRequestId,
+    }
+  );
+
+  if (svgRes.cancelled || svgRes.superseded) {
+    return {
+      ok: false,
+      cancelled: true,
+      superseded: Boolean(svgRes.superseded),
+      error: svgRes.error || 'OpenSCAD 2D diff cancelled.',
+      computationMode: 'overlay',
+      logs: svgRes.logs,
+      csgCacheHit: false,
+    };
+  }
+
+  if (!svgRes.ok) {
+    return {
+      ok: true,
+      computationMode: 'overlay',
+      fallbackReason: svgRes.fallbackReason || 'csg_failed',
+      logs: svgRes.logs,
+      csgCacheHit: false,
+    };
+  }
+
+  return {
+    ok: true,
+    timedOut: svgRes.timedOut,
+    computationMode: svgRes.computationMode,
+    fallbackReason: svgRes.fallbackReason,
+    unchangedText: svgRes.computationMode === 'csg3' ? svgRes.unchangedSvg : undefined,
+    addedText: svgRes.computationMode === 'csg3' ? svgRes.addedSvg : undefined,
+    removedText: svgRes.computationMode === 'csg3' ? svgRes.removedSvg : undefined,
+    logs: svgRes.logs,
+    csgCacheHit: svgRes.cacheHit,
+  };
+}
+
 async function evaluateScadDiff(params: {
   filePath?: string;
   projectId?: string;
@@ -715,6 +1647,7 @@ async function evaluateScadDiff(params: {
   displayName?: string;
   backend?: RenderBackend;
   overrides?: Record<string, CustomizerOverrideValue>;
+  computationMode?: DiffComputationMode;
   omitLargeMesh?: boolean;
   writeHtmlPreview?: boolean;
   outputHtmlPath?: string;
@@ -727,6 +1660,8 @@ async function evaluateScadDiff(params: {
   const backend: RenderBackend = params.backend === 'cgal' ? 'cgal' : 'manifold';
   const overrides = params.overrides ?? {};
   const requestedRef = params.ref?.trim() || 'HEAD';
+  const requestedMode: DiffComputationMode =
+    params.computationMode === 'overlay' ? 'overlay' : 'csg3';
 
   let entryFile = 'main.scad';
   let displayName = params.displayName || 'model.scad';
@@ -735,6 +1670,7 @@ async function evaluateScadDiff(params: {
   let currentFiles: WorkspaceFilePayload[] = [];
   let headFiles: WorkspaceFilePayload[] = [];
   let projectId: string | undefined = params.projectId;
+  let absEntry: string | undefined;
   let headRef = requestedRef;
 
   try {
@@ -747,6 +1683,7 @@ async function evaluateScadDiff(params: {
 
     if (resolvedFilePath) {
       const bundle = collectLocalFileBundle(resolvedFilePath);
+      absEntry = bundle.absEntry;
       entryFile = bundle.entryFile;
       currentSource = bundle.sourceCode;
       currentFiles = bundle.files;
@@ -799,30 +1736,45 @@ async function evaluateScadDiff(params: {
       };
     }
 
-    const baseArgs = [`--backend=${backend}`];
-    for (const [k, v] of Object.entries(overrides)) {
-      if (VALID_DEFINE_KEY.test(k)) {
-        baseArgs.push('-D', `${k}=${formatOpenScadValue(v)}`);
-      }
+    const pool = getWasmPool();
+    const renderGroupId = pool.createSupersedeGroupId();
+    if (params.supersedeKey) {
+      pool.supersede(params.supersedeKey, renderGroupId);
     }
 
-    const currentRender = await runOpenScad({
-      files: currentFiles,
-      entryFile,
-      backend,
-      args: [...baseArgs],
-      overrides,
-      outputs: [{ path: '/out/model.off', exportFormat: 'off' }],
-      timeoutMs: params.timeoutMs,
-      supersedeKey: params.supersedeKey,
-      requestKey: params.requestKey,
-      rpcRequestId: params.rpcRequestId,
-    });
+    const [currentWrapped, headWrapped] = await Promise.all([
+      serverRenderOffWith2dFallback({
+        files: currentFiles,
+        entryFile,
+        backend,
+        overrides,
+        timeoutMs: params.timeoutMs,
+        supersedeKey: params.supersedeKey,
+        supersedeGroupId: renderGroupId,
+        requestKey: params.requestKey,
+        rpcRequestId: params.rpcRequestId,
+      }),
+      serverRenderOffWith2dFallback({
+        files: headFiles,
+        entryFile,
+        backend,
+        overrides,
+        timeoutMs: params.timeoutMs,
+        supersedeKey: params.supersedeKey,
+        supersedeGroupId: renderGroupId,
+        requestKey: params.requestKey,
+        rpcRequestId: params.rpcRequestId,
+      }),
+    ]);
+
+    const currentRender = currentWrapped.result;
+    const headRender = headWrapped.result;
+
     if (!currentRender.ok || !currentRender.data) {
       const errText =
         currentRender.error ||
         currentRender.logs.find((l) => l.severity === 'error')?.message ||
-        'Working tree OpenSCAD model failed to produce 3D geometry.';
+        'Working tree OpenSCAD model failed to produce geometry.';
       return {
         isError: !currentRender.cancelled,
         content: [
@@ -849,23 +1801,11 @@ async function evaluateScadDiff(params: {
       };
     }
 
-    const headRender = await runOpenScad({
-      files: headFiles,
-      entryFile,
-      backend,
-      args: [...baseArgs],
-      overrides,
-      outputs: [{ path: '/out/model.off', exportFormat: 'off' }],
-      timeoutMs: params.timeoutMs,
-      supersedeKey: params.supersedeKey,
-      requestKey: params.requestKey,
-      rpcRequestId: params.rpcRequestId,
-    });
     if (!headRender.ok || !headRender.data) {
       const errText =
         headRender.error ||
         headRender.logs.find((l) => l.severity === 'error')?.message ||
-        `Git ${headRef} OpenSCAD model failed to produce 3D geometry.`;
+        `Git ${headRef} OpenSCAD model failed to produce geometry.`;
       return {
         isError: !headRender.cancelled,
         content: [
@@ -892,78 +1832,203 @@ async function evaluateScadDiff(params: {
       };
     }
 
-    const durationMs = Math.round(performance.now() - start);
-    const currentOffStr = Buffer.from(currentRender.data).toString('utf8');
-    const headOffStr = Buffer.from(headRender.data).toString('utf8');
-    const currentMesh = parseOffMesh(currentOffStr);
-    const headMesh = parseOffMesh(headOffStr);
-    const diffStats = computeDiffStats(currentMesh, headMesh);
-    const combinedLogs = [...currentRender.logs, ...headRender.logs];
-    const parameters = parseCustomizerParameters(currentSource);
-
-    const combinedBytes = currentRender.data.byteLength + headRender.data.byteLength;
-    let dataText: string | undefined;
-    let headDataText: string | undefined;
-    let deferredMeshId: string | undefined;
-    let deferredHeadMeshId: string | undefined;
-
-    if (!params.omitLargeMesh || combinedBytes <= MAX_INLINE_MESH_BYTES) {
-      dataText = currentOffStr;
-      headDataText = headOffStr;
-    } else {
-      deferredMeshId = cacheDeferredAsset({ mode: '3d', format: 'off', dataText: currentOffStr });
-      deferredHeadMeshId = cacheDeferredAsset({ mode: '3d', format: 'off', dataText: headOffStr });
+    if (currentWrapped.mode !== headWrapped.mode) {
+      const errText = 'Cannot diff a 3D model against a 2D model.';
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `OpenSCAD diff unavailable: ${errText}` }],
+        structuredContent: {
+          ok: false,
+          isDiff: true,
+          error: errText,
+          displayName,
+          sourceCode: currentSource,
+          projectId,
+          logs: [{ severity: 'error' as const, message: errText }],
+          durationMs: Math.round(performance.now() - start),
+        },
+      };
     }
 
-    const [cx, cy, cz] = diffStats.currentSize;
-    const [dx, dy, dz] = diffStats.deltaSize;
-    const allCached = currentRender.cacheHit && headRender.cacheHit;
-    let summary =
-      `Visual 3D Diff for ${displayName} vs ${headRef} (${durationMs} ms${allCached ? ', cached' : ''}) — ` +
-      `Working: ${cx.toFixed(1)} × ${cy.toFixed(1)} × ${cz.toFixed(1)} mm (${diffStats.currentTriangles.toLocaleString()} tris), ` +
-      `Δsize (${formatSignedDelta(dx)}, ${formatSignedDelta(dy)}, ${formatSignedDelta(dz)}) mm, ` +
-      `Δtris ${formatSignedDelta(diffStats.deltaTriangles, 0)}. ` +
-      `Green = Working, Red = ${headRef}.`;
+    const diffMode: '3d' | '2d' = currentWrapped.mode;
+    const diffFormat: 'off' | 'svg' = currentWrapped.format;
+    const currentText = Buffer.from(currentRender.data).toString('utf8');
+    const headText = Buffer.from(headRender.data).toString('utf8');
 
-    const structuredContent: Record<string, unknown> = {
+    const diffComp = await serverExecuteDiffComputation({
+      mode: diffMode,
+      requestedMode,
+      beforeText: headText,
+      afterText: currentText,
+      backend,
+      timeoutMs: params.timeoutMs,
+      supersedeKey: params.supersedeKey,
+      requestKey: params.requestKey,
+      rpcRequestId: params.rpcRequestId,
+    });
+
+    const durationMs = Math.round(performance.now() - start);
+    if (!diffComp.ok) {
+      return {
+        isError: !diffComp.cancelled,
+        content: [{ type: 'text', text: diffComp.error || 'OpenSCAD diff cancelled.' }],
+        structuredContent: {
+          ok: false,
+          isDiff: true,
+          cancelled: Boolean(diffComp.cancelled),
+          superseded: Boolean(diffComp.superseded),
+          timedOut: Boolean(diffComp.timedOut),
+          error: diffComp.error,
+          displayName,
+          sourceCode: currentSource,
+          projectId,
+          logs: [...currentRender.logs, ...headRender.logs, ...diffComp.logs],
+          durationMs,
+        },
+      };
+    }
+
+    const combinedLogs = [...currentRender.logs, ...headRender.logs, ...diffComp.logs];
+    const parameters = parseCustomizerParameters(currentSource);
+    const budget = serverApplyDiffInlineBudget({
+      mode: diffMode,
+      format: diffFormat,
+      computationMode: diffComp.computationMode,
+      omitLargeMesh: Boolean(params.omitLargeMesh),
+      afterText: currentText,
+      beforeText: headText,
+      unchangedText: diffComp.unchangedText,
+      addedText: diffComp.addedText,
+      removedText: diffComp.removedText,
+    });
+
+    // Attach read-only timeline metadata if this model already has recorded iterations
+    const modelIdentity = computeModelKey({ filePath: absEntry, displayName });
+    let readOnlyTimeline: TimelineMetadata | undefined;
+    try {
+      const existingIters = getIterationStore().listIterations(modelIdentity.modelKey);
+      if (existingIters.length > 0) {
+        readOnlyTimeline = serverBuildTimelineMetadata({
+          modelKey: modelIdentity.modelKey,
+          isInline: modelIdentity.isInline,
+          absFilePath: absEntry,
+          displayName,
+          activeIterationId: existingIters[existingIters.length - 1].id,
+          recordedIterations: existingIters,
+        });
+      }
+    } catch {
+      // Ignore read-only timeline lookup errors
+    }
+
+    const allCached =
+      currentRender.cacheHit &&
+      headRender.cacheHit &&
+      (diffComp.computationMode === 'overlay' || diffComp.csgCacheHit);
+
+    let summary: string;
+    if (diffMode === '3d' && diffComp.diffStats) {
+      const [cx, cy, cz] = diffComp.diffStats.currentSize;
+      const [dx, dy, dz] = diffComp.diffStats.deltaSize;
+      if (diffComp.computationMode === 'csg3') {
+        const volStr =
+          typeof diffComp.diffStats.netVolumeDeltaMm3 === 'number'
+            ? `, Δvol ${formatSignedDelta(diffComp.diffStats.netVolumeDeltaMm3, 1)} mm³`
+            : '';
+        summary =
+          `Visual 3D CSG Diff for ${displayName} vs ${headRef} (${durationMs} ms${allCached ? ', cached' : ''}) — ` +
+          `Working: ${cx.toFixed(1)} × ${cy.toFixed(1)} × ${cz.toFixed(1)} mm (${diffComp.diffStats.currentTriangles.toLocaleString()} tris), ` +
+          `+added ${diffComp.diffStats.addedTriangles ?? 0} / -removed ${diffComp.diffStats.removedTriangles ?? 0} / =unchanged ${diffComp.diffStats.unchangedTriangles ?? 0} tris${volStr}, ` +
+          `Δsize (${formatSignedDelta(dx)}, ${formatSignedDelta(dy)}, ${formatSignedDelta(dz)}) mm.`;
+      } else {
+        const fbNote = diffComp.fallbackReason
+          ? ` [Overlay fallback: ${diffComp.fallbackReason}]`
+          : ' [Overlay]';
+        summary =
+          `Visual 3D Diff${fbNote} for ${displayName} vs ${headRef} (${durationMs} ms${allCached ? ', cached' : ''}) — ` +
+          `Working: ${cx.toFixed(1)} × ${cy.toFixed(1)} × ${cz.toFixed(1)} mm (${diffComp.diffStats.currentTriangles.toLocaleString()} tris), ` +
+          `Δsize (${formatSignedDelta(dx)}, ${formatSignedDelta(dy)}, ${formatSignedDelta(dz)}) mm, ` +
+          `Δtris ${formatSignedDelta(diffComp.diffStats.deltaTriangles, 0)}. ` +
+          `Green = Working, Red = ${headRef}.`;
+      }
+    } else {
+      summary = `Visual 2D SVG Diff (${diffComp.computationMode}) for ${displayName} vs ${headRef} (${durationMs} ms).`;
+    }
+
+    const payload: ThreeWayDiffPayload = {
       ok: true,
       isDiff: true,
       headRef,
-      mode: '3d',
-      format: 'off',
+      mode: diffMode,
+      format: diffFormat,
+      computationMode: diffComp.computationMode,
+      ...(diffComp.fallbackReason ? { fallbackReason: diffComp.fallbackReason } : {}),
       displayName,
+      ...(readOnlyTimeline ? { modelKey: modelIdentity.modelKey } : {}),
       sourceCode: currentSource,
       projectId,
       parameters,
       overrides,
-      bounds: diffStats.combinedBounds,
-      triangleCount: diffStats.currentTriangles,
-      diffStats,
+      ...(diffComp.diffStats ? { bounds: diffComp.diffStats.combinedBounds } : {}),
+      ...(diffComp.diffStats ? { triangleCount: diffComp.diffStats.currentTriangles } : {}),
+      ...(diffComp.diffStats ? { diffStats: diffComp.diffStats } : {}),
       logs: combinedLogs,
       durationMs,
       cacheHit: allCached,
       headCacheHit: headRender.cacheHit,
       depsSha256: currentRender.depsSha256,
       headDepsSha256: headRender.depsSha256,
-      dataText,
-      headDataText,
-      meshDeferred: dataText === undefined,
-      deferredMeshId,
-      headMeshDeferred: headDataText === undefined,
-      deferredHeadMeshId,
+      ...(diffComp.timedOut ? { timedOut: true } : {}),
+      ...budget,
+      ...(readOnlyTimeline ? { timeline: readOnlyTimeline } : {}),
     };
+
+    const structuredContent: Record<string, unknown> = { ...payload };
 
     if (params.writeHtmlPreview || params.outputHtmlPath) {
       try {
+        let standaloneTimeline: StandaloneTimelineEntry[] | undefined;
+        let htmlTimeline: TimelineMetadata | undefined = readOnlyTimeline;
+        if (readOnlyTimeline) {
+          standaloneTimeline = serverBuildStandaloneTimeline({
+            modelKey: modelIdentity.modelKey,
+            timeline: readOnlyTimeline,
+            activeIds: readOnlyTimeline.activeIterationId
+              ? ['git_head', readOnlyTimeline.activeIterationId]
+              : ['git_head'],
+            inlineMeshes: { git_head: headText },
+            inlineSources: { git_head: headSource },
+          });
+          htmlTimeline = {
+            ...readOnlyTimeline,
+            standaloneEntries: standaloneTimeline,
+          };
+        }
+
         const previewHtmlPath = writeStandalonePreviewHtml(
           {
             ...structuredContent,
-            dataText: currentOffStr,
-            headDataText: headOffStr,
+            dataText: currentText,
+            headDataText: headText,
+            ...(diffComp.computationMode === 'csg3'
+              ? {
+                  unchangedDataText: diffComp.unchangedText ?? '',
+                  addedDataText: diffComp.addedText ?? '',
+                  removedDataText: diffComp.removedText ?? '',
+                }
+              : {}),
             meshDeferred: false,
             deferredMeshId: undefined,
             headMeshDeferred: false,
             deferredHeadMeshId: undefined,
+            unchangedMeshDeferred: false,
+            deferredUnchangedMeshId: undefined,
+            addedMeshDeferred: false,
+            deferredAddedMeshId: undefined,
+            removedMeshDeferred: false,
+            deferredRemovedMeshId: undefined,
+            ...(htmlTimeline ? { timeline: htmlTimeline } : {}),
+            ...(standaloneTimeline ? { standaloneTimeline } : {}),
           },
           `${displayName}.diff`,
           params.outputHtmlPath
@@ -1000,11 +2065,283 @@ async function evaluateScadDiff(params: {
   }
 }
 
+interface ResolvedDiffOperand {
+  ok: boolean;
+  cancelled?: boolean;
+  superseded?: boolean;
+  timedOut?: boolean;
+  error?: string;
+  status: 'ok' | 'error';
+  iterationId: string;
+  index: number;
+  label: string;
+  mode: '3d' | '2d';
+  format: 'off' | 'svg';
+  displayName: string;
+  sourceCode: string;
+  parameters: CustomizerParameter[];
+  overrides: Record<string, CustomizerOverrideValue>;
+  bounds?: BoundingBox;
+  triangleCount?: number;
+  logs: LogEntry[];
+  errorSummary?: string;
+  depsSha256: string;
+  dataText?: string;
+  hasCachedMesh: boolean;
+  cacheHit: boolean;
+  persisted: boolean;
+}
+
+async function serverLoadIterationOperand(params: {
+  modelKey: string;
+  iterationId: string;
+  absEntry?: string;
+  ref?: string;
+  backend: RenderBackend;
+  timeoutMs?: number;
+  supersedeKey?: string;
+  supersedeGroupId?: string;
+  requestKey?: string;
+  rpcRequestId?: string | number;
+}): Promise<ResolvedDiffOperand> {
+  if (params.iterationId === 'git_head') {
+    if (!params.absEntry) {
+      throw new Error('Git HEAD baseline is only available for Git-tracked workspace .scad files.');
+    }
+    const gitRes = readFileAtGitRefNode(params.absEntry, params.ref ?? 'HEAD');
+    if (!gitRes.ok) {
+      throw new Error(gitRes.reason);
+    }
+
+    let entryFile = basename(params.absEntry) || 'main.scad';
+    let headFiles: WorkspaceFilePayload[];
+    try {
+      const bundle = collectLocalFileBundle(params.absEntry);
+      entryFile = bundle.entryFile;
+      headFiles = bundle.files.map((f) =>
+        f.path === entryFile ? { ...f, content: gitRes.content, encoding: 'utf8' as const } : f
+      );
+    } catch {
+      headFiles = [{ path: entryFile, content: gitRes.content, encoding: 'utf8' }];
+    }
+
+    const rendered = await serverRenderOffWith2dFallback({
+      files: headFiles,
+      entryFile,
+      backend: params.backend,
+      overrides: {},
+      timeoutMs: params.timeoutMs,
+      supersedeKey: params.supersedeKey,
+      supersedeGroupId: params.supersedeGroupId,
+      requestKey: params.requestKey,
+      rpcRequestId: params.rpcRequestId,
+    });
+
+    const parameters = parseCustomizerParameters(gitRes.content);
+    const label = gitRes.ref === 'HEAD' ? 'HEAD' : gitRes.ref;
+
+    if (!rendered.result.ok || !rendered.result.data) {
+      const errText =
+        rendered.result.error ||
+        rendered.result.logs.find((l) => l.severity === 'error')?.message ||
+        `Git ${label} model failed to render.`;
+      return {
+        ok: false,
+        cancelled: rendered.result.cancelled,
+        superseded: rendered.result.superseded,
+        timedOut: rendered.result.timedOut,
+        error: errText,
+        status: 'error',
+        iterationId: 'git_head',
+        index: 0,
+        label,
+        mode: rendered.mode,
+        format: rendered.format,
+        displayName: entryFile,
+        sourceCode: gitRes.content,
+        parameters,
+        overrides: {},
+        logs: rendered.result.logs,
+        errorSummary: errText,
+        depsSha256: rendered.result.depsSha256,
+        hasCachedMesh: false,
+        cacheHit: false,
+        persisted: false,
+      };
+    }
+
+    const dataText = Buffer.from(rendered.result.data).toString('utf8');
+    let bounds: BoundingBox | undefined;
+    let triangleCount: number | undefined;
+    if (rendered.format === 'off') {
+      const parsed = parseOffMesh(dataText);
+      bounds = parsed.bounds;
+      triangleCount = parsed.triangleCount;
+    }
+
+    return {
+      ok: true,
+      status: 'ok',
+      iterationId: 'git_head',
+      index: 0,
+      label,
+      mode: rendered.mode,
+      format: rendered.format,
+      displayName: entryFile,
+      sourceCode: gitRes.content,
+      parameters,
+      overrides: {},
+      bounds,
+      triangleCount,
+      logs: rendered.result.logs,
+      depsSha256: rendered.result.depsSha256,
+      dataText,
+      hasCachedMesh: false,
+      cacheHit: rendered.result.cacheHit,
+      persisted: false,
+    };
+  }
+
+  const store = getIterationStore();
+  const loaded = store.getIteration(params.modelKey, params.iterationId);
+  if (!loaded) {
+    throw new Error(`Iteration "${params.iterationId}" not found for model "${params.modelKey}".`);
+  }
+
+  if (loaded.summary.status === 'error') {
+    return {
+      ok: true,
+      status: 'error',
+      iterationId: loaded.summary.id,
+      index: loaded.summary.index,
+      label: loaded.summary.label,
+      mode: loaded.summary.mode,
+      format: loaded.format,
+      displayName: loaded.summary.displayName,
+      sourceCode: loaded.sourceCode,
+      parameters: loaded.parameters,
+      overrides: loaded.overrides,
+      logs: loaded.logs,
+      errorSummary: loaded.summary.errorSummary,
+      depsSha256: loaded.summary.depsSha256,
+      hasCachedMesh: false,
+      cacheHit: true,
+      persisted: true,
+    };
+  }
+
+  if (!loaded.needsRerender && loaded.dataText !== undefined) {
+    return {
+      ok: true,
+      status: 'ok',
+      iterationId: loaded.summary.id,
+      index: loaded.summary.index,
+      label: loaded.summary.label,
+      mode: loaded.summary.mode,
+      format: loaded.format,
+      displayName: loaded.summary.displayName,
+      sourceCode: loaded.sourceCode,
+      parameters: loaded.parameters,
+      overrides: loaded.overrides,
+      bounds: loaded.summary.bounds,
+      triangleCount: loaded.summary.triangleCount,
+      logs: loaded.logs,
+      depsSha256: loaded.summary.depsSha256,
+      dataText: loaded.dataText,
+      hasCachedMesh: true,
+      cacheHit: true,
+      persisted: true,
+    };
+  }
+
+  // Mesh was FIFO-evicted from disk -> transparently re-render from stored .scad bundle
+  const rendered = await serverRenderOffWith2dFallback({
+    files: loaded.files,
+    entryFile: loaded.entryFile,
+    backend: loaded.backend,
+    overrides: loaded.overrides,
+    timeoutMs: params.timeoutMs,
+    supersedeKey: params.supersedeKey,
+    supersedeGroupId: params.supersedeGroupId,
+    requestKey: params.requestKey,
+    rpcRequestId: params.rpcRequestId,
+  });
+
+  if (!rendered.result.ok || !rendered.result.data) {
+    const errText =
+      rendered.result.error ||
+      rendered.result.logs.find((l) => l.severity === 'error')?.message ||
+      `Failed to re-render evicted iteration ${loaded.summary.label}.`;
+    return {
+      ok: false,
+      cancelled: rendered.result.cancelled,
+      superseded: rendered.result.superseded,
+      timedOut: rendered.result.timedOut,
+      error: errText,
+      status: 'error',
+      iterationId: loaded.summary.id,
+      index: loaded.summary.index,
+      label: loaded.summary.label,
+      mode: rendered.mode,
+      format: rendered.format,
+      displayName: loaded.summary.displayName,
+      sourceCode: loaded.sourceCode,
+      parameters: loaded.parameters,
+      overrides: loaded.overrides,
+      logs: rendered.result.logs,
+      errorSummary: errText,
+      depsSha256: loaded.summary.depsSha256,
+      hasCachedMesh: false,
+      cacheHit: false,
+      persisted: true,
+    };
+  }
+
+  const dataText = Buffer.from(rendered.result.data).toString('utf8');
+  let bounds: BoundingBox | undefined = loaded.summary.bounds;
+  let triangleCount: number | undefined = loaded.summary.triangleCount;
+  if (rendered.format === 'off') {
+    const parsed = parseOffMesh(dataText);
+    bounds = parsed.bounds;
+    triangleCount = parsed.triangleCount;
+  }
+
+  store.cacheIterationMesh(params.modelKey, loaded.summary.id, {
+    mode: rendered.mode,
+    format: rendered.format,
+    dataText,
+    bounds,
+    triangleCount,
+  });
+
+  return {
+    ok: true,
+    status: 'ok',
+    iterationId: loaded.summary.id,
+    index: loaded.summary.index,
+    label: loaded.summary.label,
+    mode: rendered.mode,
+    format: rendered.format,
+    displayName: loaded.summary.displayName,
+    sourceCode: loaded.sourceCode,
+    parameters: loaded.parameters,
+    overrides: loaded.overrides,
+    bounds,
+    triangleCount,
+    logs: rendered.result.logs,
+    depsSha256: loaded.summary.depsSha256,
+    dataText,
+    hasCachedMesh: true,
+    cacheHit: rendered.result.cacheHit,
+    persisted: true,
+  };
+}
+
 const TOOLS = [
   {
     name: 'preview_openscad',
     description:
-      'Render an OpenSCAD (.scad) file or inline code snippet using OpenSCAD WASM (Manifold backend) and display an interactive 3D/2D preview in the Antigravity side panel (or generate a standalone HTML preview in non-UI CLI clients).',
+      'Render an OpenSCAD (.scad) file or inline code snippet using OpenSCAD WASM (Manifold backend), record the iteration in the per-model timeline, and display an interactive 3D/2D preview in the Antigravity side panel (or generate a standalone HTML preview with embedded timeline in non-UI CLI clients).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1059,7 +2396,7 @@ const TOOLS = [
   {
     name: 'diff_openscad',
     description:
-      'Render a visual 3D geometry diff overlay comparing a working-tree .scad file against a Git ref (default: HEAD), or comparing inline beforeCode and afterCode snippets, with Working shown in green and Before/HEAD in translucent red.',
+      'Render a visual 3-way CSG / 2D SVG geometry diff (unchanged neutral slate, added green, removed ghost red; automatic 2-mesh overlay fallback on non-manifold meshes) comparing a working-tree .scad file against a Git ref (default: HEAD) or comparing inline beforeCode and afterCode snippets.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1097,6 +2434,13 @@ const TOOLS = [
         overrides: {
           type: 'object',
           description: 'Optional Customizer parameter overrides passed as -D key=value.',
+        },
+        computationMode: {
+          type: 'string',
+          enum: ['csg3', 'overlay'],
+          default: 'csg3',
+          description:
+            'Diff computation mode (default csg3 for exact 3-way Manifold CSG / 2D SVG diff with automatic overlay fallback).',
         },
         outputHtmlPath: {
           type: 'string',
@@ -1166,11 +2510,27 @@ const TOOLS = [
   {
     name: 'render_scad',
     description:
-      'App-only helper tool for rendering, cancelling renders, or saving annotated PNG snapshots from the MCP App viewer.',
+      'App-only consolidated helper tool for rendering, cancelling renders, saving annotated PNG snapshots, and managing persisted per-model iteration timelines, diffs, pins, and restore operations from the MCP App viewer.',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['render', 'cancel', 'save_snapshot'] },
+        action: {
+          type: 'string',
+          enum: [
+            'render',
+            'cancel',
+            'save_snapshot',
+            'list_iterations',
+            'get_iteration',
+            'diff_iterations',
+            'clear_iterations',
+            'restore_iteration',
+            'save_pins',
+            'get_iteration_diff_context',
+          ],
+          default: 'render',
+          description: 'Viewer operation to execute.',
+        },
         code: { type: 'string' },
         projectId: { type: 'string' },
         displayName: { type: 'string' },
@@ -1185,6 +2545,74 @@ const TOOLS = [
         requestKey: { type: 'string' },
         supersedeKey: { type: 'string' },
         timeoutMs: { type: 'number' },
+        recordTrigger: {
+          type: 'string',
+          enum: ['manual', 'customizer_save'],
+          description:
+            'Records this render into the model iteration timeline (manual Render click or Customizer Save). Omit for live slider drags and view_scad_file.',
+        },
+        iterationLabel: {
+          type: 'string',
+          description:
+            'Optional iteration or diff range label (e.g. "v2", "v3-v8") for snapshot filename tagging when action is save_snapshot.',
+        },
+        modelKey: {
+          type: 'string',
+          description: '64-hex SHA-256 model timeline identifier.',
+        },
+        iterationId: {
+          type: 'string',
+          description:
+            'Iteration identifier (e.g. "iter_0001_..." or "git_head") for get_iteration or restore_iteration.',
+        },
+        fromIterationId: {
+          type: 'string',
+          description: 'Baseline iteration identifier (or "git_head") for diff_iterations.',
+        },
+        toIterationId: {
+          type: 'string',
+          description: 'Target iteration identifier (or "git_head") for diff_iterations.',
+        },
+        mode: {
+          type: 'string',
+          enum: ['overlay', 'csg3'],
+          default: 'csg3',
+          description:
+            'Diff mode for diff_iterations ("overlay" for instant drag preview, "csg3" for exact 3-way CSG / 2D SVG diff).',
+        },
+        ref: {
+          type: 'string',
+          default: 'HEAD',
+          description: 'Optional Git ref when resolving git_head baseline.',
+        },
+        expectedCurrentDepsSha256: {
+          type: 'string',
+          description: 'Expected current depsSha256 for disk drift guard during restore_iteration.',
+        },
+        force: {
+          type: 'boolean',
+          description:
+            'Bypass drift guard during restore_iteration after explicit user confirmation.',
+        },
+        pins: {
+          type: 'array',
+          description: 'Unified cross-iteration SpatialPin[] list to persist when action is save_pins.',
+        },
+        iterationIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Historical iteration IDs to diff against targetIterationId when action is get_iteration_diff_context.',
+        },
+        targetIterationId: {
+          type: 'string',
+          description:
+            'Optional target iteration ID for get_iteration_diff_context (defaults to latest recorded iteration).',
+        },
+        maxChars: {
+          type: 'number',
+          description: 'Optional per-diff character budget for get_iteration_diff_context.',
+        },
       },
     },
     _meta: {
@@ -1197,6 +2625,888 @@ const TOOLS = [
 
 function sendJsonRpc(msg: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(msg)}\n`);
+}
+
+function sendToolError(id: string | number, message: string): void {
+  sendJsonRpc({
+    jsonrpc: '2.0',
+    id,
+    result: {
+      isError: true,
+      content: [{ type: 'text', text: message }],
+      structuredContent: {
+        ok: false,
+        error: message,
+      },
+    },
+  });
+}
+
+async function handleRenderScadAction(
+  id: string | number,
+  args: Record<string, unknown>
+): Promise<boolean> {
+  if (args.filePath !== undefined) {
+    sendToolError(
+      id,
+      'Raw filePath arguments are not allowed on render_scad; pass an authorized projectId instead.'
+    );
+    return true;
+  }
+
+  const action = typeof args.action === 'string' ? args.action : undefined;
+
+  if (action === 'cancel') {
+    const reqKey = typeof args.requestKey === 'string' ? args.requestKey : undefined;
+    const cancelledCount = wasmPool ? wasmPool.cancel(reqKey) : 0;
+    sendJsonRpc({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        isError: false,
+        content: [
+          {
+            type: 'text',
+            text:
+              cancelledCount > 0
+                ? 'Cancelled active OpenSCAD render.'
+                : 'No active OpenSCAD render to cancel.',
+          },
+        ],
+        structuredContent: {
+          ok: true,
+          cancelled: cancelledCount > 0,
+          cancelledCount,
+        },
+      },
+    });
+    return true;
+  }
+
+  if (action === 'save_snapshot') {
+    try {
+      if (typeof args.pngBase64 !== 'string') {
+        throw new Error('Missing required pngBase64 string for save_snapshot.');
+      }
+      const projPath =
+        typeof args.projectId === 'string' ? authorizedProjects.get(args.projectId) : undefined;
+      const snapDisplayName =
+        typeof args.displayName === 'string' && args.displayName.trim()
+          ? args.displayName.trim()
+          : projPath
+            ? basename(projPath)
+            : 'model.scad';
+
+      const saved = saveSnapshotPng({
+        pngBase64: args.pngBase64,
+        displayName: snapDisplayName,
+        iterationLabel:
+          typeof args.iterationLabel === 'string' ? args.iterationLabel : undefined,
+      });
+      sendJsonRpc({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          isError: false,
+          content: [
+            {
+              type: 'text',
+              text: `Saved annotated PNG snapshot (${saved.width}×${saved.height}, ${saved.bytes} bytes): ${saved.path}`,
+            },
+          ],
+          structuredContent: {
+            ok: true,
+            snapshotPath: saved.path,
+            width: saved.width,
+            height: saved.height,
+            bytes: saved.bytes,
+            prunedCount: saved.prunedCount,
+          },
+        },
+      });
+    } catch (snapErr) {
+      const errMsg = snapErr instanceof Error ? snapErr.message : String(snapErr);
+      sendJsonRpc({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          isError: true,
+          content: [{ type: 'text', text: `Failed to save snapshot: ${errMsg}` }],
+          structuredContent: {
+            ok: false,
+            error: errMsg,
+          },
+        },
+      });
+    }
+    return true;
+  }
+
+  if (action === 'list_iterations') {
+    try {
+      const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
+      const rawModelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
+      const rawDisplayName = typeof args.displayName === 'string' ? args.displayName : undefined;
+      const ref = typeof args.ref === 'string' ? args.ref : 'HEAD';
+
+      let modelKey = '';
+      let absEntry: string | undefined;
+      let isInline = true;
+      let displayName = rawDisplayName?.trim() || 'model.scad';
+
+      if (projectId) {
+        absEntry = serverResolveAuthorizedFileForModel(rawModelKey, projectId);
+        const identity = computeModelKey({ filePath: absEntry, displayName: rawDisplayName });
+        modelKey = identity.modelKey;
+        isInline = false;
+        displayName = identity.displayName;
+      } else if (rawModelKey) {
+        if (!isValidModelKey(rawModelKey)) {
+          throw new Error(`Invalid modelKey: "${rawModelKey}"`);
+        }
+        modelKey = rawModelKey;
+        absEntry = serverResolveAuthorizedFileForModel(modelKey);
+        const info = getIterationStore().getModelInfo(modelKey);
+        isInline = info ? info.isInline : !absEntry;
+        displayName = rawDisplayName?.trim() || info?.displayName || 'model.scad';
+      } else {
+        const identity = computeModelKey({ displayName: rawDisplayName });
+        modelKey = identity.modelKey;
+        isInline = true;
+        displayName = identity.displayName;
+      }
+
+      const timeline = serverBuildTimelineMetadata({
+        modelKey,
+        isInline,
+        absFilePath: absEntry,
+        displayName,
+        ref,
+      });
+
+      sendJsonRpc({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          isError: false,
+          content: [
+            {
+              type: 'text',
+              text: `Listed ${timeline.iterations.length} iteration(s) for ${displayName}.`,
+            },
+          ],
+          structuredContent: {
+            ok: true,
+            modelKey: timeline.modelKey,
+            hasGitHead: timeline.hasGitHead,
+            isInline: Boolean(timeline.isInline),
+            iterations: timeline.iterations,
+            persistedPins: timeline.persistedPins ?? [],
+          },
+        },
+      });
+    } catch (err) {
+      sendToolError(id, err instanceof Error ? err.message : String(err));
+    }
+    return true;
+  }
+
+  if (action === 'get_iteration') {
+    const start = performance.now();
+    try {
+      const modelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
+      const iterationId = typeof args.iterationId === 'string' ? args.iterationId.trim() : '';
+      const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
+      const ref = typeof args.ref === 'string' ? args.ref : 'HEAD';
+      const backend: RenderBackend = args.backend === 'cgal' ? 'cgal' : 'manifold';
+      const timeoutMs = typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined;
+      const requestKey = typeof args.requestKey === 'string' ? args.requestKey : undefined;
+      const supersedeKey = typeof args.supersedeKey === 'string' ? args.supersedeKey : undefined;
+
+      if (!isValidModelKey(modelKey)) {
+        throw new Error(`Invalid modelKey: "${modelKey}"`);
+      }
+      if (!serverIsValidIterationId(iterationId)) {
+        throw new Error(`Invalid iterationId: "${iterationId}"`);
+      }
+
+      const absEntry = serverResolveAuthorizedFileForModel(modelKey, projectId);
+      const resolvedProjectId =
+        projectId ?? (absEntry ? registerAuthorizedProject(absEntry) : undefined);
+
+      const loaded = await serverLoadIterationOperand({
+        modelKey,
+        iterationId,
+        absEntry,
+        ref,
+        backend,
+        timeoutMs,
+        supersedeKey,
+        requestKey,
+        rpcRequestId: id,
+      });
+
+      const durationMs = Math.round(performance.now() - start);
+      if (!loaded.ok) {
+        sendJsonRpc({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            isError: !loaded.cancelled,
+            content: [{ type: 'text', text: loaded.error || 'Failed to load iteration.' }],
+            structuredContent: {
+              ok: false,
+              modelKey,
+              iterationId,
+              cancelled: Boolean(loaded.cancelled),
+              superseded: Boolean(loaded.superseded),
+              timedOut: Boolean(loaded.timedOut),
+              error: loaded.error,
+              logs: loaded.logs,
+              durationMs,
+            },
+          },
+        });
+        return true;
+      }
+
+      if (loaded.status === 'error') {
+        sendJsonRpc({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            isError: false,
+            content: [
+              {
+                type: 'text',
+                text: `Loaded error iteration ${loaded.label}: ${loaded.errorSummary ?? 'Render error'}`,
+              },
+            ],
+            structuredContent: {
+              ok: true,
+              modelKey,
+              ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+              iterationId: loaded.iterationId,
+              index: loaded.index,
+              label: loaded.label,
+              status: 'error',
+              mode: loaded.mode,
+              format: loaded.format,
+              displayName: loaded.displayName,
+              sourceCode: loaded.sourceCode,
+              parameters: loaded.parameters,
+              overrides: loaded.overrides,
+              logs: loaded.logs,
+              errorSummary: loaded.errorSummary,
+              depsSha256: loaded.depsSha256,
+              hasCachedMesh: false,
+              cacheHit: loaded.cacheHit,
+              meshDeferred: false,
+              durationMs,
+            },
+          },
+        });
+        return true;
+      }
+
+      let dataText: string | undefined = loaded.dataText;
+      let meshDeferred = false;
+      let deferredMeshId: string | undefined;
+      if (dataText !== undefined && Buffer.byteLength(dataText, 'utf8') > MAX_INLINE_MESH_BYTES) {
+        const key = loaded.persisted
+          ? `iter:${modelKey}:${loaded.iterationId}`
+          : serverMakeDiffDeferredKey(dataText, 'git_head');
+        deferredMeshId = cacheDeferredAsset(
+          { mode: loaded.mode, format: loaded.format, dataText },
+          key
+        );
+        dataText = undefined;
+        meshDeferred = true;
+      }
+
+      sendJsonRpc({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          isError: false,
+          content: [{ type: 'text', text: `Loaded iteration ${loaded.label} (${loaded.displayName}).` }],
+          structuredContent: {
+            ok: true,
+            modelKey,
+            ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+            iterationId: loaded.iterationId,
+            index: loaded.index,
+            label: loaded.label,
+            status: 'ok',
+            mode: loaded.mode,
+            format: loaded.format,
+            displayName: loaded.displayName,
+            sourceCode: loaded.sourceCode,
+            parameters: loaded.parameters,
+            overrides: loaded.overrides,
+            ...(loaded.bounds ? { bounds: loaded.bounds } : {}),
+            ...(loaded.triangleCount !== undefined ? { triangleCount: loaded.triangleCount } : {}),
+            logs: loaded.logs,
+            depsSha256: loaded.depsSha256,
+            hasCachedMesh: loaded.hasCachedMesh,
+            cacheHit: loaded.cacheHit,
+            durationMs,
+            dataText,
+            meshDeferred,
+            deferredMeshId,
+          },
+        },
+      });
+    } catch (err) {
+      sendToolError(id, err instanceof Error ? err.message : String(err));
+    }
+    return true;
+  }
+
+  if (action === 'diff_iterations') {
+    const start = performance.now();
+    try {
+      const modelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
+      const fromIterationId =
+        typeof args.fromIterationId === 'string' ? args.fromIterationId.trim() : '';
+      const toIterationId =
+        typeof args.toIterationId === 'string' ? args.toIterationId.trim() : '';
+      const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
+      const ref = typeof args.ref === 'string' ? args.ref : 'HEAD';
+      const requestedMode: DiffComputationMode = args.mode === 'overlay' ? 'overlay' : 'csg3';
+      const backend: RenderBackend = args.backend === 'cgal' ? 'cgal' : 'manifold';
+      const timeoutMs = typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined;
+      const requestKey = typeof args.requestKey === 'string' ? args.requestKey : undefined;
+      const supersedeKey = typeof args.supersedeKey === 'string' ? args.supersedeKey : undefined;
+
+      if (!isValidModelKey(modelKey)) {
+        throw new Error(`Invalid modelKey: "${modelKey}"`);
+      }
+      if (!serverIsValidIterationId(fromIterationId)) {
+        throw new Error(`Invalid fromIterationId: "${fromIterationId}"`);
+      }
+      if (!serverIsValidIterationId(toIterationId)) {
+        throw new Error(`Invalid toIterationId: "${toIterationId}"`);
+      }
+      if (fromIterationId === toIterationId) {
+        throw new Error('Cannot diff an iteration against itself.');
+      }
+
+      const absEntry = serverResolveAuthorizedFileForModel(modelKey, projectId);
+      const resolvedProjectId =
+        projectId ?? (absEntry ? registerAuthorizedProject(absEntry) : undefined);
+
+      const pool = getWasmPool();
+      const loadGroupId = pool.createSupersedeGroupId();
+      if (supersedeKey) {
+        pool.supersede(supersedeKey, loadGroupId);
+      }
+
+      const [fromOp, toOp] = await Promise.all([
+        serverLoadIterationOperand({
+          modelKey,
+          iterationId: fromIterationId,
+          absEntry,
+          ref,
+          backend,
+          timeoutMs,
+          supersedeKey,
+          supersedeGroupId: loadGroupId,
+          requestKey,
+          rpcRequestId: id,
+        }),
+        serverLoadIterationOperand({
+          modelKey,
+          iterationId: toIterationId,
+          absEntry,
+          ref,
+          backend,
+          timeoutMs,
+          supersedeKey,
+          supersedeGroupId: loadGroupId,
+          requestKey,
+          rpcRequestId: id,
+        }),
+      ]);
+
+      if (!fromOp.ok || !toOp.ok) {
+        const failed = !fromOp.ok ? fromOp : toOp;
+        sendJsonRpc({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            isError: !failed.cancelled,
+            content: [{ type: 'text', text: failed.error || 'Failed to load diff operand.' }],
+            structuredContent: {
+              ok: false,
+              isDiff: true,
+              modelKey,
+              fromIterationId,
+              toIterationId,
+              cancelled: Boolean(failed.cancelled),
+              superseded: Boolean(failed.superseded),
+              timedOut: Boolean(failed.timedOut),
+              error: failed.error,
+              logs: [...fromOp.logs, ...toOp.logs],
+              durationMs: Math.round(performance.now() - start),
+            },
+          },
+        });
+        return true;
+      }
+
+      if (!isDiffableIteration({ status: fromOp.status })) {
+        throw new Error(
+          `Cannot diff failed error iteration ${fromOp.label} (${fromIterationId}).`
+        );
+      }
+      if (!isDiffableIteration({ status: toOp.status })) {
+        throw new Error(`Cannot diff failed error iteration ${toOp.label} (${toIterationId}).`);
+      }
+      if (fromOp.mode !== toOp.mode) {
+        throw new Error(
+          `Cannot diff a ${fromOp.mode.toUpperCase()} iteration (${fromOp.label}) against a ${toOp.mode.toUpperCase()} iteration (${toOp.label}).`
+        );
+      }
+      if (fromOp.dataText === undefined || toOp.dataText === undefined) {
+        throw new Error('Diff operand geometry is unavailable.');
+      }
+
+      const diffComp = await serverExecuteDiffComputation({
+        mode: toOp.mode,
+        requestedMode,
+        beforeText: fromOp.dataText,
+        afterText: toOp.dataText,
+        backend,
+        timeoutMs,
+        supersedeKey,
+        requestKey,
+        rpcRequestId: id,
+      });
+
+      const durationMs = Math.round(performance.now() - start);
+      if (!diffComp.ok) {
+        sendJsonRpc({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            isError: !diffComp.cancelled,
+            content: [{ type: 'text', text: diffComp.error || 'Iteration diff cancelled.' }],
+            structuredContent: {
+              ok: false,
+              isDiff: true,
+              modelKey,
+              fromIterationId,
+              toIterationId,
+              fromLabel: fromOp.label,
+              toLabel: toOp.label,
+              cancelled: Boolean(diffComp.cancelled),
+              superseded: Boolean(diffComp.superseded),
+              timedOut: Boolean(diffComp.timedOut),
+              error: diffComp.error,
+              logs: [...fromOp.logs, ...toOp.logs, ...diffComp.logs],
+              durationMs,
+            },
+          },
+        });
+        return true;
+      }
+
+      const budget = serverApplyDiffInlineBudget({
+        mode: toOp.mode,
+        format: toOp.format,
+        computationMode: diffComp.computationMode,
+        omitLargeMesh: true,
+        afterText: toOp.dataText,
+        beforeText: fromOp.dataText,
+        unchangedText: diffComp.unchangedText,
+        addedText: diffComp.addedText,
+        removedText: diffComp.removedText,
+        afterDeferredKey: toOp.persisted ? `iter:${modelKey}:${toOp.iterationId}` : undefined,
+        beforeDeferredKey: fromOp.persisted ? `iter:${modelKey}:${fromOp.iterationId}` : undefined,
+      });
+
+      const payload: ThreeWayDiffPayload = {
+        ok: true,
+        isDiff: true,
+        mode: toOp.mode,
+        format: toOp.format,
+        computationMode: diffComp.computationMode,
+        ...(diffComp.fallbackReason ? { fallbackReason: diffComp.fallbackReason } : {}),
+        displayName: toOp.displayName,
+        modelKey,
+        ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+        sourceCode: toOp.sourceCode,
+        headRef: fromOp.label,
+        fromIterationId,
+        toIterationId,
+        fromLabel: fromOp.label,
+        toLabel: toOp.label,
+        parameters: toOp.parameters,
+        overrides: toOp.overrides,
+        ...(diffComp.diffStats ? { bounds: diffComp.diffStats.combinedBounds } : {}),
+        ...(diffComp.diffStats ? { triangleCount: diffComp.diffStats.currentTriangles } : {}),
+        ...(diffComp.diffStats ? { diffStats: diffComp.diffStats } : {}),
+        logs: [...fromOp.logs, ...toOp.logs, ...diffComp.logs],
+        durationMs,
+        cacheHit:
+          fromOp.cacheHit &&
+          toOp.cacheHit &&
+          (diffComp.computationMode === 'overlay' || diffComp.csgCacheHit),
+        headCacheHit: fromOp.cacheHit,
+        depsSha256: toOp.depsSha256,
+        headDepsSha256: fromOp.depsSha256,
+        ...(diffComp.timedOut ? { timedOut: true } : {}),
+        ...budget,
+      };
+
+      sendJsonRpc({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          isError: false,
+          content: [
+            {
+              type: 'text',
+              text: `Diff ${fromOp.label} → ${toOp.label} (${diffComp.computationMode}, ${toOp.mode.toUpperCase()}) in ${durationMs} ms.`,
+            },
+          ],
+          structuredContent: payload as unknown as Record<string, unknown>,
+        },
+      });
+    } catch (err) {
+      sendToolError(id, err instanceof Error ? err.message : String(err));
+    }
+    return true;
+  }
+
+  if (action === 'clear_iterations') {
+    try {
+      const modelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
+      const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
+      if (!isValidModelKey(modelKey)) {
+        throw new Error(`Invalid modelKey: "${modelKey}"`);
+      }
+      if (projectId) {
+        serverResolveAuthorizedFileForModel(modelKey, projectId);
+      }
+
+      getIterationStore().clearModel(modelKey);
+      serverEvictModelDeferredAssets(modelKey);
+
+      sendJsonRpc({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          isError: false,
+          content: [{ type: 'text', text: 'Cleared persisted iteration timeline.' }],
+          structuredContent: {
+            ok: true,
+            modelKey,
+            cleared: true,
+          },
+        },
+      });
+    } catch (err) {
+      sendToolError(id, err instanceof Error ? err.message : String(err));
+    }
+    return true;
+  }
+
+  if (action === 'restore_iteration') {
+    try {
+      const modelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
+      const iterationId = typeof args.iterationId === 'string' ? args.iterationId.trim() : '';
+      const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
+      const ref = typeof args.ref === 'string' ? args.ref : 'HEAD';
+      const expectedCurrentDepsSha256 =
+        typeof args.expectedCurrentDepsSha256 === 'string'
+          ? args.expectedCurrentDepsSha256.trim()
+          : '';
+      const force = args.force === true;
+
+      if (!isValidModelKey(modelKey)) {
+        throw new Error(`Invalid modelKey: "${modelKey}"`);
+      }
+      if (!serverIsValidIterationId(iterationId)) {
+        throw new Error(`Invalid iterationId: "${iterationId}"`);
+      }
+
+      const absEntry = serverResolveAuthorizedFileForModel(modelKey, projectId);
+      const store = getIterationStore();
+
+      let targetSource = '';
+      let targetLabel = iterationId;
+      let targetDepsSha256 = '';
+
+      if (iterationId === 'git_head') {
+        if (!absEntry) {
+          throw new Error('Cannot restore git_head for an inline model.');
+        }
+        const gitRes = readFileAtGitRefNode(absEntry, ref);
+        if (!gitRes.ok) {
+          throw new Error(gitRes.reason);
+        }
+        targetSource = gitRes.content;
+        targetLabel = gitRes.ref === 'HEAD' ? 'HEAD' : gitRes.ref;
+        targetDepsSha256 = computeDepsSha256({
+          entryFile: basename(absEntry),
+          files: [{ path: basename(absEntry), content: targetSource, encoding: 'utf8' }],
+        });
+      } else {
+        const loaded = store.getIteration(modelKey, iterationId);
+        if (!loaded) {
+          throw new Error(`Iteration "${iterationId}" not found for model "${modelKey}".`);
+        }
+        targetSource = loaded.sourceCode;
+        targetLabel = loaded.summary.label;
+        targetDepsSha256 = loaded.summary.depsSha256;
+      }
+
+      if (!absEntry) {
+        const message = `Restored ${targetLabel} inline snippet source in viewer.`;
+        sendJsonRpc({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            isError: false,
+            content: [{ type: 'text', text: message }],
+            structuredContent: {
+              ok: true,
+              restored: true,
+              isInline: true,
+              driftDetected: false,
+              currentDepsSha256: targetDepsSha256,
+              sourceCode: targetSource,
+              iterationId,
+              label: targetLabel,
+              message,
+            },
+          },
+        });
+        return true;
+      }
+
+      // Check disk drift guard unless force === true
+      const diskBundle = collectLocalFileBundle(absEntry);
+      const currentDiskDepsSha256 = computeDepsSha256({
+        entryFile: diskBundle.entryFile,
+        files: diskBundle.files,
+        overrides: {},
+      });
+
+      const recorded = store.listIterations(modelKey);
+      const latestRecorded = recorded.length > 0 ? recorded[recorded.length - 1] : undefined;
+      const expectedHash = expectedCurrentDepsSha256 || latestRecorded?.depsSha256 || '';
+
+      let matchesLatestWithOverrides = false;
+      if (latestRecorded && expectedHash && currentDiskDepsSha256 !== expectedHash) {
+        const latestLoaded = store.getIteration(modelKey, latestRecorded.id);
+        if (latestLoaded && Object.keys(latestLoaded.overrides).length > 0) {
+          const withOverridesHash = computeDepsSha256({
+            entryFile: diskBundle.entryFile,
+            files: diskBundle.files,
+            overrides: latestLoaded.overrides,
+          });
+          matchesLatestWithOverrides = withOverridesHash === expectedHash;
+        }
+      }
+
+      const driftDetected =
+        Boolean(expectedHash) &&
+        currentDiskDepsSha256 !== expectedHash &&
+        !matchesLatestWithOverrides;
+
+      if (driftDetected && !force) {
+        const message =
+          'Workspace file has changed on disk since the last recorded iteration. Confirm force restore to overwrite.';
+        sendJsonRpc({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            isError: false,
+            content: [{ type: 'text', text: message }],
+            structuredContent: {
+              ok: true,
+              restored: false,
+              driftDetected: true,
+              currentDepsSha256: currentDiskDepsSha256,
+              sourceCode: targetSource,
+              iterationId,
+              label: targetLabel,
+              message,
+            },
+          },
+        });
+        return true;
+      }
+
+      serverWriteFileAtomic(absEntry, targetSource);
+      const restoredBundle = collectLocalFileBundle(absEntry);
+      const restoredDepsSha256 = computeDepsSha256({
+        entryFile: restoredBundle.entryFile,
+        files: restoredBundle.files,
+        overrides: {},
+      });
+      const message = `Restored ${basename(absEntry)} to ${targetLabel}.`;
+
+      sendJsonRpc({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          isError: false,
+          content: [{ type: 'text', text: message }],
+          structuredContent: {
+            ok: true,
+            restored: true,
+            driftDetected: false,
+            currentDepsSha256: restoredDepsSha256,
+            sourceCode: targetSource,
+            iterationId,
+            label: targetLabel,
+            message,
+          },
+        },
+      });
+    } catch (err) {
+      sendToolError(id, err instanceof Error ? err.message : String(err));
+    }
+    return true;
+  }
+
+  if (action === 'save_pins') {
+    try {
+      const modelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
+      const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
+      if (!isValidModelKey(modelKey)) {
+        throw new Error(`Invalid modelKey: "${modelKey}"`);
+      }
+      if (projectId) {
+        serverResolveAuthorizedFileForModel(modelKey, projectId);
+      }
+      if (!Array.isArray(args.pins)) {
+        throw new Error('Missing required pins array for save_pins.');
+      }
+
+      const saved = getIterationStore().savePins(modelKey, args.pins);
+      sendJsonRpc({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          isError: false,
+          content: [{ type: 'text', text: `Saved ${saved.length} spatial pin(s).` }],
+          structuredContent: {
+            ok: true,
+            modelKey,
+            savedCount: saved.length,
+            pins: saved,
+          },
+        },
+      });
+    } catch (err) {
+      sendToolError(id, err instanceof Error ? err.message : String(err));
+    }
+    return true;
+  }
+
+  if (action === 'get_iteration_diff_context') {
+    try {
+      const modelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
+      const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
+      const ref = typeof args.ref === 'string' ? args.ref : 'HEAD';
+      const targetIterationId =
+        typeof args.targetIterationId === 'string' && args.targetIterationId.trim()
+          ? args.targetIterationId.trim()
+          : undefined;
+      const maxChars =
+        typeof args.maxChars === 'number' && Number.isFinite(args.maxChars)
+          ? Math.floor(args.maxChars)
+          : undefined;
+
+      if (!isValidModelKey(modelKey)) {
+        throw new Error(`Invalid modelKey: "${modelKey}"`);
+      }
+      if (!Array.isArray(args.iterationIds)) {
+        throw new Error('Missing required iterationIds array for get_iteration_diff_context.');
+      }
+
+      const absEntry = serverResolveAuthorizedFileForModel(modelKey, projectId);
+      const uniqueIds: string[] = [];
+      const seen = new Set<string>();
+      for (const raw of args.iterationIds) {
+        if (typeof raw !== 'string') continue;
+        const trimmed = raw.trim();
+        if (!trimmed || seen.has(trimmed) || !serverIsValidIterationId(trimmed)) continue;
+        seen.add(trimmed);
+        uniqueIds.push(trimmed);
+        if (uniqueIds.length >= SERVER_MAX_DIFF_CONTEXT_IDS) break;
+      }
+
+      const externalSources: Record<string, { label: string; sourceCode: string }> = {};
+      if (absEntry && (seen.has('git_head') || targetIterationId === 'git_head')) {
+        const gitRes = readFileAtGitRefNode(absEntry, ref);
+        if (gitRes.ok) {
+          externalSources.git_head = {
+            label: gitRes.ref === 'HEAD' ? 'HEAD' : gitRes.ref,
+            sourceCode: gitRes.content,
+          };
+        }
+      }
+
+      const store = getIterationStore();
+      const diffs = store.getDiffContext(modelKey, uniqueIds, {
+        targetIterationId,
+        externalSources,
+        maxCharsPerDiff: maxChars,
+      });
+
+      const recorded = store.listIterations(modelKey);
+      const resolvedTargetId =
+        targetIterationId ??
+        (recorded.length > 0 ? recorded[recorded.length - 1].id : '');
+      const resolvedTargetLabel =
+        diffs[0]?.targetLabel ??
+        (resolvedTargetId === 'git_head'
+          ? externalSources.git_head?.label ?? 'HEAD'
+          : recorded.find((r) => r.id === resolvedTargetId)?.label ?? 'latest');
+
+      sendJsonRpc({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          isError: false,
+          content: [
+            {
+              type: 'text',
+              text: `Computed ${diffs.length} historical source diff(s) against ${resolvedTargetLabel}.`,
+            },
+          ],
+          structuredContent: {
+            ok: true,
+            modelKey,
+            targetIterationId: resolvedTargetId,
+            targetLabel: resolvedTargetLabel,
+            diffs: diffs.map((d) => ({
+              iterationId: d.iterationId,
+              iterationLabel: d.iterationLabel,
+              targetLabel: d.targetLabel,
+              unifiedDiff: d.unifiedDiff,
+            })),
+          },
+        },
+      });
+    } catch (err) {
+      sendToolError(id, err instanceof Error ? err.message : String(err));
+    }
+    return true;
+  }
+
+  if (action !== undefined && action !== 'render') {
+    sendToolError(id, `Unknown render_scad action: "${action}"`);
+    return true;
+  }
+
+  return false;
 }
 
 async function handleRequest(req: JsonRpcRequest): Promise<void> {
@@ -1328,127 +3638,94 @@ async function handleRequest(req: JsonRpcRequest): Promise<void> {
           return;
         }
 
-        if (toolName === 'render_scad' && args.action === 'cancel') {
-          const reqKey = typeof args.requestKey === 'string' ? args.requestKey : undefined;
-          const cancelledCount = wasmPool ? wasmPool.cancel(reqKey) : 0;
-          sendJsonRpc({
-            jsonrpc: '2.0',
-            id,
-            result: {
-              isError: false,
-              content: [
-                {
-                  type: 'text',
-                  text:
-                    cancelledCount > 0
-                      ? 'Cancelled active OpenSCAD render.'
-                      : 'No active OpenSCAD render to cancel.',
-                },
-              ],
-              structuredContent: {
-                ok: true,
-                cancelled: cancelledCount > 0,
-                cancelledCount,
-              },
-            },
-          });
-          return;
-        }
+        if (toolName === 'render_scad') {
+          const handled = await handleRenderScadAction(id, args);
+          if (handled) {
+            return;
+          }
 
-        if (toolName === 'render_scad' && args.action === 'save_snapshot') {
-          try {
-            if (typeof args.pngBase64 !== 'string') {
-              throw new Error('Missing required pngBase64 string for save_snapshot.');
-            }
-            const projPath =
-              typeof args.projectId === 'string'
-                ? authorizedProjects.get(args.projectId)
-                : undefined;
-            const snapDisplayName =
-              typeof args.displayName === 'string' && args.displayName.trim()
-                ? args.displayName.trim()
-                : projPath
-                  ? basename(projPath)
-                  : 'model.scad';
-
-            const saved = saveSnapshotPng({
-              pngBase64: args.pngBase64,
-              displayName: snapDisplayName,
-            });
-            sendJsonRpc({
-              jsonrpc: '2.0',
-              id,
-              result: {
-                isError: false,
-                content: [
-                  {
-                    type: 'text',
-                    text: `Saved annotated PNG snapshot (${saved.width}×${saved.height}, ${saved.bytes} bytes): ${saved.path}`,
+          if (typeof args.deferredMeshId === 'string') {
+            const deferredId = args.deferredMeshId;
+            const cached = serverGetDeferredAsset(deferredId);
+            if (cached) {
+              sendJsonRpc({
+                jsonrpc: '2.0',
+                id,
+                result: {
+                  isError: false,
+                  content: [{ type: 'text', text: 'Loaded cached geometry.' }],
+                  structuredContent: {
+                    ok: true,
+                    mode: cached.mode,
+                    format: cached.format,
+                    dataText: cached.dataText,
                   },
-                ],
-                structuredContent: {
-                  ok: true,
-                  snapshotPath: saved.path,
-                  width: saved.width,
-                  height: saved.height,
-                  bytes: saved.bytes,
-                  prunedCount: saved.prunedCount,
                 },
-              },
-            });
-          } catch (snapErr) {
-            const errMsg = snapErr instanceof Error ? snapErr.message : String(snapErr);
+              });
+              return;
+            }
+
+            // Tier 1 deterministic iteration fallback (survives RAM eviction & server restarts)
+            const iterMatch = SERVER_ITER_DEFERRED_ID_RE.exec(deferredId);
+            if (iterMatch) {
+              const [, iterModelKey, iterId] = iterMatch;
+              if (VALID_MODEL_KEY_RE.test(iterModelKey) && isValidIterationId(iterId)) {
+                const resolved = await serverResolvePersistedIterationMesh(iterModelKey, iterId, {
+                  timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
+                  rpcRequestId: id,
+                });
+                if (resolved) {
+                  cacheDeferredAsset(
+                    {
+                      mode: resolved.mode,
+                      format: resolved.format,
+                      dataText: resolved.dataText,
+                    },
+                    deferredId
+                  );
+                  sendJsonRpc({
+                    jsonrpc: '2.0',
+                    id,
+                    result: {
+                      isError: false,
+                      content: [{ type: 'text', text: 'Loaded persisted iteration geometry.' }],
+                      structuredContent: {
+                        ok: true,
+                        mode: resolved.mode,
+                        format: resolved.format,
+                        dataText: resolved.dataText,
+                      },
+                    },
+                  });
+                  return;
+                }
+              }
+            }
+
             sendJsonRpc({
               jsonrpc: '2.0',
               id,
               result: {
                 isError: true,
-                content: [{ type: 'text', text: `Failed to save snapshot: ${errMsg}` }],
+                content: [{ type: 'text', text: 'Deferred mesh expired; re-render required.' }],
                 structuredContent: {
                   ok: false,
-                  error: errMsg,
-                },
-              },
-            });
-          }
-          return;
-        }
-
-        if (toolName === 'render_scad' && typeof args.deferredMeshId === 'string') {
-          const cached = deferredMeshCache.get(args.deferredMeshId);
-          if (cached) {
-            sendJsonRpc({
-              jsonrpc: '2.0',
-              id,
-              result: {
-                isError: false,
-                content: [{ type: 'text', text: 'Loaded cached geometry.' }],
-                structuredContent: {
-                  ok: true,
-                  mode: cached.mode,
-                  format: cached.format,
-                  dataText: cached.dataText,
+                  error: 'Deferred mesh expired',
                 },
               },
             });
             return;
           }
-          sendJsonRpc({
-            jsonrpc: '2.0',
-            id,
-            result: {
-              isError: true,
-              content: [{ type: 'text', text: 'Deferred mesh expired; re-render required.' }],
-              structuredContent: {
-                ok: false,
-                error: 'Deferred mesh expired',
-              },
-            },
-          });
-          return;
         }
 
         if (toolName === 'preview_openscad' || toolName === 'render_scad') {
+          const recordTrigger: 'llm' | 'manual' | 'customizer_save' | undefined =
+            toolName === 'preview_openscad'
+              ? 'llm'
+              : args.recordTrigger === 'manual' || args.recordTrigger === 'customizer_save'
+                ? args.recordTrigger
+                : undefined;
+
           const evalResult = await evaluateScad({
             code: typeof args.code === 'string' ? args.code : undefined,
             // Only model-facing preview_openscad may supply a raw filePath; iframe render_scad uses opaque projectId
@@ -1470,12 +3747,13 @@ async function handleRequest(req: JsonRpcRequest): Promise<void> {
               args.exportFormat === 'svg'
                 ? args.exportFormat
                 : undefined,
-            omitLargeMesh: toolName === 'preview_openscad',
+            omitLargeMesh: true,
             writeHtmlPreview: toolName === 'preview_openscad' && !clientSupportsUi,
             outputHtmlPath:
               toolName === 'preview_openscad' && typeof args.outputHtmlPath === 'string'
                 ? args.outputHtmlPath
                 : undefined,
+            recordTrigger,
             requestKey: typeof args.requestKey === 'string' ? args.requestKey : undefined,
             supersedeKey: typeof args.supersedeKey === 'string' ? args.supersedeKey : undefined,
             timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
@@ -1495,6 +3773,7 @@ async function handleRequest(req: JsonRpcRequest): Promise<void> {
             displayName: typeof args.displayName === 'string' ? args.displayName : undefined,
             backend: args.backend === 'cgal' ? 'cgal' : 'manifold',
             overrides: sanitizeOverrides(args.overrides),
+            computationMode: args.computationMode === 'overlay' ? 'overlay' : 'csg3',
             omitLargeMesh: true,
             writeHtmlPreview: !clientSupportsUi,
             outputHtmlPath:

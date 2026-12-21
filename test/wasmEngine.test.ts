@@ -8,12 +8,26 @@ import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import {
+  DEFAULT_CACHE_MAX_BYTES,
+  DEFAULT_CACHE_MAX_ENTRIES,
+  DEFAULT_MAX_WORKERS,
   RenderLruCache,
   WasmWorkerPool,
+  areBoundingBoxesDisjoint,
   computeDepsSha256,
   computeFontsSignature,
   computeRenderCacheKey,
+  computeThreeWayMeshDiff,
+  computeTwoWaySvgDiff,
+  computeUnionSvgViewBox,
+  hasNonManifoldLog,
+  isEmpty2dBooleanLog,
+  isEmpty3dBooleanLog,
+  parseSvgViewBoxRect,
   resolveDefaultRenderTimeoutMs,
+  resolveMaxWorkers,
+  rewriteSvgRootViewBox,
+  type WasmRenderRequest,
 } from '../src/mcp-app/wasmEngine.ts';
 import { deduplicateMultiPassRawOutput } from '../src/mcp-app/wasmWorkerTypes.ts';
 
@@ -367,3 +381,529 @@ test('WasmWorkerPool supports unified worker contract (summary-file, preRun OPEN
     await pool.dispose();
   }
 });
+
+test('wasmEngine upgraded defaults and resolveMaxWorkers clamp environment values cleanly', () => {
+  assert.equal(DEFAULT_CACHE_MAX_ENTRIES, 128);
+  assert.equal(DEFAULT_CACHE_MAX_BYTES, 64 * 1024 * 1024);
+  assert.equal(DEFAULT_MAX_WORKERS, 3);
+
+  assert.equal(resolveMaxWorkers({}), 3);
+  assert.equal(resolveMaxWorkers({ OPENSCAD_MAX_WORKERS: '1' }), 1);
+  assert.equal(resolveMaxWorkers({ OPENSCAD_MAX_WORKERS: '2' }), 2);
+  assert.equal(resolveMaxWorkers({ OPENSCAD_MAX_WORKERS: '3' }), 3);
+  assert.equal(resolveMaxWorkers({ OPENSCAD_MAX_WORKERS: '4' }), 4);
+  assert.equal(resolveMaxWorkers({ OPENSCAD_MAX_WORKERS: '0' }), 1);
+  assert.equal(resolveMaxWorkers({ OPENSCAD_MAX_WORKERS: '-5' }), 1);
+  assert.equal(resolveMaxWorkers({ OPENSCAD_MAX_WORKERS: '99' }), 4);
+  assert.equal(resolveMaxWorkers({ OPENSCAD_MAX_WORKERS: 'abc' }), 3);
+});
+
+test('wasmEngine log matchers, disjoint bbox check, and SVG viewBox helpers handle edge cases', () => {
+  assert.equal(hasNonManifoldLog(['ERROR: [manifold] Input mesh is not closed!']), true);
+  assert.equal(hasNonManifoldLog(['WARNING: PolySet -> Manifold conversion failed: NotManifold']), true);
+  assert.equal(hasNonManifoldLog(['ERROR: Surface_mesh -> Manifold conversion failed: NotManifold']), true);
+  assert.equal(hasNonManifoldLog(['ECHO: "healthy mesh"']), false);
+
+  assert.equal(isEmpty3dBooleanLog(['Current top level object is empty.']), true);
+  assert.equal(isEmpty3dBooleanLog(['Current top level object is not a 2D object.']), false);
+  assert.equal(isEmpty2dBooleanLog(['Current top level object is empty.']), true);
+  assert.equal(isEmpty2dBooleanLog(['Current top level object is not a 2D object.']), true);
+  assert.equal(isEmpty2dBooleanLog(['ECHO: "ok"']), false);
+
+  const boxA = {
+    min: [0, 0, 0] as [number, number, number],
+    max: [10, 10, 10] as [number, number, number],
+    size: [10, 10, 10] as [number, number, number],
+    center: [5, 5, 5] as [number, number, number],
+    radius: 8.66,
+  };
+  const boxSeparatedX = {
+    ...boxA,
+    min: [15, 0, 0] as [number, number, number],
+    max: [25, 10, 10] as [number, number, number],
+  };
+  const boxTouchingX = {
+    ...boxA,
+    min: [10, 0, 0] as [number, number, number],
+    max: [20, 10, 10] as [number, number, number],
+  };
+  const boxOverlap = {
+    ...boxA,
+    min: [5, 5, 5] as [number, number, number],
+    max: [15, 15, 15] as [number, number, number],
+  };
+  assert.equal(areBoundingBoxesDisjoint(boxA, boxSeparatedX), true);
+  assert.equal(areBoundingBoxesDisjoint(boxA, boxTouchingX), false);
+  assert.equal(areBoundingBoxesDisjoint(boxA, boxOverlap), false);
+
+  const svgA =
+    '<svg width="22mm" height="22mm" viewBox="-1 -21 22 22" xmlns="http://www.w3.org/2000/svg"><path d="M 0,0 L 20,0 z" fill="none"/></svg>';
+  const svgB =
+    '<svg width="22mm" height="22mm" viewBox="-11 -26 22 22" xmlns="http://www.w3.org/2000/svg"><path d="M -10,-5 L 10,-5 z"/></svg>';
+  const vbA = parseSvgViewBoxRect(svgA);
+  const vbB = parseSvgViewBoxRect(svgB);
+  assert.ok(vbA && vbB);
+  assert.deepEqual(vbA, { x: -1, y: -21, w: 22, h: 22, hasMmDims: true });
+  assert.deepEqual(vbB, { x: -11, y: -26, w: 22, h: 22, hasMmDims: true });
+
+  const unionVb = computeUnionSvgViewBox(vbA, vbB);
+  assert.deepEqual(unionVb, { x: -11, y: -26, w: 32, h: 27, hasMmDims: true });
+
+  const rewritten = rewriteSvgRootViewBox(svgA, unionVb);
+  assert.ok(rewritten.includes('width="32mm"'));
+  assert.ok(rewritten.includes('height="27mm"'));
+  assert.ok(rewritten.includes('viewBox="-11 -26 32 27"'));
+  assert.ok(rewritten.includes('<path d="M 0,0 L 20,0 z" fill="none"/>'));
+});
+
+test('WasmWorkerPool multi-worker lifecycle: lazy spawn, 3-worker concurrency, queue ceiling, idle reaping, timeout isolation, cohort preemption, cancelAll, and zero-leak dispose', async (t) => {
+  const wasmDir = join(PLUGIN_DIR, 'wasm');
+  if (!existsSync(join(wasmDir, 'openscad.js')) || !existsSync(join(wasmDir, 'openscad.wasm'))) {
+    t.skip('Skipping live multi-worker pool test because antigravity-plugin/wasm/ is not populated');
+    return;
+  }
+
+  const workerScriptPath = join(PLUGIN_DIR, 'scripts', 'wasm-worker.mjs');
+  if (!existsSync(workerScriptPath)) {
+    execFileSync('node', [join(ROOT, 'scripts/build-plugin.mjs')], { cwd: ROOT, stdio: 'pipe' });
+  }
+
+  const pool3 = new WasmWorkerPool({
+    wasmDir,
+    workerScriptPath,
+    fonts: [],
+    fontsConfXml: '',
+    defaultTimeoutMs: 15_000,
+    maxWorkers: 3,
+    idleWorkerTtlMs: 120,
+  });
+
+  const pool1 = new WasmWorkerPool({
+    wasmDir,
+    workerScriptPath,
+    fonts: [],
+    fontsConfXml: '',
+    defaultTimeoutMs: 15_000,
+    maxWorkers: 1,
+  });
+
+  const makeReq = (code: string, extra: Partial<WasmRenderRequest> = {}): WasmRenderRequest => ({
+    files: [{ path: 'main.scad', content: code, encoding: 'utf8' as const }],
+    entryFile: 'main.scad',
+    backend: 'manifold' as const,
+    args: ['--backend=manifold'],
+    outputs: [{ path: '/out/model.off', exportFormat: 'off' as const }],
+    bypassCache: true,
+    ...extra,
+  });
+
+  try {
+    // 1. Lazy spawn before first render
+    assert.equal(pool3.maxWorkerCount, 3);
+    assert.equal(pool3.liveWorkerCount, 0);
+    assert.equal(pool3.activeJobCount, 0);
+    assert.equal(pool3.idleWorkerCount, 0);
+
+    // Warm compiled module on both pools
+    assert.equal((await pool3.render(makeReq('cube(2);'))).ok, true);
+    assert.equal((await pool1.render(makeReq('cube(2);'))).ok, true);
+
+    // 2. Parallel execution: maxWorkers=3 runs 3 concurrent jobs; maxWorkers=1 queues 2
+    const p3a = pool3.render(makeReq('sphere(r=5, $fn=24);'));
+    const p3b = pool3.render(makeReq('cylinder(r=5, h=10, $fn=24);'));
+    const p3c = pool3.render(makeReq('cube([5, 6, 7]);'));
+    assert.equal(pool3.activeJobCount, 3);
+    assert.equal(pool3.liveWorkerCount, 3);
+    const res3 = await Promise.all([p3a, p3b, p3c]);
+    assert.ok(res3.every((r) => r.ok));
+
+    const p1a = pool1.render(makeReq('sphere(r=5, $fn=24);'));
+    const p1b = pool1.render(makeReq('cube(4);'));
+    const p1c = pool1.render(makeReq('cube(5);'));
+    assert.equal(pool1.activeJobCount, 1);
+    assert.equal(pool1.queuedJobCount, 2);
+    const res1 = await Promise.all([p1a, p1b, p1c]);
+    assert.ok(res1.every((r) => r.ok));
+
+    // 3. Queue ceiling with 5 renders on maxWorkers=3
+    const burst = [1, 2, 3, 4, 5].map((i) => pool3.render(makeReq(`cube([${i}, 4, 4]);`)));
+    assert.ok(pool3.activeJobCount <= 3);
+    assert.ok(pool3.liveWorkerCount <= 3);
+    assert.equal(pool3.queuedJobCount, 2);
+    assert.ok((await Promise.all(burst)).every((r) => r.ok));
+
+    // 4. Surplus idle reaping keeps at most 1 warm standby after idleWorkerTtlMs
+    await new Promise((r) => setTimeout(r, 280));
+    assert.ok(
+      pool3.idleWorkerCount <= 1,
+      `Expected <=1 idle worker after reaping, got ${pool3.idleWorkerCount}`
+    );
+    assert.ok(
+      pool3.liveWorkerCount <= 1,
+      `Expected <=1 live worker after reaping, got ${pool3.liveWorkerCount}`
+    );
+
+    // 5. Single-job timeout isolation: slow job times out while 2 sibling fast jobs succeed
+    const slowIso = pool3.render(makeReq(HEAVY_SCAD, { timeoutMs: 150 }));
+    const fastIso1 = pool3.render(makeReq('cube([6, 6, 6]);', { timeoutMs: 15_000 }));
+    const fastIso2 = pool3.render(makeReq('cube([7, 7, 7]);', { timeoutMs: 15_000 }));
+    const [slowIsoRes, fastIso1Res, fastIso2Res] = await Promise.all([
+      slowIso,
+      fastIso1,
+      fastIso2,
+    ]);
+    assert.equal(slowIsoRes.ok, false);
+    assert.equal(slowIsoRes.timedOut, true);
+    assert.equal(fastIso1Res.ok, true);
+    assert.equal(fastIso2Res.ok, true);
+
+    // 6. supersedeGroupId cohort preemption: siblings run concurrently, newer cohort supersedes all 3
+    const g1 = pool3.createSupersedeGroupId();
+    const g1Jobs = [0, 1, 2].map(() =>
+      pool3.render(
+        makeReq(HEAVY_SCAD, {
+          supersedeKey: 'diff:cohort',
+          supersedeGroupId: g1,
+          timeoutMs: 15_000,
+        })
+      )
+    );
+    assert.equal(pool3.activeJobCount, 3, 'Same supersedeGroupId siblings must not self-cancel');
+    await new Promise((r) => setTimeout(r, 50));
+
+    const g2 = pool3.createSupersedeGroupId();
+    const g2Jobs = [1, 2, 3].map((sz) =>
+      pool3.render(
+        makeReq(`cube([${sz}, ${sz}, ${sz}]);`, {
+          supersedeKey: 'diff:cohort',
+          supersedeGroupId: g2,
+          timeoutMs: 15_000,
+        })
+      )
+    );
+    const [g1Res, g2Res] = await Promise.all([Promise.all(g1Jobs), Promise.all(g2Jobs)]);
+    assert.ok(g1Res.every((r) => !r.ok && r.cancelled && r.superseded));
+    assert.ok(g2Res.every((r) => r.ok));
+
+    // 7. cancelAll() / cancel() without key aborts all active renders and recovers cleanly
+    const c1 = pool3.render(makeReq(HEAVY_SCAD, { timeoutMs: 15_000 }));
+    const c2 = pool3.render(makeReq(HEAVY_SCAD, { timeoutMs: 15_000 }));
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(pool3.cancel(), 2);
+    const [c1Res, c2Res] = await Promise.all([c1, c2]);
+    assert.equal(c1Res.cancelled, true);
+    assert.equal(c2Res.cancelled, true);
+    assert.equal((await pool3.render(makeReq('cube(3);'))).ok, true);
+
+    // 8. Concurrent idempotent zero-leak dispose()
+    await Promise.all([pool3.dispose(), pool3.dispose()]);
+    assert.equal(pool3.liveWorkerCount, 0);
+    assert.equal(pool3.activeJobCount, 0);
+    assert.equal(pool3.idleWorkerCount, 0);
+    assert.equal(pool3.queuedJobCount, 0);
+    await assert.rejects(() => pool3.render(makeReq('cube(1);')), /disposed/i);
+  } finally {
+    await Promise.all([pool3.dispose(), pool1.dispose()]);
+  }
+});
+
+test('computeThreeWayMeshDiff executes live 3-pass CSG (preserving internal cavities), caching, empty channels, fast-paths, non-manifold priority fallback, guards, timeout, and preemption', async (t) => {
+  const wasmDir = join(PLUGIN_DIR, 'wasm');
+  if (!existsSync(join(wasmDir, 'openscad.js')) || !existsSync(join(wasmDir, 'openscad.wasm'))) {
+    t.skip('Skipping live computeThreeWayMeshDiff test because antigravity-plugin/wasm/ is not populated');
+    return;
+  }
+
+  const workerScriptPath = join(PLUGIN_DIR, 'scripts', 'wasm-worker.mjs');
+  if (!existsSync(workerScriptPath)) {
+    execFileSync('node', [join(ROOT, 'scripts/build-plugin.mjs')], { cwd: ROOT, stdio: 'pipe' });
+  }
+
+  const pool = new WasmWorkerPool({
+    wasmDir,
+    workerScriptPath,
+    fonts: [],
+    fontsConfXml: '',
+    defaultTimeoutMs: 15_000,
+    maxWorkers: 3,
+  });
+
+  const renderOff = async (code: string): Promise<string> => {
+    const res = await pool.render({
+      files: [{ path: 'main.scad', content: code, encoding: 'utf8' }],
+      entryFile: 'main.scad',
+      backend: 'manifold',
+      args: ['--backend=manifold'],
+      outputs: [{ path: '/out/model.off', exportFormat: 'off' }],
+    });
+    assert.equal(res.ok, true, res.error);
+    assert.ok(res.data);
+    return Buffer.from(res.data).toString('utf8');
+  };
+
+  try {
+    // 1. Solid + boss + enclosed internal cavity (proves 3 separate passes preserve internal cavity!)
+    const baseCubeOff = await renderOff('cube(20);'); // 8000 mm^3
+    const bossAndCavityOff = await renderOff(
+      'difference() { union() { cube(20); translate([20, 5, 5]) cube(10); } translate([5, 5, 5]) cube(10); }'
+    ); // 8000 + 1000 - 1000 = 8000 mm^3; unchanged=7000, added=1000, removed=1000
+
+    const diffCavity = await computeThreeWayMeshDiff(pool, baseCubeOff, bossAndCavityOff);
+    assert.equal(diffCavity.ok, true, diffCavity.error);
+    assert.equal(diffCavity.computationMode, 'csg3');
+    assert.equal(diffCavity.cacheHit, false);
+    assert.ok(diffCavity.unchangedOff.includes('OFF'));
+    assert.ok(diffCavity.addedOff.includes('OFF'));
+    assert.ok(diffCavity.removedOff.includes('OFF'));
+    assert.ok(diffCavity.diffStats);
+    assert.ok(
+      Math.abs((diffCavity.diffStats.unchangedVolumeMm3 ?? 0) - 7000) < 1,
+      `Expected ~7000 mm^3 unchanged, got ${diffCavity.diffStats.unchangedVolumeMm3}`
+    );
+    assert.ok(
+      Math.abs((diffCavity.diffStats.addedVolumeMm3 ?? 0) - 1000) < 1,
+      `Expected ~1000 mm^3 added, got ${diffCavity.diffStats.addedVolumeMm3}`
+    );
+    assert.ok(
+      Math.abs((diffCavity.diffStats.removedVolumeMm3 ?? 0) - 1000) < 1,
+      `Expected ~1000 mm^3 removed, got ${diffCavity.diffStats.removedVolumeMm3}`
+    );
+    assert.ok(Math.abs(diffCavity.diffStats.netVolumeDeltaMm3 ?? 999) < 1);
+
+    // 2. Diff LRU cache hit (<10 ms) & clone isolation
+    const tHit = performance.now();
+    const cachedHit = await computeThreeWayMeshDiff(pool, baseCubeOff, bossAndCavityOff);
+    const hitMs = performance.now() - tHit;
+    assert.equal(cachedHit.ok, true);
+    assert.equal(cachedHit.cacheHit, true);
+    assert.ok(hitMs < 10, `Expected <10 ms diff cache hit, got ${hitMs.toFixed(2)} ms`);
+    assert.ok(cachedHit.diffStats);
+    cachedHit.diffStats.currentSize[0] = -999;
+    const cachedHit2 = await computeThreeWayMeshDiff(pool, baseCubeOff, bossAndCavityOff);
+    assert.notEqual(cachedHit2.diffStats?.currentSize[0], -999);
+
+    // 3. Empty channel (rc=1 -> valid "" removedOff, zero error logs) + cached empty-channel hit
+    const cube10 = await renderOff('cube(10);');
+    const cube20x10x10 = await renderOff('cube([20, 10, 10]);');
+    const emptyRemoved = await computeThreeWayMeshDiff(pool, cube10, cube20x10x10);
+    assert.equal(emptyRemoved.ok, true);
+    assert.equal(emptyRemoved.computationMode, 'csg3');
+    assert.equal(emptyRemoved.removedOff, '');
+    assert.equal(emptyRemoved.diffStats?.removedTriangles, 0);
+    assert.ok(Math.abs((emptyRemoved.diffStats?.addedVolumeMm3 ?? 0) - 1000) < 1);
+    assert.ok(Math.abs((emptyRemoved.diffStats?.netVolumeDeltaMm3 ?? 0) - 1000) < 1);
+    assert.equal(
+      emptyRemoved.logs.some((l) => l.severity === 'error'),
+      false,
+      'Empty boolean channel must not emit console error logs'
+    );
+    const emptyRemovedCached = await computeThreeWayMeshDiff(pool, cube10, cube20x10x10);
+    assert.equal(emptyRemovedCached.cacheHit, true);
+    assert.equal(emptyRemovedCached.removedOff, '');
+
+    // 4. Fast-paths: identical, disjoint, empty operand
+    const identical = await computeThreeWayMeshDiff(pool, cube10, cube10);
+    assert.equal(identical.fastPath, 'identical');
+    assert.equal(identical.unchangedOff, cube10);
+    assert.equal(identical.addedOff, '');
+    assert.equal(identical.removedOff, '');
+
+    const shiftedCube = await renderOff('translate([100, 0, 0]) cube(10);');
+    const disjoint = await computeThreeWayMeshDiff(pool, cube10, shiftedCube);
+    assert.equal(disjoint.fastPath, 'disjoint');
+    assert.equal(disjoint.unchangedOff, '');
+    assert.equal(disjoint.addedOff, shiftedCube);
+    assert.equal(disjoint.removedOff, cube10);
+
+    const emptyOp = await computeThreeWayMeshDiff(pool, '', cube10);
+    assert.equal(emptyOp.fastPath, 'empty_operand');
+    assert.equal(emptyOp.addedOff, cube10);
+    assert.equal(emptyOp.removedOff, '');
+
+    // 5. Non-manifold auto-fallback (both exitCode=0 open 5-face box AND exitCode=1 1-tri degenerate OFF)
+    const openFiveFaceBoxOff = [
+      'OFF',
+      '8 5 0',
+      '0 0 0',
+      '10 0 0',
+      '10 10 0',
+      '0 10 0',
+      '0 0 10',
+      '10 0 10',
+      '10 10 10',
+      '0 10 10',
+      '4 0 3 2 1',
+      '4 0 1 5 4',
+      '4 2 3 7 6',
+      '4 1 2 6 5',
+      '4 0 4 7 3',
+      '',
+    ].join('\n');
+    const openFallback = await computeThreeWayMeshDiff(pool, openFiveFaceBoxOff, baseCubeOff);
+    assert.equal(openFallback.ok, true);
+    assert.equal(openFallback.computationMode, 'overlay');
+    assert.equal(openFallback.fallbackReason, 'non_manifold');
+    assert.equal(openFallback.unchangedOff, '');
+
+    const singleTriOff = ['OFF', '3 1 0', '0 0 0', '10 0 0', '0 10 0', '3 0 1 2', ''].join('\n');
+    const degFallback = await computeThreeWayMeshDiff(pool, singleTriOff, cube10);
+    assert.equal(degFallback.ok, true);
+    assert.equal(degFallback.computationMode, 'overlay');
+    assert.equal(
+      degFallback.fallbackReason,
+      'non_manifold',
+      'Non-manifold check must take priority over empty-object log on exitCode=1'
+    );
+
+    // 6. Complexity guard
+    const tooComplex = await computeThreeWayMeshDiff(pool, cube10, baseCubeOff, {
+      maxTriangles: 5,
+    });
+    assert.equal(tooComplex.ok, true);
+    assert.equal(tooComplex.computationMode, 'overlay');
+    assert.equal(tooComplex.fallbackReason, 'mesh_too_complex');
+
+    // 7. Timeout fallback & recovery + external supersedeKey & requestKey cancellation
+    const heavySphereA = await renderOff('sphere(r=12, $fn=56);');
+    const heavySphereB = await renderOff('translate([4, 0, 0]) sphere(r=12, $fn=56);');
+
+    const timedOutDiff = await computeThreeWayMeshDiff(pool, heavySphereA, heavySphereB, {
+      timeoutMs: 50,
+      bypassCache: true,
+    });
+    assert.equal(timedOutDiff.ok, true);
+    assert.equal(timedOutDiff.computationMode, 'overlay');
+    assert.equal(timedOutDiff.fallbackReason, 'csg_timeout');
+    assert.equal(timedOutDiff.timedOut, true);
+
+    const slowSuperseded = computeThreeWayMeshDiff(pool, heavySphereA, heavySphereB, {
+      supersedeKey: 'diff:scrub',
+      bypassCache: true,
+      timeoutMs: 15_000,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const fastWinner = computeThreeWayMeshDiff(pool, cube10, cube20x10x10, {
+      supersedeKey: 'diff:scrub',
+      bypassCache: true,
+    });
+    const [supRes, winRes] = await Promise.all([slowSuperseded, fastWinner]);
+    assert.equal(supRes.ok, false);
+    assert.equal(supRes.cancelled, true);
+    assert.equal(supRes.superseded, true);
+    assert.equal(winRes.ok, true);
+    assert.equal(winRes.computationMode, 'csg3');
+
+    const cancelDiffPromise = computeThreeWayMeshDiff(pool, heavySphereA, heavySphereB, {
+      requestKey: 'diff_cancel_req',
+      bypassCache: true,
+      timeoutMs: 15_000,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(pool.cancel('diff_cancel_req') >= 1);
+    const cancelledDiff = await cancelDiffPromise;
+    assert.equal(cancelledDiff.ok, false);
+    assert.equal(cancelledDiff.cancelled, true);
+    assert.equal(cancelledDiff.superseded, false);
+  } finally {
+    await pool.dispose();
+  }
+});
+
+test('computeTwoWaySvgDiff compensates viewBox shifts, normalizes union viewBox, handles 2D empty booleans, caches, and supports fast-paths', async (t) => {
+  const wasmDir = join(PLUGIN_DIR, 'wasm');
+  if (!existsSync(join(wasmDir, 'openscad.js')) || !existsSync(join(wasmDir, 'openscad.wasm'))) {
+    t.skip('Skipping live computeTwoWaySvgDiff test because antigravity-plugin/wasm/ is not populated');
+    return;
+  }
+
+  const workerScriptPath = join(PLUGIN_DIR, 'scripts', 'wasm-worker.mjs');
+  if (!existsSync(workerScriptPath)) {
+    execFileSync('node', [join(ROOT, 'scripts/build-plugin.mjs')], { cwd: ROOT, stdio: 'pipe' });
+  }
+
+  const pool = new WasmWorkerPool({
+    wasmDir,
+    workerScriptPath,
+    fonts: [],
+    fontsConfXml: '',
+    defaultTimeoutMs: 15_000,
+    maxWorkers: 3,
+  });
+
+  const renderSvg = async (code: string): Promise<string> => {
+    const res = await pool.render({
+      files: [{ path: 'main.scad', content: code, encoding: 'utf8' }],
+      entryFile: 'main.scad',
+      backend: 'manifold',
+      args: ['--backend=manifold'],
+      outputs: [{ path: '/out/model.svg', exportFormat: 'svg' }],
+    });
+    assert.equal(res.ok, true, res.error);
+    assert.ok(res.data);
+    return Buffer.from(res.data).toString('utf8');
+  };
+
+  try {
+    // 1. Shifted viewBox 2D diff: square([20,20]) vs translate([-10,5]) square([20,20])
+    const sqA = await renderSvg('square([20, 20]);');
+    const sqB = await renderSvg('translate([-10, 5]) square([20, 20]);');
+    const shifted = await computeTwoWaySvgDiff(pool, sqA, sqB);
+    assert.equal(shifted.ok, true, shifted.error);
+    assert.equal(shifted.computationMode, 'csg3');
+    assert.ok(shifted.unchangedSvg.includes('<path'), 'unchanged 2D channel must have geometry');
+    assert.ok(shifted.addedSvg.includes('<path'), 'added 2D channel must have geometry');
+    assert.ok(shifted.removedSvg.includes('<path'), 'removed 2D channel must have geometry');
+    assert.ok(shifted.unchangedSvg.includes('viewBox="-11 -26 32 27"'));
+    assert.ok(shifted.addedSvg.includes('viewBox="-11 -26 32 27"'));
+    assert.ok(shifted.removedSvg.includes('viewBox="-11 -26 32 27"'));
+
+    // 2. 2D hole + boss
+    const sqBossHole = await renderSvg(
+      'difference() { union() { square([20, 20]); translate([20, 5]) square([8, 10]); } translate([10, 10]) circle(r=4, $fn=24); }'
+    );
+    const bossHoleDiff = await computeTwoWaySvgDiff(pool, sqA, sqBossHole);
+    assert.equal(bossHoleDiff.ok, true);
+    assert.equal(bossHoleDiff.computationMode, 'csg3');
+    assert.ok(bossHoleDiff.unchangedSvg.includes('<path'));
+    assert.ok(bossHoleDiff.addedSvg.includes('<path'));
+    assert.ok(bossHoleDiff.removedSvg.includes('<path'));
+
+    // 3. Empty 2D boolean (OpenSCAD logs "Current top level object is not a 2D object." with rc=1) + diff cache hit
+    const sq10 = await renderSvg('square(10);');
+    const sq20 = await renderSvg('square(20);');
+    const growDiff = await computeTwoWaySvgDiff(pool, sq10, sq20);
+    assert.equal(growDiff.ok, true);
+    assert.equal(growDiff.computationMode, 'csg3');
+    assert.equal(growDiff.removedSvg, '');
+    assert.ok(growDiff.unchangedSvg.includes('<path'));
+    assert.ok(growDiff.addedSvg.includes('<path'));
+    assert.equal(
+      growDiff.logs.some((l) => l.severity === 'error'),
+      false,
+      'Valid empty 2D channel must not emit error logs'
+    );
+    const growDiffCached = await computeTwoWaySvgDiff(pool, sq10, sq20);
+    assert.equal(growDiffCached.cacheHit, true);
+    assert.equal(growDiffCached.removedSvg, '');
+
+    // 4. Identical & disjoint 2D fast-paths
+    const ident2d = await computeTwoWaySvgDiff(pool, sq10, sq10);
+    assert.equal(ident2d.fastPath, 'identical');
+    assert.equal(ident2d.unchangedSvg, sq10);
+    assert.equal(ident2d.addedSvg, '');
+    assert.equal(ident2d.removedSvg, '');
+
+    const sqFar = await renderSvg('translate([100, 0]) square(10);');
+    const disjoint2d = await computeTwoWaySvgDiff(pool, sq10, sqFar);
+    assert.equal(disjoint2d.fastPath, 'disjoint');
+    assert.equal(disjoint2d.unchangedSvg, '');
+    assert.ok(disjoint2d.addedSvg.includes('<path'));
+    assert.ok(disjoint2d.removedSvg.includes('<path'));
+    const vbAdded = parseSvgViewBoxRect(disjoint2d.addedSvg);
+    const vbRemoved = parseSvgViewBoxRect(disjoint2d.removedSvg);
+    assert.deepEqual(vbAdded, vbRemoved);
+  } finally {
+    await pool.dispose();
+  }
+});
+

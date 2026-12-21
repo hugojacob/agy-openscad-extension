@@ -2,12 +2,8 @@
 // SPDX-License-Identifier: MIT
 // Licensed under the MIT License. See LICENSE for details.
 
-import {
-  computeCombinedBounds,
-  DIFF_CURRENT_COLOR,
-  DIFF_HEAD_COLOR,
-  tintMesh,
-} from '../shared/geometryDiff.ts';
+import { computeCombinedBounds } from '../shared/geometryDiff.ts';
+import { DEFAULT_DIFF_LAYER_VISIBILITY } from '../shared/iterationHistory.ts';
 import {
   mat4Multiply,
   OrbitCamera,
@@ -16,13 +12,18 @@ import {
   vec3Dot,
   vec3Normalize,
   vec3Sub,
+  type Ray,
+  type RaycastHit,
   type Vec3,
 } from '../shared/math3d.ts';
 import type { ParsedMesh } from '../shared/offParser.ts';
 import type {
   BoundingBox,
   CameraPreset,
+  DiffChannelRole,
+  DiffComputationMode,
   DiffDisplayMode,
+  DiffLayerVisibility,
   ProjectionMode,
 } from '../shared/protocol.ts';
 import {
@@ -35,7 +36,15 @@ import {
   type CameraPoseSummary,
   type VisiblePinCallout,
 } from '../shared/spatialPins.ts';
-import { computeThemeEdgeColor, computeXRayPalette } from '../shared/viewerTheme.ts';
+import {
+  computeDiffSolidPalette,
+  computeDiffXRayPalettes,
+  computeThemeEdgeColor,
+  computeXRayPalette,
+  type DiffSolidPalette,
+  type DiffXRayPalettes,
+  type XRayPalette,
+} from '../shared/viewerTheme.ts';
 
 export interface MeasurementState {
   p1: Vec3 | null;
@@ -47,6 +56,173 @@ export interface SurfacePickResult {
   point: Vec3;
   normal: Vec3;
   triangleIndex: number;
+  diffRole?: DiffChannelRole;
+}
+
+export interface PickableMeshCandidate {
+  mesh: ParsedMesh;
+  diffRole?: DiffChannelRole;
+}
+
+const PICK_SURFACE_TIE_EPS = 1e-5;
+
+function getDiffRolePickRank(role: DiffChannelRole | undefined): number {
+  if (role === 'added') return 0;
+  if (role === 'removed') return 1;
+  if (role === 'unchanged') return 2;
+  return 3;
+}
+
+/**
+ * Raycasts a world-space picking ray across one or more candidate meshes.
+ *
+ * When `preferDeltaOverUnchanged` is true (active in Diff X-Ray mode), hits on
+ * `added` or `removed` channels take priority over an outer `unchanged` glass
+ * shell so interior diff features remain directly pickable, falling back to
+ * `unchanged` when no delta channel is intersected. Coplanar/seam ties within
+ * `1e-5` resolve deterministically as `added > removed > unchanged`.
+ */
+export function pickRayAcrossMeshes(
+  ray: Ray,
+  candidates: readonly PickableMeshCandidate[],
+  preferDeltaOverUnchanged = false
+): SurfacePickResult | null {
+  interface RankedHit {
+    hit: RaycastHit;
+    mesh: ParsedMesh;
+    diffRole?: DiffChannelRole;
+  }
+
+  const isBetterHit = (
+    nextDist: number,
+    nextRole: DiffChannelRole | undefined,
+    curDist: number,
+    curRole: DiffChannelRole | undefined
+  ): boolean => {
+    if (nextDist < curDist - PICK_SURFACE_TIE_EPS) {
+      return true;
+    }
+    if (Math.abs(nextDist - curDist) <= PICK_SURFACE_TIE_EPS) {
+      return getDiffRolePickRank(nextRole) < getDiffRolePickRank(curRole);
+    }
+    return false;
+  };
+
+  let bestDelta: RankedHit | null = null;
+  let bestOther: RankedHit | null = null;
+
+  for (const candidate of candidates) {
+    if (!candidate.mesh || candidate.mesh.positions.length < 9) {
+      continue;
+    }
+    const hit = raycastMesh(ray, candidate.mesh.positions);
+    if (!hit) {
+      continue;
+    }
+    const isDelta = candidate.diffRole === 'added' || candidate.diffRole === 'removed';
+    if (isDelta) {
+      if (
+        !bestDelta ||
+        isBetterHit(hit.distance, candidate.diffRole, bestDelta.hit.distance, bestDelta.diffRole)
+      ) {
+        bestDelta = { hit, mesh: candidate.mesh, diffRole: candidate.diffRole };
+      }
+    } else if (
+      !bestOther ||
+      isBetterHit(hit.distance, candidate.diffRole, bestOther.hit.distance, bestOther.diffRole)
+    ) {
+      bestOther = { hit, mesh: candidate.mesh, diffRole: candidate.diffRole };
+    }
+  }
+
+  let winner: RankedHit | null = null;
+  if (preferDeltaOverUnchanged) {
+    winner = bestDelta ?? bestOther;
+  } else if (bestDelta && bestOther) {
+    winner = isBetterHit(
+      bestDelta.hit.distance,
+      bestDelta.diffRole,
+      bestOther.hit.distance,
+      bestOther.diffRole
+    )
+      ? bestDelta
+      : bestOther;
+  } else {
+    winner = bestDelta ?? bestOther;
+  }
+
+  if (!winner) {
+    return null;
+  }
+
+  const base = winner.hit.triangleIndex * 9;
+  let normal: Vec3 = vec3Normalize([
+    winner.mesh.normals[base] ?? 0,
+    winner.mesh.normals[base + 1] ?? 0,
+    winner.mesh.normals[base + 2] ?? 1,
+  ]);
+  // Ensure outward normal points toward the picking camera (matching double-sided shader)
+  if (vec3Dot(normal, ray.direction) > 0) {
+    normal = [-normal[0], -normal[1], -normal[2]];
+  }
+
+  if (winner.diffRole !== undefined) {
+    return {
+      point: winner.hit.point,
+      normal,
+      triangleIndex: winner.hit.triangleIndex,
+      diffRole: winner.diffRole,
+    };
+  }
+  return {
+    point: winner.hit.point,
+    normal,
+    triangleIndex: winner.hit.triangleIndex,
+  };
+}
+
+/**
+ * Tests whether a 3D surface point is back-facing or occluded by any visible
+ * candidate mesh. When `bypassInXRay` is true, returns `false` so interior pins
+ * visible through translucent X-Ray glass stay un-dimmed and appear in snapshots.
+ */
+export function isPointOccludedAcrossMeshes(
+  point: Vec3,
+  normal: Vec3,
+  cameraPos: Vec3,
+  candidates: readonly PickableMeshCandidate[],
+  projection: ProjectionMode = 'perspective',
+  target?: Vec3,
+  runRaycast = true,
+  bypassInXRay = false
+): boolean {
+  if (bypassInXRay) {
+    return false;
+  }
+  if (isPinBackFacing(normal, cameraPos, point, projection, target)) {
+    return true;
+  }
+  if (!runRaycast) {
+    return false;
+  }
+  for (const candidate of candidates) {
+    if (!candidate.mesh || candidate.mesh.positions.length < 9) {
+      continue;
+    }
+    if (
+      isPinOccludedByMesh(
+        point,
+        normal,
+        cameraPos,
+        candidate.mesh.positions,
+        projection,
+        target
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 interface VaoResource {
@@ -65,6 +241,8 @@ interface MeshUniformLocations {
   uOverhangMode: WebGLUniformLocation | null;
   uXRayRimColor: WebGLUniformLocation | null;
   uXRayAlpha: WebGLUniformLocation | null;
+  uXRayRimAlpha: WebGLUniformLocation | null;
+  uMeshColorOverride: WebGLUniformLocation | null;
 }
 
 interface LineUniformLocations {
@@ -106,6 +284,8 @@ uniform int uPassMode;
 uniform int uOverhangMode;
 uniform vec3 uXRayRimColor;
 uniform float uXRayAlpha;
+uniform float uXRayRimAlpha;
+uniform vec4 uMeshColorOverride;
 out vec4 fragColor;
 
 void main() {
@@ -135,14 +315,15 @@ void main() {
   vec3 H = (halfLen > 1e-6) ? (halfVec / halfLen) : N;
   float spec = pow(max(dot(N, H), 0.0), 40.0) * 0.18;
 
-  vec3 lit = vColor.rgb * (0.28 + 0.62 * keyDiff + 0.24 * fillDiff + 0.14 * rimDiff) + vec3(spec);
-  float baseAlpha = vColor.a;
+  vec4 surfaceColor = (uMeshColorOverride.a > 0.0) ? uMeshColorOverride : vColor;
+  vec3 lit = surfaceColor.rgb * (0.28 + 0.62 * keyDiff + 0.24 * fillDiff + 0.14 * rimDiff) + vec3(spec);
+  float baseAlpha = surfaceColor.a;
 
-  // Stage 6: Clamped Fresnel X-Ray mode (auto-muted in Diff Overlay or Overhang heatmap)
-  if (uXRayMode != 0 && uPassMode == 0 && uOverhangMode == 0) {
+  // Stage 6: Clamped Fresnel X-Ray mode (works in single and diff modes; muted during Overhang heatmap)
+  if (uXRayMode != 0 && uOverhangMode == 0) {
     float fresnel = pow(clamp(1.0 - abs(dot(N, V)), 0.0, 1.0), 2.2);
     lit = mix(lit * 0.55, uXRayRimColor, fresnel * 0.85);
-    baseAlpha = clamp(uXRayAlpha + fresnel * 0.55, 0.14, 0.88);
+    baseAlpha = clamp(mix(uXRayAlpha, uXRayRimAlpha, fresnel), 0.05, 0.92);
   }
 
   fragColor = vec4(lit, baseAlpha);
@@ -254,8 +435,21 @@ export class Renderer3D {
   private opaqueMeshRes: VaoResource | null = null;
   private translucentMeshRes: VaoResource | null = null;
   private edgeRes: VaoResource | null = null;
+
+  // 2-mesh overlay diff VAOs (instant drag / legacy diff_openscad / non-manifold fallback)
   private diffOverlayCurrentRes: VaoResource | null = null;
   private diffOverlayHeadRes: VaoResource | null = null;
+  private diffOverlayCurrentEdgeRes: VaoResource | null = null;
+  private diffOverlayHeadEdgeRes: VaoResource | null = null;
+
+  // 3-way CSG diff VAOs (unchanged = A∩B, added = B−A, removed = A−B)
+  private diffUnchangedRes: VaoResource | null = null;
+  private diffAddedRes: VaoResource | null = null;
+  private diffRemovedRes: VaoResource | null = null;
+  private diffUnchangedEdgeRes: VaoResource | null = null;
+  private diffAddedEdgeRes: VaoResource | null = null;
+  private diffRemovedEdgeRes: VaoResource | null = null;
+
   private gridRes: VaoResource | null = null;
   private axesRes: VaoResource | null = null;
   private measureLineRes: VaoResource | null = null;
@@ -264,8 +458,15 @@ export class Renderer3D {
   private currentMesh: ParsedMesh | null = null;
   private diffCurrentMesh: ParsedMesh | null = null;
   private diffHeadMesh: ParsedMesh | null = null;
+  private diffUnchangedMesh: ParsedMesh | null = null;
+  private diffAddedMesh: ParsedMesh | null = null;
+  private diffRemovedMesh: ParsedMesh | null = null;
   private diffCombinedBounds: BoundingBox | null = null;
   private diffDisplayMode: DiffDisplayMode = 'overlay';
+  private diffComputationMode: DiffComputationMode = 'overlay';
+  private diffFallbackReason: string | null = null;
+  private diffLayerVisibility: DiffLayerVisibility = { ...DEFAULT_DIFF_LAYER_VISIBILITY };
+  private lastFramedBounds: BoundingBox | null = null;
   private showGrid = true;
   private showAxes = true;
   private showWireframe = false;
@@ -287,6 +488,9 @@ export class Renderer3D {
   private edgeColor: [number, number, number, number] = computeThemeEdgeColor(false);
   private xrayRimColor: [number, number, number] = computeXRayPalette(false).rimColor;
   private xrayAlpha = computeXRayPalette(false).baseAlpha;
+  private xrayRimAlpha = computeXRayPalette(false).rimAlpha;
+  private diffSolidPalette: DiffSolidPalette = computeDiffSolidPalette(false);
+  private diffXRayPalettes: DiffXRayPalettes = computeDiffXRayPalettes(false);
   private isLightTheme = false;
 
   constructor(
@@ -320,6 +524,8 @@ export class Renderer3D {
       uOverhangMode: gl.getUniformLocation(this.meshProgram, 'uOverhangMode'),
       uXRayRimColor: gl.getUniformLocation(this.meshProgram, 'uXRayRimColor'),
       uXRayAlpha: gl.getUniformLocation(this.meshProgram, 'uXRayAlpha'),
+      uXRayRimAlpha: gl.getUniformLocation(this.meshProgram, 'uXRayRimAlpha'),
+      uMeshColorOverride: gl.getUniformLocation(this.meshProgram, 'uMeshColorOverride'),
     };
     this.lineUniforms = {
       uViewProj: gl.getUniformLocation(this.lineProgram, 'uViewProj'),
@@ -342,27 +548,134 @@ export class Renderer3D {
     return this.diffCombinedBounds ?? this.currentMesh?.bounds ?? null;
   }
 
-  private getActivePickMesh(): ParsedMesh | null {
-    if (this.isDiffMode()) {
-      return this.diffDisplayMode === 'head' ? this.diffHeadMesh : this.diffCurrentMesh;
+  public getCurrentBounds(): BoundingBox | null {
+    return this.getActiveBounds();
+  }
+
+  public getDiffComputationMode(): DiffComputationMode {
+    return this.diffComputationMode;
+  }
+
+  public getDiffFallbackReason(): string | null {
+    return this.diffFallbackReason;
+  }
+
+  public getDiffDisplayMode(): DiffDisplayMode {
+    return this.diffDisplayMode;
+  }
+
+  public setDiffLayerVisibility(vis: Partial<DiffLayerVisibility>): void {
+    if (typeof vis.unchanged === 'boolean') {
+      this.diffLayerVisibility.unchanged = vis.unchanged;
     }
-    return this.currentMesh;
+    if (typeof vis.added === 'boolean') {
+      this.diffLayerVisibility.added = vis.added;
+    }
+    if (typeof vis.removed === 'boolean') {
+      this.diffLayerVisibility.removed = vis.removed;
+    }
+    this.render();
+  }
+
+  public getDiffLayerVisibility(): DiffLayerVisibility {
+    return { ...this.diffLayerVisibility };
+  }
+
+  private getActivePickCandidates(): PickableMeshCandidate[] {
+    if (!this.isDiffMode()) {
+      return this.currentMesh && this.currentMesh.positions.length >= 9
+        ? [{ mesh: this.currentMesh }]
+        : [];
+    }
+    if (this.diffDisplayMode === 'current') {
+      return this.diffCurrentMesh && this.diffCurrentMesh.positions.length >= 9
+        ? [{ mesh: this.diffCurrentMesh }]
+        : [];
+    }
+    if (this.diffDisplayMode === 'head') {
+      return this.diffHeadMesh && this.diffHeadMesh.positions.length >= 9
+        ? [{ mesh: this.diffHeadMesh }]
+        : [];
+    }
+
+    const candidates: PickableMeshCandidate[] = [];
+    if (this.diffComputationMode === 'csg3') {
+      if (
+        this.diffLayerVisibility.added &&
+        this.diffAddedMesh &&
+        this.diffAddedMesh.positions.length >= 9
+      ) {
+        candidates.push({ mesh: this.diffAddedMesh, diffRole: 'added' });
+      }
+      if (
+        this.diffLayerVisibility.removed &&
+        this.diffRemovedMesh &&
+        this.diffRemovedMesh.positions.length >= 9
+      ) {
+        candidates.push({ mesh: this.diffRemovedMesh, diffRole: 'removed' });
+      }
+      if (
+        this.diffLayerVisibility.unchanged &&
+        this.diffUnchangedMesh &&
+        this.diffUnchangedMesh.positions.length >= 9
+      ) {
+        candidates.push({ mesh: this.diffUnchangedMesh, diffRole: 'unchanged' });
+      }
+      return candidates;
+    }
+
+    if (
+      this.diffLayerVisibility.added &&
+      this.diffCurrentMesh &&
+      this.diffCurrentMesh.positions.length >= 9
+    ) {
+      candidates.push({ mesh: this.diffCurrentMesh, diffRole: 'added' });
+    }
+    if (
+      this.diffLayerVisibility.removed &&
+      this.diffHeadMesh &&
+      this.diffHeadMesh.positions.length >= 9
+    ) {
+      candidates.push({ mesh: this.diffHeadMesh, diffRole: 'removed' });
+    }
+    return candidates;
+  }
+
+  private applyThemePalettes(isLight: boolean): void {
+    this.isLightTheme = isLight;
+    this.edgeColor = computeThemeEdgeColor(isLight);
+    const xrayPalette = computeXRayPalette(isLight);
+    this.xrayRimColor = xrayPalette.rimColor;
+    this.xrayAlpha = xrayPalette.baseAlpha;
+    this.xrayRimAlpha = xrayPalette.rimAlpha;
+    this.diffSolidPalette = computeDiffSolidPalette(isLight);
+    this.diffXRayPalettes = computeDiffXRayPalettes(isLight);
   }
 
   public refreshThemeColors(): void {
-    const computed = getComputedStyle(document.body);
-    const bgStr =
-      (computed.backgroundColor && computed.backgroundColor !== 'rgba(0, 0, 0, 0)'
-        ? computed.backgroundColor
-        : computed.getPropertyValue('--vscode-editor-background')) || '#1e1e1e';
+    let bgStr = '#1e1e1e';
+    if (
+      typeof getComputedStyle === 'function' &&
+      typeof document !== 'undefined' &&
+      document.body
+    ) {
+      const computed = getComputedStyle(document.body);
+      bgStr =
+        (computed.backgroundColor && computed.backgroundColor !== 'rgba(0, 0, 0, 0)'
+          ? computed.backgroundColor
+          : computed.getPropertyValue('--vscode-editor-background')) || '#1e1e1e';
+    }
     this.bgColor = parseCssColorToRgb(bgStr);
     const luminance = 0.2126 * this.bgColor[0] + 0.7152 * this.bgColor[1] + 0.0722 * this.bgColor[2];
-    this.isLightTheme = luminance > 0.5;
-    // Zero-allocation theme swap for wireframe edges and X-Ray rim palette
-    this.edgeColor = computeThemeEdgeColor(this.isLightTheme);
-    const xrayPalette = computeXRayPalette(this.isLightTheme);
-    this.xrayRimColor = xrayPalette.rimColor;
-    this.xrayAlpha = xrayPalette.baseAlpha;
+    this.applyThemePalettes(luminance > 0.5);
+    const bounds = this.getActiveBounds();
+    this.rebuildGridAndAxes(bounds ? Math.max(50, bounds.radius * 3) : 100);
+    this.render();
+  }
+
+  public setLightTheme(isLight: boolean): void {
+    this.bgColor = isLight ? [1, 1, 1] : [0.118, 0.118, 0.118];
+    this.applyThemePalettes(isLight);
     const bounds = this.getActiveBounds();
     this.rebuildGridAndAxes(bounds ? Math.max(50, bounds.radius * 3) : 100);
     this.render();
@@ -372,21 +685,69 @@ export class Renderer3D {
     return this.diffCurrentMesh !== null && this.diffHeadMesh !== null;
   }
 
+  private getPreviousValidBounds(): BoundingBox | null {
+    const active = this.getActiveBounds();
+    if (active && active.radius > 1e-6) {
+      return active;
+    }
+    return this.lastFramedBounds;
+  }
+
+  private computeActiveDiffBounds(currentMesh: ParsedMesh, headMesh: ParsedMesh): BoundingBox {
+    const hasCurrent = currentMesh.triangleCount > 0 || currentMesh.positions.length >= 9;
+    const hasHead = headMesh.triangleCount > 0 || headMesh.positions.length >= 9;
+    if (hasCurrent && hasHead) {
+      return computeCombinedBounds(currentMesh.bounds, headMesh.bounds);
+    }
+    if (hasCurrent) {
+      return currentMesh.bounds;
+    }
+    if (hasHead) {
+      return headMesh.bounds;
+    }
+    return currentMesh.bounds;
+  }
+
+  private applyCameraBoundsUpdate(
+    prevBounds: BoundingBox | null,
+    nextBounds: BoundingBox,
+    preserveCamera: boolean
+  ): void {
+    if (!preserveCamera) {
+      this.camera.setPreset('iso');
+      this.camera.fitToBounds(nextBounds, this.getAspect());
+    } else {
+      this.camera.reframePreservingOrientation(prevBounds, nextBounds, 2.5, this.getAspect());
+    }
+    if (nextBounds.radius > 1e-6) {
+      this.lastFramedBounds = nextBounds;
+    }
+  }
+
+  private resetMeasurementState(): void {
+    this.measurement = { p1: null, p2: null, distance: null };
+    this.rebuildMeasurementBuffers();
+    this.onMeasurementChange?.(this.measurement);
+  }
+
   public setMesh(mesh: ParsedMesh, preserveCamera: boolean): void {
+    const prevBounds = this.getPreviousValidBounds();
     this.releaseDiffBuffers();
     this.diffCurrentMesh = null;
     this.diffHeadMesh = null;
+    this.diffUnchangedMesh = null;
+    this.diffAddedMesh = null;
+    this.diffRemovedMesh = null;
     this.diffCombinedBounds = null;
+    this.diffComputationMode = 'overlay';
+    this.diffFallbackReason = null;
+    this.diffDisplayMode = 'overlay';
+    this.diffLayerVisibility = { ...DEFAULT_DIFF_LAYER_VISIBILITY };
     this.currentMesh = mesh;
     this.uploadMeshBuffers(mesh);
     this.rebuildGridAndAxes(Math.max(50, mesh.bounds.radius * 3));
-    if (!preserveCamera) {
-      this.camera.setPreset('iso');
-      this.camera.fitToBounds(mesh.bounds, this.getAspect());
-    } else {
-      this.camera.modelRadius = Math.max(mesh.bounds.radius, 1);
-    }
-    this.clearMeasurement();
+    this.applyCameraBoundsUpdate(prevBounds, mesh.bounds, preserveCamera);
+    this.resetMeasurementState();
     this.render();
   }
 
@@ -396,19 +757,61 @@ export class Renderer3D {
     preserveCamera = false,
     mode: DiffDisplayMode = 'overlay'
   ): void {
+    const prevBounds = this.getPreviousValidBounds();
     this.diffCurrentMesh = currentMesh;
     this.diffHeadMesh = headMesh;
-    this.diffCombinedBounds = computeCombinedBounds(currentMesh.bounds, headMesh.bounds);
+    this.diffUnchangedMesh = null;
+    this.diffAddedMesh = null;
+    this.diffRemovedMesh = null;
+    this.diffComputationMode = 'overlay';
+    this.diffFallbackReason = null;
+    this.diffCombinedBounds = this.computeActiveDiffBounds(currentMesh, headMesh);
     this.diffDisplayMode = mode;
     this.applyDiffDisplayModeBuffers();
     this.rebuildGridAndAxes(Math.max(50, this.diffCombinedBounds.radius * 3));
-    if (!preserveCamera) {
-      this.camera.setPreset('iso');
-      this.camera.fitToBounds(this.diffCombinedBounds, this.getAspect());
+    this.applyCameraBoundsUpdate(prevBounds, this.diffCombinedBounds, preserveCamera);
+    this.resetMeasurementState();
+    this.render();
+  }
+
+  public setThreeWayDiffMeshes(
+    unchanged: ParsedMesh | null,
+    added: ParsedMesh | null,
+    removed: ParsedMesh | null,
+    currentMesh: ParsedMesh,
+    headMesh: ParsedMesh,
+    preserveCamera = false,
+    fallbackReason?: string,
+    mode?: DiffDisplayMode
+  ): void {
+    const prevBounds = this.getPreviousValidBounds();
+    const wasInDiffMode = this.isDiffMode();
+    const cleanedReason = fallbackReason?.trim() || null;
+    const hasAnyChannel = unchanged !== null || added !== null || removed !== null;
+    const useThreeWay = !cleanedReason && hasAnyChannel;
+
+    this.diffCurrentMesh = currentMesh;
+    this.diffHeadMesh = headMesh;
+    if (useThreeWay) {
+      this.diffComputationMode = 'csg3';
+      this.diffFallbackReason = null;
+      this.diffUnchangedMesh = unchanged;
+      this.diffAddedMesh = added;
+      this.diffRemovedMesh = removed;
     } else {
-      this.camera.modelRadius = Math.max(this.diffCombinedBounds.radius, 1);
+      this.diffComputationMode = 'overlay';
+      this.diffFallbackReason = cleanedReason;
+      this.diffUnchangedMesh = null;
+      this.diffAddedMesh = null;
+      this.diffRemovedMesh = null;
     }
-    this.clearMeasurement();
+
+    this.diffCombinedBounds = this.computeActiveDiffBounds(currentMesh, headMesh);
+    this.diffDisplayMode = mode ?? (wasInDiffMode ? this.diffDisplayMode : 'overlay');
+    this.applyDiffDisplayModeBuffers();
+    this.rebuildGridAndAxes(Math.max(50, this.diffCombinedBounds.radius * 3));
+    this.applyCameraBoundsUpdate(prevBounds, this.diffCombinedBounds, preserveCamera);
+    this.resetMeasurementState();
     this.render();
   }
 
@@ -422,22 +825,39 @@ export class Renderer3D {
   }
 
   public clearDiffMode(): void {
+    const prevBounds = this.getPreviousValidBounds();
     const fallback = this.diffCurrentMesh ?? this.currentMesh;
     this.releaseDiffBuffers();
     this.diffCurrentMesh = null;
     this.diffHeadMesh = null;
+    this.diffUnchangedMesh = null;
+    this.diffAddedMesh = null;
+    this.diffRemovedMesh = null;
     this.diffCombinedBounds = null;
+    this.diffComputationMode = 'overlay';
+    this.diffFallbackReason = null;
+    this.diffDisplayMode = 'overlay';
+    this.diffLayerVisibility = { ...DEFAULT_DIFF_LAYER_VISIBILITY };
     if (fallback) {
       this.currentMesh = fallback;
       this.uploadMeshBuffers(fallback);
       this.rebuildGridAndAxes(Math.max(50, fallback.bounds.radius * 3));
-      this.render();
+      this.applyCameraBoundsUpdate(prevBounds, fallback.bounds, true);
     }
+    this.render();
   }
 
   private releaseDiffBuffers(): void {
     this.diffOverlayCurrentRes = this.deleteVaoResource(this.diffOverlayCurrentRes);
     this.diffOverlayHeadRes = this.deleteVaoResource(this.diffOverlayHeadRes);
+    this.diffOverlayCurrentEdgeRes = this.deleteVaoResource(this.diffOverlayCurrentEdgeRes);
+    this.diffOverlayHeadEdgeRes = this.deleteVaoResource(this.diffOverlayHeadEdgeRes);
+    this.diffUnchangedRes = this.deleteVaoResource(this.diffUnchangedRes);
+    this.diffAddedRes = this.deleteVaoResource(this.diffAddedRes);
+    this.diffRemovedRes = this.deleteVaoResource(this.diffRemovedRes);
+    this.diffUnchangedEdgeRes = this.deleteVaoResource(this.diffUnchangedEdgeRes);
+    this.diffAddedEdgeRes = this.deleteVaoResource(this.diffAddedEdgeRes);
+    this.diffRemovedEdgeRes = this.deleteVaoResource(this.diffRemovedEdgeRes);
   }
 
   private applyDiffDisplayModeBuffers(): void {
@@ -452,38 +872,53 @@ export class Renderer3D {
       this.currentMesh = this.diffHeadMesh;
       this.uploadMeshBuffers(this.diffHeadMesh);
     } else {
-      // Overlay mode: green-tinted Working/Current mesh + translucent red-tinted HEAD mesh
       this.opaqueMeshRes = this.deleteVaoResource(this.opaqueMeshRes);
       this.translucentMeshRes = this.deleteVaoResource(this.translucentMeshRes);
       this.edgeRes = this.deleteVaoResource(this.edgeRes);
       this.currentMesh = this.diffCurrentMesh;
 
-      const tintedCurrent = tintMesh(this.diffCurrentMesh, DIFF_CURRENT_COLOR);
-      const tintedHead = tintMesh(this.diffHeadMesh, DIFF_HEAD_COLOR);
-      if (tintedCurrent.positions.length > 0) {
-        this.diffOverlayCurrentRes = this.createMeshVao(
-          tintedCurrent.positions,
-          tintedCurrent.normals,
-          tintedCurrent.colors
-        );
-      }
-      if (tintedHead.positions.length > 0) {
-        this.diffOverlayHeadRes = this.createMeshVao(
-          tintedHead.positions,
-          tintedHead.normals,
-          tintedHead.colors
-        );
-      }
-      const edgeVertCount = this.diffCurrentMesh.edgePositions.length / 3;
-      if (edgeVertCount > 0) {
-        const edgeColors = new Float32Array(edgeVertCount * 4);
-        for (let i = 0; i < edgeVertCount; i++) {
-          edgeColors[i * 4] = 0.08;
-          edgeColors[i * 4 + 1] = 0.08;
-          edgeColors[i * 4 + 2] = 0.1;
-          edgeColors[i * 4 + 3] = 0.55;
+      if (this.diffComputationMode === 'csg3') {
+        if (this.diffUnchangedMesh && this.diffUnchangedMesh.positions.length >= 9) {
+          this.diffUnchangedRes = this.createMeshVao(
+            this.diffUnchangedMesh.positions,
+            this.diffUnchangedMesh.normals,
+            this.diffUnchangedMesh.colors
+          );
+          this.diffUnchangedEdgeRes = this.createEdgeVao(this.diffUnchangedMesh.edgePositions);
         }
-        this.edgeRes = this.createColoredLineVao(this.diffCurrentMesh.edgePositions, edgeColors);
+        if (this.diffAddedMesh && this.diffAddedMesh.positions.length >= 9) {
+          this.diffAddedRes = this.createMeshVao(
+            this.diffAddedMesh.positions,
+            this.diffAddedMesh.normals,
+            this.diffAddedMesh.colors
+          );
+          this.diffAddedEdgeRes = this.createEdgeVao(this.diffAddedMesh.edgePositions);
+        }
+        if (this.diffRemovedMesh && this.diffRemovedMesh.positions.length >= 9) {
+          this.diffRemovedRes = this.createMeshVao(
+            this.diffRemovedMesh.positions,
+            this.diffRemovedMesh.normals,
+            this.diffRemovedMesh.colors
+          );
+          this.diffRemovedEdgeRes = this.createEdgeVao(this.diffRemovedMesh.edgePositions);
+        }
+      } else {
+        if (this.diffCurrentMesh.positions.length >= 9) {
+          this.diffOverlayCurrentRes = this.createMeshVao(
+            this.diffCurrentMesh.positions,
+            this.diffCurrentMesh.normals,
+            this.diffCurrentMesh.colors
+          );
+          this.diffOverlayCurrentEdgeRes = this.createEdgeVao(this.diffCurrentMesh.edgePositions);
+        }
+        if (this.diffHeadMesh.positions.length >= 9) {
+          this.diffOverlayHeadRes = this.createMeshVao(
+            this.diffHeadMesh.positions,
+            this.diffHeadMesh.normals,
+            this.diffHeadMesh.colors
+          );
+          this.diffOverlayHeadEdgeRes = this.createEdgeVao(this.diffHeadMesh.edgePositions);
+        }
       }
     }
   }
@@ -539,11 +974,7 @@ export class Renderer3D {
   }
 
   public isXRayActive(): boolean {
-    return (
-      this.xrayMode &&
-      this.diffOverlayCurrentRes === null &&
-      this.diffOverlayHeadRes === null
-    );
+    return this.xrayMode;
   }
 
   public setOnSurfacePick(cb: ((hit: SurfacePickResult) => void) | undefined): void {
@@ -568,9 +999,7 @@ export class Renderer3D {
   }
 
   public clearMeasurement(): void {
-    this.measurement = { p1: null, p2: null, distance: null };
-    this.rebuildMeasurementBuffers();
-    this.onMeasurementChange?.(this.measurement);
+    this.resetMeasurementState();
     this.render();
   }
 
@@ -599,8 +1028,8 @@ export class Renderer3D {
   }
 
   public pickSurface(clientX: number, clientY: number): SurfacePickResult | null {
-    const mesh = this.getActivePickMesh();
-    if (!mesh) {
+    const candidates = this.getActivePickCandidates();
+    if (candidates.length === 0) {
       return null;
     }
     const rect = this.canvas.getBoundingClientRect();
@@ -614,48 +1043,27 @@ export class Renderer3D {
       return null;
     }
 
-    const hit = raycastMesh(ray, mesh.positions);
-    if (!hit) {
-      return null;
-    }
-
-    const base = hit.triangleIndex * 9;
-    let normal: Vec3 = vec3Normalize([
-      mesh.normals[base] ?? 0,
-      mesh.normals[base + 1] ?? 0,
-      mesh.normals[base + 2] ?? 1,
-    ]);
-    // Ensure outward normal points toward the picking camera (matching double-sided shader)
-    if (vec3Dot(normal, ray.direction) > 0) {
-      normal = [-normal[0], -normal[1], -normal[2]];
-    }
-
-    return {
-      point: hit.point,
-      normal,
-      triangleIndex: hit.triangleIndex,
-    };
+    const preferDeltaOverUnchanged =
+      this.xrayMode && this.isDiffMode() && this.diffDisplayMode === 'overlay';
+    return pickRayAcrossMeshes(ray, candidates, preferDeltaOverUnchanged);
   }
 
-  public isPointOccluded(point: Vec3, normal: Vec3, runRaycast = true): boolean {
-    const camPos = this.camera.getPosition();
-    const mesh = this.getActivePickMesh();
-    if (runRaycast && mesh) {
-      return isPinOccludedByMesh(
-        point,
-        normal,
-        camPos,
-        mesh.positions,
-        this.camera.projection,
-        this.camera.target
-      );
-    }
-    return isPinBackFacing(
-      normal,
-      camPos,
+  public isPointOccluded(
+    point: Vec3,
+    normal: Vec3,
+    runRaycast = true,
+    bypassInXRay = true
+  ): boolean {
+    const activeXRayBypass = bypassInXRay && this.isXRayActive();
+    return isPointOccludedAcrossMeshes(
       point,
+      normal,
+      this.camera.getPosition(),
+      this.getActivePickCandidates(),
       this.camera.projection,
-      this.camera.target
+      this.camera.target,
+      runRaycast,
+      activeXRayBypass
     );
   }
 
@@ -790,7 +1198,11 @@ export class Renderer3D {
 
   public resize(): void {
     const rect = this.canvas.getBoundingClientRect();
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const rawDpr =
+      typeof window !== 'undefined' && typeof window.devicePixelRatio === 'number'
+        ? window.devicePixelRatio
+        : 1;
+    const dpr = Math.min(rawDpr || 1, 2);
     const width = Math.max(1, Math.floor(rect.width * dpr));
     const height = Math.max(1, Math.floor(rect.height * dpr));
     if (this.canvas.width !== width || this.canvas.height !== height) {
@@ -799,6 +1211,32 @@ export class Renderer3D {
     }
     this.gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     this.render();
+  }
+
+  private drawXRayDiffChannel(
+    res: VaoResource,
+    solidRgba: readonly [number, number, number, number],
+    xrayPalette: XRayPalette
+  ): void {
+    const gl = this.gl;
+    gl.uniform4f(
+      this.meshUniforms.uMeshColorOverride,
+      solidRgba[0],
+      solidRgba[1],
+      solidRgba[2],
+      solidRgba[3]
+    );
+    gl.uniform3f(
+      this.meshUniforms.uXRayRimColor,
+      xrayPalette.rimColor[0],
+      xrayPalette.rimColor[1],
+      xrayPalette.rimColor[2]
+    );
+    gl.uniform1f(this.meshUniforms.uXRayAlpha, xrayPalette.baseAlpha);
+    gl.uniform1f(this.meshUniforms.uXRayRimAlpha, xrayPalette.rimAlpha);
+    gl.depthMask(false);
+    gl.bindVertexArray(res.vao);
+    gl.drawArrays(gl.TRIANGLES, 0, res.vertexCount);
   }
 
   public render(): void {
@@ -834,20 +1272,23 @@ export class Renderer3D {
     }
 
     // 2. Solid / X-Ray / Diff 3D mesh pass
-    if (
-      this.opaqueMeshRes ||
-      this.translucentMeshRes ||
-      this.diffOverlayCurrentRes ||
-      this.diffOverlayHeadRes
-    ) {
+    const isDiffOverlayPass = this.isDiffMode() && this.diffDisplayMode === 'overlay';
+    const activeXRay = this.xrayMode;
+    const hasMeshToDraw =
+      (this.opaqueMeshRes !== null && this.opaqueMeshRes.vertexCount > 0) ||
+      (this.translucentMeshRes !== null && this.translucentMeshRes.vertexCount > 0) ||
+      (this.diffOverlayCurrentRes !== null && this.diffOverlayCurrentRes.vertexCount > 0) ||
+      (this.diffOverlayHeadRes !== null && this.diffOverlayHeadRes.vertexCount > 0) ||
+      (this.diffUnchangedRes !== null && this.diffUnchangedRes.vertexCount > 0) ||
+      (this.diffAddedRes !== null && this.diffAddedRes.vertexCount > 0) ||
+      (this.diffRemovedRes !== null && this.diffRemovedRes.vertexCount > 0);
+
+    if (hasMeshToDraw) {
       gl.useProgram(this.meshProgram);
       gl.uniformMatrix4fv(this.meshUniforms.uViewProj, false, viewProj);
       const camPos = this.camera.getPosition();
       const viewDir = vec3Normalize(vec3Sub(camPos, this.camera.target));
       const isOrtho = this.camera.projection === 'orthographic' ? 1 : 0;
-      const isDiffOverlayPass =
-        this.diffOverlayCurrentRes !== null || this.diffOverlayHeadRes !== null;
-      const activeXRay = this.xrayMode && !isDiffOverlayPass;
 
       gl.uniform3f(this.meshUniforms.uCameraPos, camPos[0], camPos[1], camPos[2]);
       gl.uniform3f(this.meshUniforms.uViewDir, viewDir[0], viewDir[1], viewDir[2]);
@@ -862,65 +1303,286 @@ export class Renderer3D {
         this.xrayRimColor[2]
       );
       gl.uniform1f(this.meshUniforms.uXRayAlpha, this.xrayAlpha);
+      gl.uniform1f(this.meshUniforms.uXRayRimAlpha, this.xrayRimAlpha);
+      gl.uniform4f(this.meshUniforms.uMeshColorOverride, 0.0, 0.0, 0.0, 0.0);
 
-      if (this.showWireframe) {
-        gl.enable(gl.POLYGON_OFFSET_FILL);
-        gl.polygonOffset(1.0, 1.0);
-      }
+      if (!isDiffOverlayPass) {
+        if (this.showWireframe && !activeXRay) {
+          gl.enable(gl.POLYGON_OFFSET_FILL);
+          gl.polygonOffset(1.0, 1.0);
+        } else {
+          gl.disable(gl.POLYGON_OFFSET_FILL);
+        }
 
-      if (this.opaqueMeshRes && this.opaqueMeshRes.vertexCount > 0) {
-        gl.depthMask(!activeXRay);
-        gl.bindVertexArray(this.opaqueMeshRes.vao);
-        gl.drawArrays(gl.TRIANGLES, 0, this.opaqueMeshRes.vertexCount);
-        if (activeXRay) {
+        if (this.opaqueMeshRes && this.opaqueMeshRes.vertexCount > 0) {
+          gl.depthMask(!activeXRay);
+          gl.bindVertexArray(this.opaqueMeshRes.vao);
+          gl.drawArrays(gl.TRIANGLES, 0, this.opaqueMeshRes.vertexCount);
+          if (activeXRay) {
+            gl.depthMask(true);
+          }
+        }
+
+        if (this.translucentMeshRes && this.translucentMeshRes.vertexCount > 0) {
+          gl.depthMask(false);
+          gl.bindVertexArray(this.translucentMeshRes.vao);
+          gl.drawArrays(gl.TRIANGLES, 0, this.translucentMeshRes.vertexCount);
+          gl.depthMask(true);
+        }
+      } else if (this.diffComputationMode === 'csg3') {
+        if (!activeXRay) {
+          // 3-Way Solid Diff: unchanged (slate) -> added (emerald) -> removed (ghost red)
+          if (
+            this.diffLayerVisibility.unchanged &&
+            this.diffUnchangedRes &&
+            this.diffUnchangedRes.vertexCount > 0
+          ) {
+            gl.enable(gl.POLYGON_OFFSET_FILL);
+            const offset = this.showWireframe ? 2.0 : 1.0;
+            gl.polygonOffset(offset, offset);
+            const c = this.diffSolidPalette.unchanged;
+            gl.uniform4f(this.meshUniforms.uMeshColorOverride, c[0], c[1], c[2], c[3]);
+            gl.depthMask(true);
+            gl.bindVertexArray(this.diffUnchangedRes.vao);
+            gl.drawArrays(gl.TRIANGLES, 0, this.diffUnchangedRes.vertexCount);
+          }
+
+          if (
+            this.diffLayerVisibility.added &&
+            this.diffAddedRes &&
+            this.diffAddedRes.vertexCount > 0
+          ) {
+            gl.enable(gl.POLYGON_OFFSET_FILL);
+            const offset = this.showWireframe ? 1.5 : 0.5;
+            gl.polygonOffset(offset, offset);
+            const c = this.diffSolidPalette.added;
+            gl.uniform4f(this.meshUniforms.uMeshColorOverride, c[0], c[1], c[2], c[3]);
+            gl.depthMask(true);
+            gl.bindVertexArray(this.diffAddedRes.vao);
+            gl.drawArrays(gl.TRIANGLES, 0, this.diffAddedRes.vertexCount);
+          }
+
+          if (
+            this.diffLayerVisibility.removed &&
+            this.diffRemovedRes &&
+            this.diffRemovedRes.vertexCount > 0
+          ) {
+            if (this.showWireframe) {
+              gl.enable(gl.POLYGON_OFFSET_FILL);
+              gl.polygonOffset(1.0, 1.0);
+            } else {
+              gl.disable(gl.POLYGON_OFFSET_FILL);
+            }
+            const c = this.diffSolidPalette.removed;
+            gl.uniform4f(this.meshUniforms.uMeshColorOverride, c[0], c[1], c[2], c[3]);
+            gl.depthMask(false);
+            gl.bindVertexArray(this.diffRemovedRes.vao);
+            gl.drawArrays(gl.TRIANGLES, 0, this.diffRemovedRes.vertexCount);
+            gl.depthMask(true);
+          }
+        } else {
+          // 3-Way X-Ray Diff: unchanged (neutral glass) -> removed (crimson) -> added (emerald)
+          gl.disable(gl.POLYGON_OFFSET_FILL);
+          if (
+            this.diffLayerVisibility.unchanged &&
+            this.diffUnchangedRes &&
+            this.diffUnchangedRes.vertexCount > 0
+          ) {
+            this.drawXRayDiffChannel(
+              this.diffUnchangedRes,
+              this.diffSolidPalette.unchanged,
+              this.diffXRayPalettes.unchanged
+            );
+          }
+          if (
+            this.diffLayerVisibility.removed &&
+            this.diffRemovedRes &&
+            this.diffRemovedRes.vertexCount > 0
+          ) {
+            this.drawXRayDiffChannel(
+              this.diffRemovedRes,
+              this.diffSolidPalette.removed,
+              this.diffXRayPalettes.removed
+            );
+          }
+          if (
+            this.diffLayerVisibility.added &&
+            this.diffAddedRes &&
+            this.diffAddedRes.vertexCount > 0
+          ) {
+            this.drawXRayDiffChannel(
+              this.diffAddedRes,
+              this.diffSolidPalette.added,
+              this.diffXRayPalettes.added
+            );
+          }
+          gl.depthMask(true);
+        }
+      } else {
+        // 2-Mesh Overlay Diff (instant slider drag / legacy diff_openscad / non-manifold fallback)
+        if (!activeXRay) {
+          if (
+            this.diffLayerVisibility.added &&
+            this.diffOverlayCurrentRes &&
+            this.diffOverlayCurrentRes.vertexCount > 0
+          ) {
+            gl.enable(gl.POLYGON_OFFSET_FILL);
+            const offset = this.showWireframe ? 2.0 : 1.0;
+            gl.polygonOffset(offset, offset);
+            const c = this.diffSolidPalette.added;
+            gl.uniform4f(this.meshUniforms.uMeshColorOverride, c[0], c[1], c[2], 0.86);
+            gl.depthMask(true);
+            gl.bindVertexArray(this.diffOverlayCurrentRes.vao);
+            gl.drawArrays(gl.TRIANGLES, 0, this.diffOverlayCurrentRes.vertexCount);
+          }
+
+          if (
+            this.diffLayerVisibility.removed &&
+            this.diffOverlayHeadRes &&
+            this.diffOverlayHeadRes.vertexCount > 0
+          ) {
+            if (this.showWireframe) {
+              gl.enable(gl.POLYGON_OFFSET_FILL);
+              gl.polygonOffset(1.0, 1.0);
+            } else {
+              gl.disable(gl.POLYGON_OFFSET_FILL);
+            }
+            const c = this.diffSolidPalette.removed;
+            gl.uniform4f(this.meshUniforms.uMeshColorOverride, c[0], c[1], c[2], c[3]);
+            gl.depthMask(false);
+            gl.bindVertexArray(this.diffOverlayHeadRes.vao);
+            gl.drawArrays(gl.TRIANGLES, 0, this.diffOverlayHeadRes.vertexCount);
+            gl.depthMask(true);
+          }
+        } else {
+          // 2-Mesh X-Ray Diff: head (removed crimson) -> current (added emerald)
+          gl.disable(gl.POLYGON_OFFSET_FILL);
+          if (
+            this.diffLayerVisibility.removed &&
+            this.diffOverlayHeadRes &&
+            this.diffOverlayHeadRes.vertexCount > 0
+          ) {
+            this.drawXRayDiffChannel(
+              this.diffOverlayHeadRes,
+              this.diffSolidPalette.removed,
+              this.diffXRayPalettes.removed
+            );
+          }
+          if (
+            this.diffLayerVisibility.added &&
+            this.diffOverlayCurrentRes &&
+            this.diffOverlayCurrentRes.vertexCount > 0
+          ) {
+            this.drawXRayDiffChannel(
+              this.diffOverlayCurrentRes,
+              this.diffSolidPalette.added,
+              this.diffXRayPalettes.added
+            );
+          }
           gl.depthMask(true);
         }
       }
 
-      if (this.translucentMeshRes && this.translucentMeshRes.vertexCount > 0) {
-        gl.depthMask(false);
-        gl.bindVertexArray(this.translucentMeshRes.vao);
-        gl.drawArrays(gl.TRIANGLES, 0, this.translucentMeshRes.vertexCount);
-        gl.depthMask(true);
-      }
-
-      if (this.diffOverlayCurrentRes && this.diffOverlayCurrentRes.vertexCount > 0) {
-        gl.enable(gl.POLYGON_OFFSET_FILL);
-        gl.polygonOffset(1.0, 1.0);
-        gl.depthMask(true);
-        gl.bindVertexArray(this.diffOverlayCurrentRes.vao);
-        gl.drawArrays(gl.TRIANGLES, 0, this.diffOverlayCurrentRes.vertexCount);
-        if (!this.showWireframe) {
-          gl.disable(gl.POLYGON_OFFSET_FILL);
-        }
-      }
-
-      if (this.diffOverlayHeadRes && this.diffOverlayHeadRes.vertexCount > 0) {
-        gl.depthMask(false);
-        gl.bindVertexArray(this.diffOverlayHeadRes.vao);
-        gl.drawArrays(gl.TRIANGLES, 0, this.diffOverlayHeadRes.vertexCount);
-        gl.depthMask(true);
-      }
-
-      if (this.showWireframe) {
-        gl.disable(gl.POLYGON_OFFSET_FILL);
-      }
+      // Unconditional cleanup so POLYGON_OFFSET_FILL and depthMask(false) can never leak
+      gl.disable(gl.POLYGON_OFFSET_FILL);
+      gl.depthMask(true);
     }
 
     // 3. Optional theme-adaptive wireframe / edges overlay (zero VBO reallocation via uColorOverride)
-    if (this.showWireframe && this.edgeRes && this.edgeRes.vertexCount > 0) {
-      gl.useProgram(this.lineProgram);
-      gl.uniformMatrix4fv(this.lineUniforms.uViewProj, false, viewProj);
-      gl.uniform1f(this.lineUniforms.uPointSize, 1.0);
-      gl.uniform4f(
-        this.lineUniforms.uColorOverride,
-        this.edgeColor[0],
-        this.edgeColor[1],
-        this.edgeColor[2],
-        this.edgeColor[3]
-      );
-      gl.bindVertexArray(this.edgeRes.vao);
-      gl.drawArrays(gl.LINES, 0, this.edgeRes.vertexCount);
+    if (this.showWireframe) {
+      if (!isDiffOverlayPass) {
+        if (this.edgeRes && this.edgeRes.vertexCount > 0) {
+          gl.useProgram(this.lineProgram);
+          gl.uniformMatrix4fv(this.lineUniforms.uViewProj, false, viewProj);
+          gl.uniform1f(this.lineUniforms.uPointSize, 1.0);
+          gl.uniform4f(
+            this.lineUniforms.uColorOverride,
+            this.edgeColor[0],
+            this.edgeColor[1],
+            this.edgeColor[2],
+            this.edgeColor[3]
+          );
+          gl.bindVertexArray(this.edgeRes.vao);
+          gl.drawArrays(gl.LINES, 0, this.edgeRes.vertexCount);
+        }
+      } else {
+        const edgePasses: Array<{ res: VaoResource; rgb: readonly [number, number, number]; alpha: number }> = [];
+        if (this.diffComputationMode === 'csg3') {
+          if (
+            this.diffLayerVisibility.unchanged &&
+            this.diffUnchangedEdgeRes &&
+            this.diffUnchangedEdgeRes.vertexCount > 0
+          ) {
+            edgePasses.push({
+              res: this.diffUnchangedEdgeRes,
+              rgb: this.diffSolidPalette.unchangedEdge,
+              alpha: activeXRay ? 0.45 : 0.72,
+            });
+          }
+          if (
+            this.diffLayerVisibility.removed &&
+            this.diffRemovedEdgeRes &&
+            this.diffRemovedEdgeRes.vertexCount > 0
+          ) {
+            edgePasses.push({
+              res: this.diffRemovedEdgeRes,
+              rgb: this.diffSolidPalette.removedEdge,
+              alpha: activeXRay ? 0.62 : 0.58,
+            });
+          }
+          if (
+            this.diffLayerVisibility.added &&
+            this.diffAddedEdgeRes &&
+            this.diffAddedEdgeRes.vertexCount > 0
+          ) {
+            edgePasses.push({
+              res: this.diffAddedEdgeRes,
+              rgb: this.diffSolidPalette.addedEdge,
+              alpha: activeXRay ? 0.68 : 0.8,
+            });
+          }
+        } else {
+          if (
+            this.diffLayerVisibility.removed &&
+            this.diffOverlayHeadEdgeRes &&
+            this.diffOverlayHeadEdgeRes.vertexCount > 0
+          ) {
+            edgePasses.push({
+              res: this.diffOverlayHeadEdgeRes,
+              rgb: this.diffSolidPalette.removedEdge,
+              alpha: activeXRay ? 0.62 : 0.58,
+            });
+          }
+          if (
+            this.diffLayerVisibility.added &&
+            this.diffOverlayCurrentEdgeRes &&
+            this.diffOverlayCurrentEdgeRes.vertexCount > 0
+          ) {
+            edgePasses.push({
+              res: this.diffOverlayCurrentEdgeRes,
+              rgb: this.diffSolidPalette.addedEdge,
+              alpha: activeXRay ? 0.68 : 0.8,
+            });
+          }
+        }
+
+        if (edgePasses.length > 0) {
+          gl.useProgram(this.lineProgram);
+          gl.uniformMatrix4fv(this.lineUniforms.uViewProj, false, viewProj);
+          gl.uniform1f(this.lineUniforms.uPointSize, 1.0);
+          for (const pass of edgePasses) {
+            gl.uniform4f(
+              this.lineUniforms.uColorOverride,
+              pass.rgb[0],
+              pass.rgb[1],
+              pass.rgb[2],
+              pass.alpha
+            );
+            gl.bindVertexArray(pass.res.vao);
+            gl.drawArrays(gl.LINES, 0, pass.res.vertexCount);
+          }
+        }
+      }
     }
 
     // 4. Measurement overlay (rendered on top of depth buffer with per-vertex colors)
@@ -1061,17 +1723,23 @@ export class Renderer3D {
     }
 
     // Edge overlay VAO
-    const edgeVertCount = mesh.edgePositions.length / 3;
-    if (edgeVertCount > 0) {
-      const edgeColors = new Float32Array(edgeVertCount * 4);
-      for (let i = 0; i < edgeVertCount; i++) {
-        edgeColors[i * 4] = 0.08;
-        edgeColors[i * 4 + 1] = 0.08;
-        edgeColors[i * 4 + 2] = 0.1;
-        edgeColors[i * 4 + 3] = 0.65;
-      }
-      this.edgeRes = this.createColoredLineVao(mesh.edgePositions, edgeColors);
+    this.edgeRes = this.createEdgeVao(mesh.edgePositions);
+  }
+
+  private createEdgeVao(edgePositions: Float32Array): VaoResource | null {
+    const edgeVertCount = Math.floor(edgePositions.length / 3);
+    if (edgeVertCount < 2) {
+      return null;
     }
+    const edgeColors = new Float32Array(edgeVertCount * 4);
+    for (let i = 0; i < edgeVertCount; i++) {
+      const base = i * 4;
+      edgeColors[base] = 0.08;
+      edgeColors[base + 1] = 0.08;
+      edgeColors[base + 2] = 0.1;
+      edgeColors[base + 3] = 0.65;
+    }
+    return this.createColoredLineVao(edgePositions, edgeColors);
   }
 
   private createColoredLineVao(positions: Float32Array, colors: Float32Array): VaoResource {

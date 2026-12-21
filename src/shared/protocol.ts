@@ -2,12 +2,26 @@
 // SPDX-License-Identifier: MIT
 // Licensed under the MIT License. See LICENSE for details.
 
+import type { ThreeWayDiffStats } from './geometryDiff.ts';
+import type { SpatialPin } from './spatialPins.ts';
+
 export type RenderBackend = 'manifold' | 'cgal';
 export type ProjectionMode = 'perspective' | 'orthographic';
 export type ExportFormat = 'stl' | 'off' | '3mf' | 'svg' | 'png';
 export type CameraPreset = 'iso' | 'top' | 'bottom' | 'front' | 'back' | 'left' | 'right';
 export type LogSeverity = 'echo' | 'warning' | 'error' | 'info';
 export type DiffDisplayMode = 'overlay' | 'current' | 'head';
+export type DiffChannelRole = 'unchanged' | 'added' | 'removed';
+export type DiffComputationMode = 'csg3' | 'overlay';
+
+export interface DiffLayerVisibility {
+  unchanged: boolean;
+  added: boolean;
+  removed: boolean;
+}
+
+export type IterationStatus = 'ok' | 'error';
+export type IterationTrigger = 'llm' | 'manual' | 'customizer_save' | 'git_head';
 
 export interface WorkspaceFilePayload {
   /** POSIX path relative to the virtual /work root (e.g. "main.scad", "lib/utils.scad") */
@@ -50,4 +64,125 @@ export interface CustomizerParameter {
   max?: number;
   step?: number;
   options?: CustomizerEnumOption[];
+}
+
+export interface IterationSummary {
+  /** Stable unique identifier (e.g. "git_head", "iter_0001_...") */
+  id: string;
+  /** 0 for optional Git HEAD baseline, 1..N monotonically increasing for recorded iterations */
+  index: number;
+  /** Compact timeline tick label (e.g. "HEAD", "v1", "v2", ..., "v50") */
+  label: string;
+  /** Epoch milliseconds when recorded */
+  timestamp: number;
+  /** Trigger that recorded this iteration */
+  trigger: IterationTrigger;
+  /** 'ok' for renderable geometry; 'error' for non-diffable failed/syntax-error renders */
+  status: IterationStatus;
+  /** Render dimensionality */
+  mode: '3d' | '2d';
+  /** Content-addressed SHA-256 of entryFile + workspace files + overrides */
+  depsSha256: string;
+  /** Model display title (e.g. "bracket.scad") */
+  displayName: string;
+  /** Triangle count for 3D iterations when status === 'ok' */
+  triangleCount?: number;
+  /** 3D bounding box when status === 'ok' and mode === '3d' */
+  bounds?: BoundingBox;
+  /** Concise first error line when status === 'error' */
+  errorSummary?: string;
+  /** True when the rendered OFF/SVG artifact is cached on disk (false if evicted and needs re-render) */
+  hasCachedMesh: boolean;
+}
+
+export interface StandaloneTimelineEntry extends IterationSummary {
+  /** Embedded OFF or SVG text for offline standalone CLI HTML playback */
+  dataText?: string;
+  /** Embedded entry .scad source for offline inspection */
+  sourceCode?: string;
+  /** Optional compiler logs (especially for status === 'error' ticks) */
+  logs?: LogEntry[];
+}
+
+export interface TimelineMetadata {
+  /** Stable SHA-256 key identifying the model/file timeline on the server */
+  modelKey: string;
+  /** True when the file is Git-tracked and a far-left HEAD baseline tick is available */
+  hasGitHead: boolean;
+  /** True for unnamed/inline timelines where the viewer may offer a Clear button */
+  isInline?: boolean;
+  /** Chronological timeline summaries (optional Git HEAD at index 0, then v1..vN ascending) */
+  iterations: IterationSummary[];
+  /** Currently rendered or most recently recorded iteration ID */
+  activeIterationId?: string;
+  /** Persisted unified cross-iteration pins for this model */
+  persistedPins?: SpatialPin[];
+  /** Offline-embedded iteration payloads for standalone CLI HTML (strictly <= 10 entries) */
+  standaloneEntries?: StandaloneTimelineEntry[];
+}
+
+export type RenderScadAction =
+  | 'render'
+  | 'cancel'
+  | 'save_snapshot'
+  | 'list_iterations'
+  | 'get_iteration'
+  | 'diff_iterations'
+  | 'clear_iterations'
+  | 'restore_iteration'
+  | 'save_pins'
+  | 'get_iteration_diff_context';
+
+export interface ThreeWayDiffPayload {
+  ok: boolean;
+  isDiff: true;
+  mode: '3d' | '2d';
+  format: 'off' | 'svg';
+  computationMode: DiffComputationMode;
+  fallbackReason?: string;
+  displayName: string;
+  modelKey?: string;
+  projectId?: string;
+  sourceCode?: string;
+  /** Legacy / Git ref label (e.g. "HEAD", "Before", or "v2") for backward compatibility */
+  headRef?: string;
+  fromIterationId?: string;
+  toIterationId?: string;
+  fromLabel?: string;
+  toLabel?: string;
+  parameters?: CustomizerParameter[];
+  overrides?: Record<string, number | boolean | string | number[]>;
+  bounds?: BoundingBox;
+  triangleCount?: number;
+  diffStats?: ThreeWayDiffStats;
+  logs: LogEntry[];
+  durationMs: number;
+  cacheHit?: boolean;
+  headCacheHit?: boolean;
+  depsSha256?: string;
+  headDepsSha256?: string;
+  cancelled?: boolean;
+  superseded?: boolean;
+  timedOut?: boolean;
+  error?: string;
+  /** Full After / target operand (OFF or SVG) for "After" preset & 2-mesh overlay fallback */
+  dataText?: string;
+  /** Full Before / baseline operand (OFF or SVG) for "Before" preset & 2-mesh overlay fallback */
+  headDataText?: string;
+  meshDeferred?: boolean;
+  deferredMeshId?: string;
+  headMeshDeferred?: boolean;
+  deferredHeadMeshId?: string;
+  /** 3-way CSG (OFF) or 2D boolean (SVG) channels (empty string when empty boolean) */
+  unchangedDataText?: string;
+  addedDataText?: string;
+  removedDataText?: string;
+  unchangedMeshDeferred?: boolean;
+  deferredUnchangedMeshId?: string;
+  addedMeshDeferred?: boolean;
+  deferredAddedMeshId?: string;
+  removedMeshDeferred?: boolean;
+  deferredRemovedMeshId?: string;
+  previewHtmlPath?: string;
+  timeline?: TimelineMetadata;
 }

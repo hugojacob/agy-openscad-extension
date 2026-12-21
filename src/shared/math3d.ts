@@ -6,6 +6,16 @@ import type { BoundingBox, CameraPreset, ProjectionMode } from './protocol.ts';
 
 export type Vec3 = [number, number, number];
 
+function isFiniteVec3(v: unknown): v is Vec3 {
+  return (
+    Array.isArray(v) &&
+    v.length === 3 &&
+    Number.isFinite(v[0]) &&
+    Number.isFinite(v[1]) &&
+    Number.isFinite(v[2])
+  );
+}
+
 export function vec3Add(a: Vec3, b: Vec3): Vec3 {
   return [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
 }
@@ -287,7 +297,7 @@ export class OrbitCamera {
   }
 
   fitToBounds(bounds: BoundingBox, aspect = 1): void {
-    this.target = [...bounds.center];
+    this.target = [bounds.center[0], bounds.center[1], bounds.center[2]];
     const radius = Math.max(bounds.radius, 1);
     this.modelRadius = radius;
     const safeAspect = Math.max(0.1, aspect);
@@ -295,6 +305,71 @@ export class OrbitCamera {
     const halfFovX = Math.atan(Math.tan(halfFovY) * safeAspect);
     const limitingHalfFov = Math.min(halfFovY, halfFovX);
     this.distance = (radius / Math.sin(limitingHalfFov)) * 1.35;
+  }
+
+  /**
+   * Keeps the user's orbit orientation (`theta`, `phi`), `fovYRad`, and `projection`
+   * completely intact across model updates, reframing `target` and `distance` only when
+   * `prevBounds` is absent/degenerate, or when `nextBounds` scales past `scaleThreshold`
+   * (or below `1 / scaleThreshold`) or shifts its centroid by more than
+   * `scaleThreshold * prevBounds.radius`.
+   *
+   * Always updates `modelRadius` (clamped to >= 1) when `nextBounds` is valid.
+   * Returns `true` if `target`/`distance` were reframed, `false` otherwise.
+   */
+  reframePreservingOrientation(
+    prevBounds: BoundingBox | null,
+    nextBounds: BoundingBox,
+    scaleThreshold = 2.5,
+    aspect = 1
+  ): boolean {
+    if (
+      !nextBounds ||
+      !isFiniteVec3(nextBounds.center) ||
+      !Number.isFinite(nextBounds.radius)
+    ) {
+      return false;
+    }
+
+    const nextRadius = Math.max(nextBounds.radius, 0);
+    const safeModelRadius = Math.max(nextRadius, 1);
+
+    // Degenerate/zero-radius nextBounds: update modelRadius without zooming into an empty point
+    if (nextRadius <= 1e-6) {
+      this.modelRadius = safeModelRadius;
+      return false;
+    }
+
+    const safeAspect = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
+    const threshold =
+      Number.isFinite(scaleThreshold) && scaleThreshold > 1 ? scaleThreshold : 2.5;
+
+    if (
+      !prevBounds ||
+      !isFiniteVec3(prevBounds.center) ||
+      !Number.isFinite(prevBounds.radius) ||
+      prevBounds.radius <= 1e-6
+    ) {
+      this.fitToBounds(nextBounds, safeAspect);
+      return true;
+    }
+
+    const prevRadius = prevBounds.radius;
+    const scaleRatio = nextRadius / prevRadius;
+    const inverseScaleRatio = prevRadius / nextRadius;
+    const centroidShift = vec3Distance(prevBounds.center, nextBounds.center);
+
+    if (
+      scaleRatio > threshold ||
+      inverseScaleRatio > threshold ||
+      centroidShift > threshold * prevRadius
+    ) {
+      this.fitToBounds(nextBounds, safeAspect);
+      return true;
+    }
+
+    this.modelRadius = safeModelRadius;
+    return false;
   }
 
   getViewMatrix(): Float32Array {
