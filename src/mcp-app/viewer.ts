@@ -5,7 +5,9 @@
 import {
   computeDiffStats,
   computeThreeWayDiffStats,
+  computeTriangleSetMeshDiff,
   formatDiffHudStats,
+  formatSurfaceDiffHudStats,
   formatThreeWayDiffHudStats,
   type DiffStats,
   type ThreeWayDiffStats,
@@ -298,6 +300,11 @@ let activeDiffToLabel = 'Working';
 let activeDiffRangeLabel: string | null = null;
 let activeDiffMode: DiffDisplayMode = 'overlay';
 let activeDiffComputationMode: DiffComputationMode = 'overlay';
+let activeDiffSurfaceCounts: {
+  unchangedTriangles: number;
+  addedTriangles: number;
+  removedTriangles: number;
+} | null = null;
 let activeDiffViewStyle: DiffViewStyle = 'split';
 let splitWipeRatio = 0.5;
 let splitWipeRightMode: SplitWipeRightMode = 'csg';
@@ -1452,13 +1459,24 @@ function syncSplitWipeUi(): void {
     splitLabelRight.textContent =
       splitWipeRightMode === 'after'
         ? `AFTER (${activeDiffToLabel})`
-        : `CSG DIFF (${activeDiffToLabel})`;
+        : activeDiffComputationMode === 'csg3'
+          ? `CSG DIFF (${activeDiffToLabel})`
+          : activeDiffSurfaceCounts
+            ? `SURFACE DIFF (${activeDiffToLabel})`
+            : `OVERLAY (${activeDiffToLabel})`;
   }
   if (splitRightWrap) {
     splitRightWrap.classList.toggle('hidden', !splitEligible);
   }
   if (btnSplitRightToggle) {
-    btnSplitRightToggle.textContent = splitWipeRightMode === 'after' ? 'Clean After' : 'CSG Diff';
+    btnSplitRightToggle.textContent =
+      splitWipeRightMode === 'after'
+        ? 'Clean After'
+        : activeDiffComputationMode === 'csg3'
+          ? 'CSG Diff'
+          : activeDiffSurfaceCounts
+            ? 'Surface Diff'
+            : 'Overlay Diff';
   }
   if (diffDisplayModes) {
     diffDisplayModes.classList.toggle('hidden', !isDiff || splitEligible);
@@ -1698,7 +1716,7 @@ function updateHistoryReadouts(
   }
   if (historyFooterHint) {
     historyFooterHint.textContent = isDiffSel
-      ? 'Drag A or B handles vertically (A ≠ B)'
+      ? 'Drag A / B handles to compare'
       : diffableCount >= 2
         ? 'Click a version or Compare A → B'
         : 'Render or iterate to build history';
@@ -1961,6 +1979,8 @@ function previewInstantDragOverlay(fromId: string, toId: string): void {
     try {
       const headMesh = parseOffMesh(fromCached.dataText);
       const currentMesh = parseOffMesh(toCached.dataText);
+      const surfaceDiff = computeTriangleSetMeshDiff(headMesh, currentMesh);
+      const useSurfaceDiff = Boolean(surfaceDiff && surfaceDiff.unchangedTriangles > 0);
       const stats = computeThreeWayDiffStats({
         currentMesh,
         headMesh,
@@ -1971,6 +1991,13 @@ function previewInstantDragOverlay(fromId: string, toId: string): void {
       canvas3d.classList.remove('hidden');
       activeDiffStats = stats;
       activeDiffComputationMode = 'overlay';
+      activeDiffSurfaceCounts = useSurfaceDiff && surfaceDiff
+        ? {
+            unchangedTriangles: surfaceDiff.unchangedTriangles,
+            addedTriangles: surfaceDiff.addedTriangles,
+            removedTriangles: surfaceDiff.removedTriangles,
+          }
+        : null;
       activeDiffRef = fromIter.label;
       activeDiffRangeLabel = rangeLabel;
       activeIterationId = toIter.id;
@@ -1979,10 +2006,25 @@ function previewInstantDragOverlay(fromId: string, toId: string): void {
       hudFile.textContent = `${currentDisplayName} (${rangeLabel})`;
       diffRefLabel.textContent = 'Removed';
       hudDiff.classList.remove('hidden');
-      renderer3d.setDiffMeshes(currentMesh, headMesh, true, activeDiffMode);
+      if (useSurfaceDiff && surfaceDiff) {
+        renderer3d.setThreeWayDiffMeshes(
+          surfaceDiff.unchangedMesh,
+          surfaceDiff.addedMesh,
+          surfaceDiff.removedMesh,
+          currentMesh,
+          headMesh,
+          true,
+          undefined,
+          activeDiffMode
+        );
+      } else {
+        renderer3d.setDiffMeshes(currentMesh, headMesh, true, activeDiffMode);
+      }
       renderer3d.setDiffLayerVisibility(diffLayerVisibility);
       syncSplitWipeUi();
-      hudStats.textContent = formatThreeWayDiffHudStats(stats, activeDiffMode, rangeLabel);
+      hudStats.textContent = activeDiffSurfaceCounts
+        ? formatSurfaceDiffHudStats(stats, activeDiffSurfaceCounts, activeDiffMode, rangeLabel)
+        : formatThreeWayDiffHudStats(stats, activeDiffMode, rangeLabel);
     } catch {
       // Ignore parse issues during drag scrub
     }
@@ -1992,6 +2034,7 @@ function previewInstantDragOverlay(fromId: string, toId: string): void {
       canvas3d.classList.add('hidden');
       viewer2dEl.classList.remove('hidden');
       activeDiffComputationMode = 'overlay';
+      activeDiffSurfaceCounts = null;
       activeDiffRef = fromIter.label;
       activeDiffRangeLabel = rangeLabel;
       activeIterationId = toIter.id;
@@ -2725,6 +2768,7 @@ function applyRenderResult(
       currentMode = '2d';
       currentBounds = null;
       currentTriangleCount = 0;
+      activeDiffSurfaceCounts = null;
       canvas3d.classList.add('hidden');
       viewer2dEl.classList.remove('hidden');
       try {
@@ -2800,6 +2844,7 @@ function applyRenderResult(
       diffRefLabel.textContent = 'Removed';
       renderer3d.resize();
       if (isThreeWay) {
+        activeDiffSurfaceCounts = null;
         renderer3d.setThreeWayDiffMeshes(
           unchangedMesh,
           addedMesh,
@@ -2811,7 +2856,27 @@ function applyRenderResult(
           'overlay'
         );
       } else {
-        renderer3d.setDiffMeshes(currentMesh, headMesh, sameModelPreserveCamera, 'overlay');
+        const surfaceDiff = computeTriangleSetMeshDiff(headMesh, currentMesh);
+        if (surfaceDiff && surfaceDiff.unchangedTriangles > 0) {
+          activeDiffSurfaceCounts = {
+            unchangedTriangles: surfaceDiff.unchangedTriangles,
+            addedTriangles: surfaceDiff.addedTriangles,
+            removedTriangles: surfaceDiff.removedTriangles,
+          };
+          renderer3d.setThreeWayDiffMeshes(
+            surfaceDiff.unchangedMesh,
+            surfaceDiff.addedMesh,
+            surfaceDiff.removedMesh,
+            currentMesh,
+            headMesh,
+            sameModelPreserveCamera,
+            undefined,
+            'overlay'
+          );
+        } else {
+          activeDiffSurfaceCounts = null;
+          renderer3d.setDiffMeshes(currentMesh, headMesh, sameModelPreserveCamera, 'overlay');
+        }
       }
       applyDiffLayerVisibilityUi();
       hudDiff.classList.remove('hidden');
@@ -2890,11 +2955,20 @@ function setDiffUiMode(mode: DiffDisplayMode): void {
   syncSplitWipeUi();
   if (activeDiffStats) {
     if ('computationMode' in activeDiffStats) {
-      hudStats.textContent = formatThreeWayDiffHudStats(
-        activeDiffStats,
-        mode,
-        activeDiffRangeLabel || activeDiffRef
-      );
+      if (activeDiffStats.computationMode !== 'csg3' && activeDiffSurfaceCounts) {
+        hudStats.textContent = formatSurfaceDiffHudStats(
+          activeDiffStats,
+          activeDiffSurfaceCounts,
+          mode,
+          activeDiffRangeLabel || activeDiffRef
+        );
+      } else {
+        hudStats.textContent = formatThreeWayDiffHudStats(
+          activeDiffStats,
+          mode,
+          activeDiffRangeLabel || activeDiffRef
+        );
+      }
     } else {
       hudStats.textContent = formatDiffHudStats(activeDiffStats, mode, activeDiffRef);
     }
@@ -2905,6 +2979,7 @@ function exitDiffMode(restoreNormal = true): void {
   activeDiffStats = null;
   activeDiffRangeLabel = null;
   activeDiffComputationMode = 'overlay';
+  activeDiffSurfaceCounts = null;
   hudDiff.classList.add('hidden');
   btnDiff.classList.remove('active');
   renderer3d.setSplitWipeMode(false);

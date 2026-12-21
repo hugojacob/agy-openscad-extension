@@ -39,10 +39,13 @@ export const DEFAULT_MAX_CSG_DIFF_OFF_BYTES = 16 * 1024 * 1024; // 16 MiB
 export const DEFAULT_MAX_SVG_DIFF_BYTES = 8 * 1024 * 1024; // 8 MiB
 
 export const NON_MANIFOLD_LOG_RE =
-  /Input mesh is not closed|NotManifold|PolySet -> Manifold conversion failed|Surface_mesh -> Manifold conversion failed/i;
-export const EMPTY_3D_OBJECT_LOG_RE = /Current top level object is empty/i;
+  /Input mesh is not closed|NotManifold|PolySet -> Manifold conversion failed|Surface_mesh -> Manifold conversion failed|Non-manifold mesh (?:created|encountered)|The given mesh is not closed|The given mesh is invalid|Manifold creation initially failed|Manifold->PolySet failed/i;
+export const EMPTY_3D_OBJECT_LOG_RE =
+  /Current top level object is empty|Export failed,\s*empty geometry/i;
 export const EMPTY_2D_OBJECT_LOG_RE =
-  /Current top level object is empty|Current top level object is not a 2D object/i;
+  /Current top level object is empty|Export failed,\s*empty geometry|Current top level object is not a 2D object/i;
+export const FATAL_CSG_ERROR_LOG_RE =
+  /^ERROR:\s*(?:OFF File line|Failure trying to import|Can't open import file|Unsupported file format|CGAL error|Out of memory|Failed to parse file)/i;
 
 const SVG_OPENING_TAG_RE = /<svg\b[^>]*>/i;
 const SVG_GEOMETRY_TAG_RE = /<(?:path|polygon|rect|circle|ellipse|polyline|line)\b/i;
@@ -303,12 +306,45 @@ export function hasNonManifoldLog(rawOutput: readonly string[]): boolean {
   return rawOutput.some((line) => NON_MANIFOLD_LOG_RE.test(line));
 }
 
+export function hasFatalCsgErrorLog(rawOutput: readonly string[]): boolean {
+  return rawOutput.some((line) => FATAL_CSG_ERROR_LOG_RE.test(line.trim()));
+}
+
+export function isUnrecoveredNonManifoldPass(res: Pick<WasmRenderResponse, 'ok' | 'data' | 'rawOutput'>): boolean {
+  if (!hasNonManifoldLog(res.rawOutput)) {
+    return false;
+  }
+  const hasExplicitError = res.rawOutput.some((line) => /^ERROR:/i.test(line.trim()));
+  if (hasExplicitError) {
+    return true;
+  }
+  const manifoldStatusOk = res.rawOutput.some((line) => /Status:\s+NoError/i.test(line));
+  // OpenSCAD Manifold sometimes prints a repairable WARNING ("PolySet -> Manifold conversion failed: NotManifold" +
+  // "Trying to repair and reconstruct mesh..") and then succeeds cleanly with Status: NoError and valid output.
+  if (res.ok && res.data && res.data.length > 0 && manifoldStatusOk) {
+    return false;
+  }
+  // Likewise, when a purely additive/subtractive diff repairs the input meshes cleanly with zero ERRORs
+  // and the resulting boolean channel is legitimately empty, do not falsely abort as non_manifold.
+  const attemptedRepair = res.rawOutput.some((line) =>
+    /Trying to repair and reconstruct mesh/i.test(line)
+  );
+  if (!res.ok && attemptedRepair && isEmpty3dBooleanLog(res.rawOutput)) {
+    return false;
+  }
+  return true;
+}
+
 export function isEmpty3dBooleanLog(rawOutput: readonly string[]): boolean {
-  return rawOutput.some((line) => EMPTY_3D_OBJECT_LOG_RE.test(line));
+  return (
+    rawOutput.some((line) => EMPTY_3D_OBJECT_LOG_RE.test(line)) && !hasFatalCsgErrorLog(rawOutput)
+  );
 }
 
 export function isEmpty2dBooleanLog(rawOutput: readonly string[]): boolean {
-  return rawOutput.some((line) => EMPTY_2D_OBJECT_LOG_RE.test(line));
+  return (
+    rawOutput.some((line) => EMPTY_2D_OBJECT_LOG_RE.test(line)) && !hasFatalCsgErrorLog(rawOutput)
+  );
 }
 
 export function areBoundingBoxesDisjoint(
@@ -1537,15 +1573,113 @@ export async function computeThreeWayMeshDiff(
     }
   }
 
+  return await executeThreeWayBooleanPasses({
+    pool,
+    meshA,
+    meshB,
+    backend,
+    diffKey,
+    sharedOperands: [
+      { path: 'a.off', content: aOffText, encoding: 'utf8' },
+      { path: 'b.off', content: bOffText, encoding: 'utf8' },
+    ],
+    operandAPath: '/work/a.off',
+    operandBPath: '/work/b.off',
+    start,
+    options,
+  });
+}
+
+/**
+ * High-precision 16-digit 3MF variant of `computeThreeWayMeshDiff`, used as an automatic
+ * server-side retry when 6-digit ASCII `.off` import loses precision on tight fillets/chamfers
+ * and causes `csg_failed` or `csg_parse_failed`.
+ */
+export async function computeThreeWay3mfMeshDiff(
+  pool: WasmWorkerPool,
+  a3mfBase64: string,
+  b3mfBase64: string,
+  meshA: ParsedMesh,
+  meshB: ParsedMesh,
+  options?: ThreeWayDiffOptions
+): Promise<ThreeWayMeshDiffResult> {
+  const start = performance.now();
+  const { wasmVersion } = await pool.ensureReady();
+  const backend: RenderBackend = options?.backend === 'cgal' ? 'cgal' : 'manifold';
+  const aSha = createHash('sha256').update('3mf:').update(a3mfBase64, 'utf8').digest('hex');
+  const bSha = createHash('sha256').update('3mf:').update(b3mfBase64, 'utf8').digest('hex');
+  const diffKey = computeDiffCacheKey('csg3', wasmVersion, backend, aSha, bSha);
+
+  if (!options?.bypassCache) {
+    const cached = pool.getCachedDiff<CachedThreeWayDiffPayload>(diffKey);
+    if (cached) {
+      if (options?.supersedeKey) {
+        pool.supersede(options.supersedeKey);
+      }
+      return {
+        ok: true,
+        computationMode: cached.computationMode,
+        ...(cached.fallbackReason ? { fallbackReason: cached.fallbackReason } : {}),
+        unchangedOff: cached.unchangedOff,
+        addedOff: cached.addedOff,
+        removedOff: cached.removedOff,
+        diffStats: cloneDiffStats(cached.diffStats),
+        logs: cached.logs.map((l) => ({ ...l })),
+        rawOutput: [...cached.rawOutput],
+        cacheHit: true,
+        durationMs: Math.round(performance.now() - start),
+      };
+    }
+  }
+
+  return await executeThreeWayBooleanPasses({
+    pool,
+    meshA,
+    meshB,
+    backend,
+    diffKey,
+    sharedOperands: [
+      { path: 'a.3mf', content: a3mfBase64, encoding: 'base64' },
+      { path: 'b.3mf', content: b3mfBase64, encoding: 'base64' },
+    ],
+    operandAPath: '/work/a.3mf',
+    operandBPath: '/work/b.3mf',
+    start,
+    options,
+  });
+}
+
+async function executeThreeWayBooleanPasses(params: {
+  pool: WasmWorkerPool;
+  meshA: ParsedMesh;
+  meshB: ParsedMesh;
+  backend: RenderBackend;
+  diffKey: string;
+  sharedOperands: WorkspaceFilePayload[];
+  operandAPath: string;
+  operandBPath: string;
+  start: number;
+  options?: ThreeWayDiffOptions;
+}): Promise<ThreeWayMeshDiffResult> {
+  const {
+    pool,
+    meshA,
+    meshB,
+    backend,
+    diffKey,
+    sharedOperands,
+    operandAPath,
+    operandBPath,
+    start,
+    options,
+  } = params;
+  const elapsed = (): number => Math.round(performance.now() - start);
+
   const groupId = pool.createSupersedeGroupId();
   if (options?.supersedeKey) {
     pool.supersede(options.supersedeKey, groupId);
   }
 
-  const sharedOperands: WorkspaceFilePayload[] = [
-    { path: 'a.off', content: aOffText, encoding: 'utf8' },
-    { path: 'b.off', content: bOffText, encoding: 'utf8' },
-  ];
   const baseArgs = [`--backend=${backend}`];
   const outputs: WasmOutputSpec[] = [{ path: '/out/model.off', exportFormat: 'off' }];
 
@@ -1568,17 +1702,18 @@ export async function computeThreeWayMeshDiff(
       })
       .then((res) => {
         if (siblingAbortCause === null) {
-          if (hasNonManifoldLog(res.rawOutput)) {
+          if (isUnrecoveredNonManifoldPass(res)) {
             siblingAbortCause = 'non_manifold';
             pool.cancelBySupersedeGroup(groupId);
           } else if (res.timedOut) {
             siblingAbortCause = 'timeout';
             pool.cancelBySupersedeGroup(groupId);
           } else if (
-            !res.ok &&
-            !res.cancelled &&
-            !res.superseded &&
-            !isEmpty3dBooleanLog(res.rawOutput)
+            hasFatalCsgErrorLog(res.rawOutput) ||
+            (!res.ok &&
+              !res.cancelled &&
+              !res.superseded &&
+              !isEmpty3dBooleanLog(res.rawOutput))
           ) {
             siblingAbortCause = 'error';
             pool.cancelBySupersedeGroup(groupId);
@@ -1590,10 +1725,16 @@ export async function computeThreeWayMeshDiff(
   const [unchangedRes, addedRes, removedRes] = await Promise.all([
     runPass(
       'unchanged.scad',
-      'intersection() { import("/work/a.off"); import("/work/b.off"); }\n'
+      `intersection() { import("${operandAPath}"); import("${operandBPath}"); }\n`
     ),
-    runPass('added.scad', 'difference() { import("/work/b.off"); import("/work/a.off"); }\n'),
-    runPass('removed.scad', 'difference() { import("/work/a.off"); import("/work/b.off"); }\n'),
+    runPass(
+      'added.scad',
+      `difference() { import("${operandBPath}"); import("${operandAPath}"); }\n`
+    ),
+    runPass(
+      'removed.scad',
+      `difference() { import("${operandAPath}"); import("${operandBPath}"); }\n`
+    ),
   ]);
 
   const passes = [unchangedRes, addedRes, removedRes];
@@ -1618,8 +1759,8 @@ export async function computeThreeWayMeshDiff(
     };
   }
 
-  // Strict priority 2: non-manifold scan across ALL passes BEFORE empty-object check (even when exitCode !== 0!)
-  if (siblingAbortCause === 'non_manifold' || passes.some((p) => hasNonManifoldLog(p.rawOutput))) {
+  // Strict priority 2: unrecovered non-manifold scan across ALL passes BEFORE empty-object check
+  if (siblingAbortCause === 'non_manifold' || passes.some((p) => isUnrecoveredNonManifoldPass(p))) {
     const fallbackStats = computeThreeWayDiffStats({
       currentMesh: meshB,
       headMesh: meshA,
@@ -1697,9 +1838,12 @@ export async function computeThreeWayMeshDiff(
     };
   }
 
-  // Strict priority 5: per-channel extraction (empty boolean rc != 0 => valid "" channel)
+  // Strict priority 5: per-channel extraction (empty boolean rc != 0 => valid "" channel, unless fatal error)
   const cleanLogs: LogEntry[] = [];
   const extractChannelOff = (res: WasmRenderResponse): string | null => {
+    if (hasFatalCsgErrorLog(res.rawOutput)) {
+      return null;
+    }
     if (res.ok && res.data) {
       cleanLogs.push(...res.logs);
       return Buffer.from(res.data).toString('utf8');
@@ -1720,6 +1864,18 @@ export async function computeThreeWayMeshDiff(
   const removedRaw = extractChannelOff(removedRes);
 
   if (unchangedRaw === null || addedRaw === null || removedRaw === null) {
+    const diagnosticLogs = [...allLogs];
+    for (const p of passes) {
+      if (p.error && !p.cancelled && !p.superseded) {
+        const alreadyLogged = diagnosticLogs.some((l) => l.message.includes(p.error!));
+        if (!alreadyLogged) {
+          diagnosticLogs.push({
+            severity: 'warning',
+            message: `3-way CSG diff fallback: ${p.error}`,
+          });
+        }
+      }
+    }
     return {
       ok: true,
       computationMode: 'overlay',
@@ -1733,7 +1889,7 @@ export async function computeThreeWayMeshDiff(
         computationMode: 'overlay',
         fallbackReason: 'csg_failed',
       }),
-      logs: allLogs,
+      logs: diagnosticLogs,
       rawOutput: allRawOutput,
       cacheHit: false,
       durationMs: elapsed(),

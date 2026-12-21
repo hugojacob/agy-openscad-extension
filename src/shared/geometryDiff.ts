@@ -306,3 +306,354 @@ export function formatThreeWayDiffHudStats(
   }
   return `${prefix} · ${formatDiffDimMm(cx)} × ${formatDiffDimMm(cy)} × ${formatDiffDimMm(cz)} mm · Δ${formatSignedDelta(stats.deltaTriangles, 0)} tris`;
 }
+
+export const DEFAULT_SURFACE_DIFF_MAX_TRIANGLES = 250_000;
+const SURFACE_DIFF_QUANTIZE_SCALE = 1e4; // 0.1 µm quantization absorbs Float32/OFF rounding noise
+
+export interface TriangleSetMeshDiff {
+  unchangedMesh: ParsedMesh | null;
+  addedMesh: ParsedMesh | null;
+  removedMesh: ParsedMesh | null;
+  unchangedTriangles: number;
+  addedTriangles: number;
+  removedTriangles: number;
+}
+
+export interface TriangleSetMeshDiffOptions {
+  maxTotalTriangles?: number;
+  quantizeScale?: number;
+}
+
+function quantizeSurfaceCoord(value: number, scale: number): number {
+  const q = Math.round(value * scale);
+  return q === 0 ? 0 : q;
+}
+
+function cmpQuantizedTriVert(
+  ax: number,
+  ay: number,
+  az: number,
+  bx: number,
+  by: number,
+  bz: number
+): number {
+  if (ax !== bx) return ax - bx;
+  if (ay !== by) return ay - by;
+  return az - bz;
+}
+
+/**
+ * Builds an orientation-preserving cyclic-canonical key for a triangle `(v0, v1, v2)`.
+ * Cyclic rotations `(v0,v1,v2)`, `(v1,v2,v0)`, `(v2,v0,v1)` produce the exact same key,
+ * while reversed winding `(v0,v2,v1)` produces a distinct key.
+ */
+function buildCanonicalSurfaceTriKey(
+  positions: Float32Array,
+  triIndex: number,
+  scale: number
+): string | null {
+  const base = triIndex * 9;
+  const x0 = positions[base];
+  const y0 = positions[base + 1];
+  const z0 = positions[base + 2];
+  const x1 = positions[base + 3];
+  const y1 = positions[base + 4];
+  const z1 = positions[base + 5];
+  const x2 = positions[base + 6];
+  const y2 = positions[base + 7];
+  const z2 = positions[base + 8];
+
+  if (
+    !Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(z0) ||
+    !Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(z1) ||
+    !Number.isFinite(x2) || !Number.isFinite(y2) || !Number.isFinite(z2)
+  ) {
+    return null;
+  }
+
+  const q0x = quantizeSurfaceCoord(x0, scale);
+  const q0y = quantizeSurfaceCoord(y0, scale);
+  const q0z = quantizeSurfaceCoord(z0, scale);
+  const q1x = quantizeSurfaceCoord(x1, scale);
+  const q1y = quantizeSurfaceCoord(y1, scale);
+  const q1z = quantizeSurfaceCoord(z1, scale);
+  const q2x = quantizeSurfaceCoord(x2, scale);
+  const q2y = quantizeSurfaceCoord(y2, scale);
+  const q2z = quantizeSurfaceCoord(z2, scale);
+
+  // Pick lexicographically smallest cyclic rotation:
+  // rot0 = (0,1,2), rot1 = (1,2,0), rot2 = (2,0,1)
+  let best = 0;
+  const c10 =
+    cmpQuantizedTriVert(q1x, q1y, q1z, q0x, q0y, q0z) ||
+    cmpQuantizedTriVert(q2x, q2y, q2z, q1x, q1y, q1z) ||
+    cmpQuantizedTriVert(q0x, q0y, q0z, q2x, q2y, q2z);
+  if (c10 < 0) {
+    best = 1;
+  }
+
+  if (best === 0) {
+    const c20 =
+      cmpQuantizedTriVert(q2x, q2y, q2z, q0x, q0y, q0z) ||
+      cmpQuantizedTriVert(q0x, q0y, q0z, q1x, q1y, q1z) ||
+      cmpQuantizedTriVert(q1x, q1y, q1z, q2x, q2y, q2z);
+    if (c20 < 0) {
+      best = 2;
+    }
+  } else {
+    const c21 =
+      cmpQuantizedTriVert(q2x, q2y, q2z, q1x, q1y, q1z) ||
+      cmpQuantizedTriVert(q0x, q0y, q0z, q2x, q2y, q2z) ||
+      cmpQuantizedTriVert(q1x, q1y, q1z, q0x, q0y, q0z);
+    if (c21 < 0) {
+      best = 2;
+    }
+  }
+
+  if (best === 0) {
+    return `${q0x},${q0y},${q0z}|${q1x},${q1y},${q1z}|${q2x},${q2y},${q2z}`;
+  }
+  if (best === 1) {
+    return `${q1x},${q1y},${q1z}|${q2x},${q2y},${q2z}|${q0x},${q0y},${q0z}`;
+  }
+  return `${q2x},${q2y},${q2z}|${q0x},${q0y},${q0z}|${q1x},${q1y},${q1z}`;
+}
+
+function extractSurfaceTriangleSubset(
+  source: ParsedMesh,
+  triIndices: readonly number[],
+  scale: number
+): ParsedMesh | null {
+  const count = triIndices.length;
+  if (count === 0) {
+    return null;
+  }
+  if (count === source.triangleCount && source.positions.length === count * 9) {
+    return source;
+  }
+
+  const positions = new Float32Array(count * 9);
+  const normals = new Float32Array(count * 9);
+  const colors = new Float32Array(count * 12);
+  const edgeList: number[] = [];
+  const seenEdges = new Set<string>();
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
+
+  const srcPos = source.positions;
+  const srcNorm = source.normals;
+  const srcCol = source.colors;
+
+  for (let i = 0; i < count; i++) {
+    const srcTri = triIndices[i];
+    const sp = srcTri * 9;
+    const dp = i * 9;
+    const sc = srcTri * 12;
+    const dc = i * 12;
+
+    for (let k = 0; k < 9; k++) {
+      positions[dp + k] = srcPos[sp + k];
+      normals[dp + k] = srcNorm[sp + k];
+    }
+    for (let k = 0; k < 12; k++) {
+      colors[dc + k] = srcCol[sc + k];
+    }
+
+    const x0 = srcPos[sp];
+    const y0 = srcPos[sp + 1];
+    const z0 = srcPos[sp + 2];
+    const x1 = srcPos[sp + 3];
+    const y1 = srcPos[sp + 4];
+    const z1 = srcPos[sp + 5];
+    const x2 = srcPos[sp + 6];
+    const y2 = srcPos[sp + 7];
+    const z2 = srcPos[sp + 8];
+
+    if (x0 < minX) minX = x0;
+    if (x1 < minX) minX = x1;
+    if (x2 < minX) minX = x2;
+    if (y0 < minY) minY = y0;
+    if (y1 < minY) minY = y1;
+    if (y2 < minY) minY = y2;
+    if (z0 < minZ) minZ = z0;
+    if (z1 < minZ) minZ = z1;
+    if (z2 < minZ) minZ = z2;
+
+    if (x0 > maxX) maxX = x0;
+    if (x1 > maxX) maxX = x1;
+    if (x2 > maxX) maxX = x2;
+    if (y0 > maxY) maxY = y0;
+    if (y1 > maxY) maxY = y1;
+    if (y2 > maxY) maxY = y2;
+    if (z0 > maxZ) maxZ = z0;
+    if (z1 > maxZ) maxZ = z1;
+    if (z2 > maxZ) maxZ = z2;
+
+    const k0 = `${quantizeSurfaceCoord(x0, scale)},${quantizeSurfaceCoord(y0, scale)},${quantizeSurfaceCoord(z0, scale)}`;
+    const k1 = `${quantizeSurfaceCoord(x1, scale)},${quantizeSurfaceCoord(y1, scale)},${quantizeSurfaceCoord(z1, scale)}`;
+    const k2 = `${quantizeSurfaceCoord(x2, scale)},${quantizeSurfaceCoord(y2, scale)},${quantizeSurfaceCoord(z2, scale)}`;
+
+    const e01 = k0 <= k1 ? `${k0}|${k1}` : `${k1}|${k0}`;
+    if (!seenEdges.has(e01)) {
+      seenEdges.add(e01);
+      edgeList.push(x0, y0, z0, x1, y1, z1);
+    }
+    const e12 = k1 <= k2 ? `${k1}|${k2}` : `${k2}|${k1}`;
+    if (!seenEdges.has(e12)) {
+      seenEdges.add(e12);
+      edgeList.push(x1, y1, z1, x2, y2, z2);
+    }
+    const e20 = k2 <= k0 ? `${k2}|${k0}` : `${k0}|${k2}`;
+    if (!seenEdges.has(e20)) {
+      seenEdges.add(e20);
+      edgeList.push(x2, y2, z2, x0, y0, z0);
+    }
+  }
+
+  const sx = maxX - minX;
+  const sy = maxY - minY;
+  const sz = maxZ - minZ;
+  const cx = (minX + maxX) * 0.5;
+  const cy = (minY + maxY) * 0.5;
+  const cz = (minZ + maxZ) * 0.5;
+  const radius = Math.max(Math.hypot(sx, sy, sz) * 0.5, 1e-3);
+
+  return {
+    positions,
+    normals,
+    colors,
+    edgePositions: new Float32Array(edgeList),
+    triangleCount: count,
+    vertexCount: count * 3,
+    bounds: {
+      min: [minX, minY, minZ],
+      max: [maxX, maxY, maxZ],
+      size: [sx, sy, sz],
+      center: [cx, cy, cz],
+      radius,
+    },
+  };
+}
+
+/**
+ * Pure-TS O(N) exact triangle-set surface diff (`unchanged`, `added`, `removed`).
+ * Used when 3-way Manifold CSG falls back (non-manifold, >100k tris, timeout, or CSG error)
+ * and for instant slider drag previews, preventing unchanged surfaces from tinting green/red
+ * or Z-fighting in naive 2-mesh overlay mode.
+ */
+export function computeTriangleSetMeshDiff(
+  headMesh: ParsedMesh,
+  currentMesh: ParsedMesh,
+  options?: TriangleSetMeshDiffOptions
+): TriangleSetMeshDiff | null {
+  const headTriCount = Math.floor(headMesh.positions.length / 9);
+  const currTriCount = Math.floor(currentMesh.positions.length / 9);
+  const maxTris =
+    typeof options?.maxTotalTriangles === 'number' &&
+    Number.isFinite(options.maxTotalTriangles) &&
+    options.maxTotalTriangles > 0
+      ? Math.floor(options.maxTotalTriangles)
+      : DEFAULT_SURFACE_DIFF_MAX_TRIANGLES;
+
+  if (headTriCount + currTriCount > maxTris) {
+    return null;
+  }
+
+  if (headTriCount === 0 || currTriCount === 0) {
+    return {
+      unchangedMesh: null,
+      addedMesh: currTriCount > 0 ? currentMesh : null,
+      removedMesh: headTriCount > 0 ? headMesh : null,
+      unchangedTriangles: 0,
+      addedTriangles: currTriCount,
+      removedTriangles: headTriCount,
+    };
+  }
+
+  const scale =
+    typeof options?.quantizeScale === 'number' &&
+    Number.isFinite(options.quantizeScale) &&
+    options.quantizeScale > 0
+      ? options.quantizeScale
+      : SURFACE_DIFF_QUANTIZE_SCALE;
+
+  const headKeys: string[] = new Array(headTriCount);
+  const headRemaining = new Map<string, number>();
+  for (let i = 0; i < headTriCount; i++) {
+    const key = buildCanonicalSurfaceTriKey(headMesh.positions, i, scale);
+    if (key === null) {
+      return null;
+    }
+    headKeys[i] = key;
+    headRemaining.set(key, (headRemaining.get(key) ?? 0) + 1);
+  }
+
+  const unchangedIndices: number[] = [];
+  const addedIndices: number[] = [];
+  const matchedCounts = new Map<string, number>();
+
+  for (let i = 0; i < currTriCount; i++) {
+    const key = buildCanonicalSurfaceTriKey(currentMesh.positions, i, scale);
+    if (key === null) {
+      return null;
+    }
+    const rem = headRemaining.get(key) ?? 0;
+    if (rem > 0) {
+      headRemaining.set(key, rem - 1);
+      matchedCounts.set(key, (matchedCounts.get(key) ?? 0) + 1);
+      unchangedIndices.push(i);
+    } else {
+      addedIndices.push(i);
+    }
+  }
+
+  const removedIndices: number[] = [];
+  for (let i = 0; i < headTriCount; i++) {
+    const key = headKeys[i];
+    const matched = matchedCounts.get(key) ?? 0;
+    if (matched > 0) {
+      matchedCounts.set(key, matched - 1);
+    } else {
+      removedIndices.push(i);
+    }
+  }
+
+  return {
+    unchangedMesh: extractSurfaceTriangleSubset(currentMesh, unchangedIndices, scale),
+    addedMesh: extractSurfaceTriangleSubset(currentMesh, addedIndices, scale),
+    removedMesh: extractSurfaceTriangleSubset(headMesh, removedIndices, scale),
+    unchangedTriangles: unchangedIndices.length,
+    addedTriangles: addedIndices.length,
+    removedTriangles: removedIndices.length,
+  };
+}
+
+export function formatSurfaceDiffHudStats(
+  stats: ThreeWayDiffStats,
+  surface: Pick<TriangleSetMeshDiff, 'unchangedTriangles' | 'addedTriangles' | 'removedTriangles'>,
+  mode: DiffDisplayMode = 'overlay',
+  rangeLabel?: string
+): string {
+  if (mode === 'current' || mode === 'head') {
+    return formatThreeWayDiffHudStats(stats, mode, rangeLabel);
+  }
+  const trimmedLabel = rangeLabel?.trim() || '';
+  const trimmedReason = stats.fallbackReason?.trim() || '';
+  let prefix: string;
+  if (trimmedReason) {
+    const reasonText = formatDiffFallbackReason(trimmedReason);
+    prefix = trimmedLabel
+      ? `Diff ${trimmedLabel} (Surface diff fallback: ${reasonText})`
+      : `Surface diff fallback (${reasonText})`;
+  } else {
+    prefix = trimmedLabel ? `Diff ${trimmedLabel} (Surface diff)` : 'Surface diff';
+  }
+  const channels = `+${formatDiffTriCount(surface.addedTriangles)} / -${formatDiffTriCount(surface.removedTriangles)} / =${formatDiffTriCount(surface.unchangedTriangles)} tris`;
+  return `${prefix} · ${channels}`;
+}
+
