@@ -1981,6 +1981,9 @@ function syncTimelineFromPayload(
     if (payload.iterationId) {
       activeIterationId = payload.iterationId;
     }
+    if (!isStandaloneMode && currentModelKey && (switchedModel || timelineIterations.length === 0)) {
+      void refreshTimelineListFromServer();
+    }
     return { skipViewportOverwrite: false, switchedModel };
   }
 
