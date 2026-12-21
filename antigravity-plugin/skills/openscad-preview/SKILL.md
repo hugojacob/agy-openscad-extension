@@ -39,10 +39,12 @@ description: >-
    ghost red, and unchanged geometry in neutral slate — with full **X-Ray (`X`)**
    Fresnel support and `Unchanged / Added / Removed` layer toggles.
 7. Every `preview_openscad` call (as well as manual renders, Customizer saves,
-   and syntax-error attempts) is recorded in a per-model **iteration timeline**
-   (up to 50 disk-persisted iterations). Users can scrub or drag the dual-thumb
-   timeline slider to diff any two iterations (`HEAD` or `v1..vN`), inspect
-   internal cavities in X-Ray Diff mode, and restore earlier iterations.
+   and syntax-error attempts) is recorded in a per-model **Design History**
+   iteration timeline drawer (up to 50 disk-persisted iterations, also hydrated
+   automatically when opening `.scad` files directly). Users can scrub single
+   versions or drag the vertical non-overlapping `A`/`B` slider to compare any
+   two iterations (`HEAD` or `v1..vN`) using a live 3D/2D **Split Wipe** curtain
+   or **3-Way CSG / X-Ray Diff**, and restore earlier iterations.
 8. When the user sends spatial pinpoints placed on an older iteration or Diff
    view (e.g., `#1 [v2]` or `#2 [v3→v8, removed]`), check the hidden model
    context for exact 3D coordinates, surface normals, diff channel role, and

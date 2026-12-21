@@ -4,7 +4,8 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import {
@@ -17,12 +18,16 @@ import {
   computeDepsSha256,
   computeFontsSignature,
   computeRenderCacheKey,
+  computeThreeWay3mfMeshDiff,
   computeThreeWayMeshDiff,
   computeTwoWaySvgDiff,
   computeUnionSvgViewBox,
+  ensureValidProcessCwd,
+  hasFatalCsgErrorLog,
   hasNonManifoldLog,
   isEmpty2dBooleanLog,
   isEmpty3dBooleanLog,
+  isUnrecoveredNonManifoldPass,
   parseSvgViewBoxRect,
   resolveDefaultRenderTimeoutMs,
   resolveMaxWorkers,
@@ -30,6 +35,7 @@ import {
   type WasmRenderRequest,
 } from '../src/mcp-app/wasmEngine.ts';
 import { deduplicateMultiPassRawOutput } from '../src/mcp-app/wasmWorkerTypes.ts';
+import { parseOffMesh } from '../src/shared/offParser.ts';
 
 const ROOT = resolve(import.meta.dirname, '..');
 const PLUGIN_DIR = join(ROOT, 'antigravity-plugin');
@@ -405,8 +411,45 @@ test('wasmEngine log matchers, disjoint bbox check, and SVG viewBox helpers hand
   assert.equal(hasNonManifoldLog(['ECHO: "healthy mesh"']), false);
 
   assert.equal(isEmpty3dBooleanLog(['Current top level object is empty.']), true);
+  assert.equal(isEmpty3dBooleanLog(['Export failed, empty geometry.']), true);
+  assert.equal(
+    isEmpty3dBooleanLog([
+      "ERROR: OFF File line 2, bad header importing file '/work/a.off'",
+      'Current top level object is empty.',
+    ]),
+    false,
+    'Fatal OFF import error must not be treated as a valid empty boolean'
+  );
+  assert.equal(hasFatalCsgErrorLog(["ERROR: OFF File line 2, bad header importing '/work/a.off'"]), true);
+  assert.equal(hasFatalCsgErrorLog(['ECHO: "ok"']), false);
+  assert.equal(
+    isUnrecoveredNonManifoldPass({
+      ok: true,
+      data: new Uint8Array([79, 70, 70]),
+      rawOutput: [
+        'WARNING: PolySet -> Manifold conversion failed: NotManifold',
+        'Trying to repair and reconstruct mesh..',
+        '   Status:     NoError',
+      ],
+    }),
+    false,
+    'Self-repaired Manifold pass with Status: NoError and no ERROR lines must not abort as non_manifold'
+  );
+  assert.equal(
+    isUnrecoveredNonManifoldPass({
+      ok: true,
+      data: new Uint8Array([79, 70, 70]),
+      rawOutput: [
+        'WARNING: PolySet -> Manifold conversion failed: NotManifold',
+        'ERROR: [manifold] Input mesh is not closed!',
+        'ERROR: [manifold] Surface_mesh -> Manifold conversion failed: NotManifold',
+      ],
+    }),
+    true
+  );
   assert.equal(isEmpty3dBooleanLog(['Current top level object is not a 2D object.']), false);
   assert.equal(isEmpty2dBooleanLog(['Current top level object is empty.']), true);
+  assert.equal(isEmpty2dBooleanLog(['Export failed, empty geometry.']), true);
   assert.equal(isEmpty2dBooleanLog(['Current top level object is not a 2D object.']), true);
   assert.equal(isEmpty2dBooleanLog(['ECHO: "ok"']), false);
 
@@ -907,3 +950,229 @@ test('computeTwoWaySvgDiff compensates viewBox shifts, normalizes union viewBox,
   }
 });
 
+test('computeThreeWayMeshDiff succeeds on self-repaired polyhedra, purely additive colored flower boss edits, and 16-digit 3MF precision retry', async (t) => {
+  const wasmDir = join(PLUGIN_DIR, 'wasm');
+  if (!existsSync(join(wasmDir, 'openscad.js')) || !existsSync(join(wasmDir, 'openscad.wasm'))) {
+    t.skip('Skipping live CSG resilience test because antigravity-plugin/wasm/ is not populated');
+    return;
+  }
+
+  const workerScriptPath = join(PLUGIN_DIR, 'scripts', 'wasm-worker.mjs');
+  if (!existsSync(workerScriptPath)) {
+    execFileSync('node', [join(ROOT, 'scripts/build-plugin.mjs')], { cwd: ROOT, stdio: 'pipe' });
+  }
+
+  const pool = new WasmWorkerPool({
+    wasmDir,
+    workerScriptPath,
+    fonts: [],
+    fontsConfXml: '',
+    defaultTimeoutMs: 20_000,
+    maxWorkers: 3,
+  });
+
+  const renderFormat = async (
+    code: string,
+    fmt: 'off' | '3mf',
+    extraArgs: string[] = []
+  ): Promise<Uint8Array> => {
+    const res = await pool.render({
+      files: [{ path: 'main.scad', content: code, encoding: 'utf8' }],
+      entryFile: 'main.scad',
+      backend: 'manifold',
+      args: ['--backend=manifold', ...extraArgs],
+      outputs: [{ path: `/out/model.${fmt}`, exportFormat: fmt }],
+      bypassCache: true,
+    });
+    assert.equal(res.ok, true, res.error || res.rawOutput.join('\n'));
+    assert.ok(res.data);
+    return res.data;
+  };
+
+  try {
+    // 1. Self-repaired polyhedron (one face has flipped winding -> Manifold repairs to Status: NoError)
+    const repairedA = Buffer.from(
+      await renderFormat(
+        `polyhedron(
+          points=[[0,0,0],[10,0,0],[10,10,0],[0,10,0],[0,0,10],[10,0,10],[10,10,10],[0,10,10]],
+          faces=[[0,1,2,3],[4,5,6,7],[0,4,5,1],[1,5,6,2],[2,6,7,3],[3,7,4,0]]
+        );`,
+        'off'
+      )
+    ).toString('utf8');
+    const repairedB = Buffer.from(
+      await renderFormat(
+        `polyhedron(
+          points=[[0,0,0],[10,0,0],[10,10,0],[0,10,0],[0,0,15],[10,0,15],[10,10,15],[0,10,15]],
+          faces=[[0,1,2,3],[4,5,6,7],[0,4,5,1],[1,5,6,2],[2,6,7,3],[3,7,4,0]]
+        );`,
+        'off'
+      )
+    ).toString('utf8');
+    const repairedDiff = await computeThreeWayMeshDiff(pool, repairedA, repairedB, {
+      bypassCache: true,
+    });
+    assert.equal(repairedDiff.ok, true);
+    assert.equal(repairedDiff.computationMode, 'csg3');
+    assert.ok(repairedDiff.unchangedOff.includes('OFF'));
+    assert.ok(repairedDiff.addedOff.includes('OFF'));
+    assert.equal(repairedDiff.removedOff, '');
+
+    // 2. Colored 5-petal flower shell + purely additive raised chamfered center boss (v2 -> v3)
+    const makeFlowerScad = (spacerH: number) => `
+      $fn = 48;
+      color([0.85, 0.80, 0.72]) {
+        union() {
+          linear_extrude(height = 2.4)
+            polygon([for (i = [0 : 119]) let(a = i * 3, r = 86 + 14 * cos(5 * a)) [r * cos(a), r * sin(a)]]);
+          linear_extrude(height = 49.9) difference() {
+            polygon([for (i = [0 : 119]) let(a = i * 3, r = 86 + 14 * cos(5 * a)) [r * cos(a), r * sin(a)]]);
+            offset(r = -3) polygon([for (i = [0 : 119]) let(a = i * 3, r = 86 + 14 * cos(5 * a)) [r * cos(a), r * sin(a)]]);
+          }
+          translate([0, 0, 2.4]) difference() {
+            union() {
+              cylinder(h = ${spacerH} - 1.5, r = 12);
+              translate([0, 0, ${spacerH} - 1.5]) cylinder(h = 1.5, r1 = 12, r2 = 10.5);
+            }
+            translate([0, 0, -1]) cylinder(h = ${spacerH} + 2, r = 5);
+            translate([0, 0, ${spacerH} - 1.5]) cylinder(h = 1.6, r1 = 5, r2 = 6.5);
+          }
+        }
+      }
+    `;
+    const flowerAOff = Buffer.from(await renderFormat(makeFlowerScad(10), 'off')).toString('utf8');
+    const flowerBOff = Buffer.from(await renderFormat(makeFlowerScad(15), 'off')).toString('utf8');
+    const flowerDiff = await computeThreeWayMeshDiff(pool, flowerAOff, flowerBOff, {
+      bypassCache: true,
+    });
+    assert.equal(flowerDiff.ok, true);
+    assert.equal(flowerDiff.computationMode, 'csg3');
+    assert.ok((flowerDiff.diffStats?.unchangedTriangles ?? 0) > 1000);
+    assert.ok((flowerDiff.diffStats?.addedTriangles ?? 0) > 0);
+    assert.ok((flowerDiff.diffStats?.addedVolumeMm3 ?? 0) > 1000);
+    assert.equal(flowerDiff.removedOff, '');
+
+    // 3. 16-digit 3MF high-precision 3-way CSG diff path
+    const a3mf = Buffer.from(
+      await renderFormat('cube([20, 20, 4]); cylinder(h = 10, r = 4, $fn = 32);', '3mf', [
+        '-O',
+        'export-3mf/decimal-precision=16',
+      ])
+    ).toString('base64');
+    const b3mf = Buffer.from(
+      await renderFormat('cube([20, 20, 4]); cylinder(h = 15, r = 4, $fn = 32);', '3mf', [
+        '-O',
+        'export-3mf/decimal-precision=16',
+      ])
+    ).toString('base64');
+    const aOffForStats = Buffer.from(
+      await renderFormat('cube([20, 20, 4]); cylinder(h = 10, r = 4, $fn = 32);', 'off')
+    ).toString('utf8');
+    const bOffForStats = Buffer.from(
+      await renderFormat('cube([20, 20, 4]); cylinder(h = 15, r = 4, $fn = 32);', 'off')
+    ).toString('utf8');
+    const diff3mf = await computeThreeWay3mfMeshDiff(
+      pool,
+      a3mf,
+      b3mf,
+      parseOffMesh(aOffForStats),
+      parseOffMesh(bOffForStats),
+      { bypassCache: true }
+    );
+    assert.equal(diff3mf.ok, true);
+    assert.equal(diff3mf.computationMode, 'csg3');
+    assert.ok(diff3mf.unchangedOff.includes('OFF'));
+    assert.ok(diff3mf.addedOff.includes('OFF'));
+    assert.equal(diff3mf.removedOff, '');
+    assert.ok((diff3mf.diffStats?.addedVolumeMm3 ?? 0) > 200);
+  } finally {
+    await pool.dispose();
+  }
+});
+
+test('WasmWorkerPool and ensureValidProcessCwd recover automatically when process.cwd() is deleted or replaced (no ENOENT uv_cwd worker crash)', async (t) => {
+  const wasmDir = join(PLUGIN_DIR, 'wasm');
+  if (!existsSync(join(wasmDir, 'openscad.js')) || !existsSync(join(wasmDir, 'openscad.wasm'))) {
+    t.skip('Skipping live dead-cwd worker test because antigravity-plugin/wasm/ is not populated');
+    return;
+  }
+
+  const workerScriptPath = join(PLUGIN_DIR, 'scripts', 'wasm-worker.mjs');
+  if (!existsSync(workerScriptPath)) {
+    execFileSync('node', [join(ROOT, 'scripts/build-plugin.mjs')], { cwd: ROOT, stdio: 'pipe' });
+  }
+
+  const origCwd = process.cwd();
+  const pool = new WasmWorkerPool({
+    wasmDir,
+    workerScriptPath,
+    fonts: [],
+    fontsConfXml: '',
+    defaultTimeoutMs: 15_000,
+    maxWorkers: 3,
+  });
+
+  const tempDirs: string[] = [];
+  try {
+    // 1. Direct helper check on deleted working directory
+    const dead1 = mkdtempSync(join(tmpdir(), 'openscad-dead-cwd-1-'));
+    tempDirs.push(dead1);
+    process.chdir(dead1);
+    rmSync(dead1, { recursive: true, force: true });
+    const recovered1 = ensureValidProcessCwd();
+    assert.ok(recovered1 && existsSync(recovered1), 'ensureValidProcessCwd must heal deleted cwd');
+    assert.equal(existsSync(process.cwd()), true);
+
+    // 2. Live WasmWorkerPool render + 3-worker CSG diff after cwd is deleted AND recreated with a new inode
+    const dead2 = mkdtempSync(join(tmpdir(), 'openscad-dead-cwd-2-'));
+    tempDirs.push(dead2);
+    process.chdir(dead2);
+    rmSync(dead2, { recursive: true, force: true });
+    mkdirSync(dead2, { recursive: true }); // simulates atomic plugin directory replacement!
+
+    const renderA = await pool.render({
+      files: [{ path: 'main.scad', content: 'cube(10);', encoding: 'utf8' }],
+      entryFile: 'main.scad',
+      backend: 'manifold',
+      args: ['--backend=manifold'],
+      outputs: [{ path: '/out/model.off', exportFormat: 'off' }],
+      bypassCache: true,
+    });
+    assert.equal(renderA.ok, true, renderA.error);
+    assert.ok(renderA.data);
+
+    // Now delete cwd completely right before spawning additional parallel workers for 3-way CSG diff!
+    const dead3 = mkdtempSync(join(tmpdir(), 'openscad-dead-cwd-3-'));
+    tempDirs.push(dead3);
+    process.chdir(dead3);
+    rmSync(dead3, { recursive: true, force: true });
+
+    const renderB = await pool.render({
+      files: [{ path: 'main.scad', content: 'cube([20, 10, 10]);', encoding: 'utf8' }],
+      entryFile: 'main.scad',
+      backend: 'manifold',
+      args: ['--backend=manifold'],
+      outputs: [{ path: '/out/model.off', exportFormat: 'off' }],
+      bypassCache: true,
+    });
+    assert.equal(renderB.ok, true, renderB.error);
+    assert.ok(renderB.data);
+
+    const diff = await computeThreeWayMeshDiff(
+      pool,
+      Buffer.from(renderA.data).toString('utf8'),
+      Buffer.from(renderB.data).toString('utf8'),
+      { bypassCache: true }
+    );
+    assert.equal(diff.ok, true, diff.error);
+    assert.equal(diff.computationMode, 'csg3');
+    assert.equal(diff.removedOff, '');
+    assert.ok(diff.addedOff.includes('OFF'));
+  } finally {
+    await pool.dispose();
+    process.chdir(origCwd);
+    for (const d of tempDirs) {
+      rmSync(d, { recursive: true, force: true });
+    }
+  }
+});

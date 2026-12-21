@@ -1070,54 +1070,67 @@ describe('Tier 1 — Area 1E: Viewer HTML, Docked #timeline-bar, X-Ray Diff & Th
 
     const v = inspectViewerHtml(diskHtml);
 
-    // Docked strictly between </main> and #console-drawer in DOM markup
+    // #history-drawer is docked inside <main id="workspace"> (right side) alongside #viewport-container & #customizer-drawer
+    const workspaceIdx = v.getElementIndex('workspace');
+    const historyIdx = v.getElementIndex('history-drawer');
     const mainCloseIdx = v.markupHtml.indexOf('</main>');
-    const timelineIdx = v.getElementIndex('timeline-bar');
     const consoleIdx = v.getElementIndex('console-drawer');
+    assert.ok(workspaceIdx >= 0, 'viewer.html markup must contain id="workspace"');
+    assert.ok(historyIdx >= 0, 'viewer.html markup must contain id="history-drawer"');
     assert.ok(mainCloseIdx > 0, 'viewer.html markup must contain </main>');
-    assert.ok(timelineIdx >= 0, 'viewer.html markup must contain id="timeline-bar"');
     assert.ok(consoleIdx >= 0, 'viewer.html markup must contain id="console-drawer"');
     assert.ok(
-      mainCloseIdx < timelineIdx && timelineIdx < consoleIdx,
-      `#timeline-bar must be docked strictly between </main> (${mainCloseIdx}) and #console-drawer (${consoleIdx}), got ${timelineIdx}`,
+      workspaceIdx < historyIdx && historyIdx < mainCloseIdx && mainCloseIdx < consoleIdx,
+      `#history-drawer (${historyIdx}) must be docked inside #workspace (${workspaceIdx}..${mainCloseIdx}) ahead of #console-drawer (${consoleIdx})`,
     );
+    assert.ok(v.hasElementId('btn-history'), 'viewer.html toolbar must contain #btn-history');
+    assert.ok(v.hasElementId('history-count-badge'), 'viewer.html toolbar must contain #history-count-badge');
+    assert.ok(v.hasElementId('split-curtain'), 'viewer.html viewport must contain #split-curtain');
+    assert.ok(v.hasElementId('diff-mode-bar'), 'viewer.html viewport must contain #diff-mode-bar');
 
-    // Scoped timeline CSS: horizontal scrolling + ergonomic tick width >= 38px (never cram 50 dots)
-    assert.match(v.timelineCss, /#timeline-bar\b/, 'timeline CSS must define #timeline-bar rules');
+    // Scoped History drawer CSS: vertical scrolling, >=44px cards, solid range bar (NO red-to-green gradient!)
+    assert.match(v.timelineCss, /#history-drawer\b/, 'History CSS must define #history-drawer rules');
     assert.match(
       v.timelineCss,
-      /overflow-x\s*:\s*(?:auto|scroll)\b/,
-      'timeline CSS must enable horizontal scrollbar (overflow-x: auto|scroll) on timeline track',
+      /overflow-y\s*:\s*(?:auto|scroll)\b/,
+      'History drawer CSS must enable vertical scrollbar (overflow-y: auto|scroll)',
     );
     const tickCssTarget = v.timelineTickCss.length > 0 ? v.timelineTickCss : v.timelineCss;
     assert.match(
       tickCssTarget,
-      /(?<![A-Za-z0-9_-])(?:min-width|width|flex-basis)\s*:\s*(?:3[89]|[4-9]\d|\d{3,})(?:\.\d+)?px|(?<![A-Za-z0-9_-])flex\s*:\s*\d+(?:\.\d+)?\s+0\s+(?:3[89]|[4-9]\d|\d{3,})(?:\.\d+)?px/,
-      'timeline CSS must enforce ergonomic tick width >= 38px so 50 ticks do not cram',
+      /(?<![A-Za-z0-9_-])min-height\s*:\s*(?:4[4-9]|[5-9]\d|\d{3,})(?:\.\d+)?px/,
+      'History version cards must enforce ergonomic min-height >= 44px',
+    );
+    const rangeBarMatch = v.styleBlock.match(/#timeline-range-bar[^{]*\{([^}]*)\}/);
+    assert.ok(rangeBarMatch, 'viewer.html CSS must style #timeline-range-bar');
+    assert.doesNotMatch(
+      rangeBarMatch[1],
+      /linear-gradient/i,
+      '#timeline-range-bar must use a solid accent color with NO red-to-green gradient',
     );
 
-    // Diff layer chips in DOM markup + Restore & Clear inside timeline/diff markup (never <script>!)
+    // Diff layer chips, Split Wipe controls, Restore & Clear in DOM markup (never <script>!)
     assert.match(v.markupHtml, /Unchanged/, 'viewer.html markup must expose Unchanged layer chip');
     assert.match(v.markupHtml, /Added/, 'viewer.html markup must expose Added layer chip');
     assert.match(v.markupHtml, /Removed/, 'viewer.html markup must expose Removed layer chip');
-    assert.match(v.timelineMarkup, /Restore/i, 'timeline markup must include Restore iteration control');
-    assert.match(v.timelineMarkup, /Clear/i, 'timeline markup must include Clear timeline control');
+    assert.match(v.markupHtml, /Split Wipe/, 'viewer.html markup must expose Split Wipe toggle');
+    assert.match(v.timelineMarkup, /Restore/i, 'History drawer markup must include Restore iteration control');
+    assert.match(v.timelineMarkup, /Clear/i, 'History drawer markup must include Clear timeline control');
 
-    // Dual-thumb range controls (>=2 <input type="range"> inside #timeline-bar OR dual from/to controls)
-    const timelineBarMarkup = extractElementMarkupById(v.markupHtml, 'timeline-bar');
-    const rangeInputCount = (
-      timelineBarMarkup.match(/<input\b[^>]*\btype\s*=\s*["']range["']/gi) ?? []
-    ).length;
+    // Vertical dual-thumb range controls (A & B) inside #history-drawer + Split Wipe WebGL2 scissor support
+    const historyDrawerMarkup = extractElementMarkupById(v.markupHtml, 'history-drawer');
     const fromControlRe =
-      /(?:from|start|left)[\w-]*(?:thumb|handle|range|slider)|(?:thumb|handle|range|slider)[\w-]*(?:from|start|left|a)\b|data-(?:thumb|handle)\s*=\s*["'](?:from|start)["']/i;
+      /(?:from|start)[\w-]*(?:thumb|handle|range|slider)|(?:thumb|handle|range|slider)[\w-]*(?:from|start)\b|data-(?:thumb|handle)\s*=\s*["']from["']/i;
     const toControlRe =
-      /(?:to|end|right)[\w-]*(?:thumb|handle|range|slider)|(?:thumb|handle|range|slider)[\w-]*(?:to|end|right|b)\b|data-(?:thumb|handle)\s*=\s*["'](?:to|end)["']/i;
-    const hasDualControls =
-      (fromControlRe.test(timelineBarMarkup) && toControlRe.test(timelineBarMarkup)) ||
-      (fromControlRe.test(v.strippedScriptBlock) && toControlRe.test(v.strippedScriptBlock));
+      /(?:to|end)[\w-]*(?:thumb|handle|range|slider)|(?:thumb|handle|range|slider)[\w-]*(?:to|end)\b|data-(?:thumb|handle)\s*=\s*["']to["']/i;
     assert.ok(
-      rangeInputCount >= 2 || hasDualControls,
-      'viewer.html must include dual-thumb range controls inside #timeline-bar',
+      fromControlRe.test(historyDrawerMarkup) && toControlRe.test(historyDrawerMarkup),
+      'viewer.html must include vertical dual-thumb A/B controls inside #history-drawer',
+    );
+    assert.ok(
+      v.strippedScriptBlock.includes('setSplitWipeMode') &&
+        v.strippedScriptBlock.includes('SCISSOR_TEST'),
+      'viewer.html script must wire WebGL2 SCISSOR_TEST Split Wipe',
     );
   });
 

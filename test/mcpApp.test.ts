@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -1773,5 +1773,112 @@ test('mcp-server standalone CLI HTML embeds tracked timeline capped at <=10 iter
     rmSync(tmpHtmlDir, { recursive: true, force: true });
   }
 });
+
+test('mcp-server list_iterations({ displayName, code }) hydrates file-backed history & Git HEAD for view_scad_file without raw filePath', async (t) => {
+  const hasWasm =
+    existsSync(join(PLUGIN_DIR, 'wasm/openscad.js')) &&
+    existsSync(join(PLUGIN_DIR, 'wasm/openscad.wasm'));
+  if (!hasWasm) {
+    t.skip('Skipping live view_scad_file history lookup test because antigravity-plugin/wasm/ is not populated');
+    return;
+  }
+
+  const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
+  const tmpPluginData = mkdtempSync(join(tmpdir(), 'openscad-mcp-fileopen-data-'));
+  const tmpRepo = mkdtempSync(join(tmpdir(), 'openscad-mcp-fileopen-repo-'));
+
+  try {
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    };
+    execFileSync('git', ['init'], { cwd: tmpRepo, env: gitEnv, stdio: 'ignore' });
+    const dirA = join(tmpRepo, 'lamp_a');
+    const dirB = join(tmpRepo, 'lamp_b');
+    mkdirSync(dirA, { recursive: true });
+    mkdirSync(dirB, { recursive: true });
+
+    const lampA = join(dirA, 'flower_abajour.scad');
+    const lampB = join(dirB, 'flower_abajour.scad');
+    writeFileSync(lampA, 'cylinder(h=25, r=12);\n', 'utf8');
+    writeFileSync(lampB, 'cube([15, 15, 15]);\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: tmpRepo, env: gitEnv, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init lamps'], { cwd: tmpRepo, env: gitEnv, stdio: 'ignore' });
+
+    const lampAV2 = 'cylinder(h=35, r=16);\n';
+    writeFileSync(lampA, lampAV2, 'utf8');
+
+    let modelKeyA = '';
+    let modelKeyB = '';
+
+    // Session 1: agent previews both lamp_a and lamp_b
+    const s1 = openMcpSession(serverPath, { PLUGIN_DATA: tmpPluginData });
+    try {
+      await s1.call('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: { extensions: { 'io.modelcontextprotocol/ui': {} } },
+      });
+      const rA = await s1.callTool('preview_openscad', { filePath: lampA });
+      assert.equal(rA.isError, false);
+      modelKeyA = String(rA.structuredContent.modelKey);
+
+      const rB = await s1.callTool('preview_openscad', { filePath: lampB });
+      assert.equal(rB.isError, false);
+      modelKeyB = String(rB.structuredContent.modelKey);
+      assert.notEqual(modelKeyA, modelKeyB);
+    } finally {
+      await s1.close();
+    }
+
+    // Session 2 (cold restart simulating user clicking flower_abajour.scad in Antigravity -> view_scad_file)
+    const s2 = openMcpSession(serverPath, { PLUGIN_DATA: tmpPluginData });
+    try {
+      await s2.call('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: { extensions: { 'io.modelcontextprotocol/ui': {} } },
+      });
+
+      const resolvedA = await s2.callTool('render_scad', {
+        action: 'list_iterations',
+        displayName: 'flower_abajour.scad',
+        code: lampAV2,
+      });
+      assert.equal(resolvedA.isError, false);
+      assert.equal(resolvedA.structuredContent.ok, true);
+      assert.equal(resolvedA.structuredContent.modelKey, modelKeyA);
+      assert.equal(resolvedA.structuredContent.hasGitHead, true);
+      assert.equal(resolvedA.structuredContent.isInline, false);
+      const itersA = resolvedA.structuredContent.iterations as Array<{ id: string; label: string }>;
+      assert.equal(itersA.length, 2);
+      assert.equal(itersA[0].id, 'git_head');
+      assert.equal(itersA[1].label, 'v1');
+
+      // Ensure no raw filesystem path leaked in structuredContent
+      assert.equal(
+        JSON.stringify(resolvedA.structuredContent).includes(tmpRepo),
+        false,
+        'list_iterations must not leak raw filesystem paths to iframe'
+      );
+
+      // Unknown file name cleanly returns empty history (not an error)
+      const unknownRes = await s2.callTool('render_scad', {
+        action: 'list_iterations',
+        displayName: 'never_seen_before.scad',
+        code: 'sphere(5);\n',
+      });
+      assert.equal(unknownRes.isError, false);
+      assert.equal((unknownRes.structuredContent.iterations as unknown[]).length, 0);
+    } finally {
+      await s2.close();
+    }
+  } finally {
+    rmSync(tmpPluginData, { recursive: true, force: true });
+    rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
 
 

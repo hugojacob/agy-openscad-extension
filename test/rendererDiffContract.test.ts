@@ -142,6 +142,8 @@ interface RecordedDrawCall {
   polygonOffsetFill: boolean;
   polygonOffset: [number, number] | null;
   depthTest: boolean;
+  scissorTest: boolean;
+  scissorBox: [number, number, number, number] | null;
   uniforms: Record<string, unknown>;
 }
 
@@ -153,6 +155,7 @@ class MockWebGL2RenderingContext {
   public readonly COLOR_BUFFER_BIT = 0x4000;
   public readonly DEPTH_BUFFER_BIT = 0x0100;
   public readonly DEPTH_TEST = 0x0b71;
+  public readonly SCISSOR_TEST = 0x0c11;
   public readonly LEQUAL = 0x0203;
   public readonly BLEND = 0x0be2;
   public readonly SRC_ALPHA = 0x0302;
@@ -174,6 +177,7 @@ class MockWebGL2RenderingContext {
 
   public depthMaskValue = true;
   public polygonOffsetArgs: [number, number] | null = null;
+  public scissorArgs: [number, number, number, number] | null = null;
   public drawCalls: RecordedDrawCall[] = [];
   public vaoCreationCount = 0;
   public bufferDataCount = 0;
@@ -397,6 +401,10 @@ class MockWebGL2RenderingContext {
     this.polygonOffsetArgs = [factor, units];
   }
 
+  public scissor(x: number, y: number, w: number, h: number): void {
+    this.scissorArgs = [x, y, w, h];
+  }
+
   public drawArrays(mode: number, first: number, count: number): void {
     const sources = this.currentProgram ? this.programSources.get(this.currentProgram) ?? [] : [];
     const programKind: 'mesh' | 'line' | 'unknown' = sources.some((s) => s.includes('uXRayMode'))
@@ -422,6 +430,8 @@ class MockWebGL2RenderingContext {
       polygonOffsetFill: this.enabledCaps.has(this.POLYGON_OFFSET_FILL),
       polygonOffset: this.polygonOffsetArgs ? [...this.polygonOffsetArgs] : null,
       depthTest: this.enabledCaps.has(this.DEPTH_TEST),
+      scissorTest: this.enabledCaps.has(this.SCISSOR_TEST),
+      scissorBox: this.scissorArgs ? [...this.scissorArgs] : null,
       uniforms,
     });
   }
@@ -1919,7 +1929,7 @@ describe('Viewer2D 2D SVG Diff Contracts', () => {
 // ============================================================================
 
 describe('src/webview/styles.css Layout, Theme & Ergonomic Scrollbar Contracts', () => {
-  it('preserves SPDX/MIT header, all 13 --vscode-* theme tokens, non-overlapping #timeline-bar flow, horizontal scrollability, and >=38px tick spacing', () => {
+  it('preserves SPDX/MIT header, all 13 --vscode-* theme tokens, non-overlapping #history-drawer flow, vertical scrollability, solid range bar, and >=44px cards', () => {
     const css = readFileSync(STYLES_CSS_PATH, 'utf8');
 
     // MIT + SPDX header
@@ -1951,57 +1961,72 @@ describe('src/webview/styles.css Layout, Theme & Ergonomic Scrollbar Contracts',
       return blocks.join('\n');
     };
 
-    // #timeline-bar is a normal-flow flex item (flex-shrink: 0, NOT absolute/fixed) so zero HUD overlap
-    const timelineBarBody = getRuleBodies('#timeline-bar');
-    assert.ok(timelineBarBody.includes('flex-shrink: 0'), '#timeline-bar must set flex-shrink: 0');
+    // #history-drawer is a normal-flow right-side flex item (flex-shrink: 0, NOT absolute/fixed) so zero canvas overlap
+    const historyDrawerBody = getRuleBodies('#history-drawer');
+    assert.ok(historyDrawerBody.includes('flex-shrink: 0'), '#history-drawer must set flex-shrink: 0');
     assert.equal(
-      /position\s*:\s*(absolute|fixed)/i.test(timelineBarBody),
+      /position\s*:\s*(absolute|fixed)/i.test(historyDrawerBody),
       false,
-      '#timeline-bar must not be position: absolute/fixed'
+      '#history-drawer must not be position: absolute/fixed'
     );
 
-    // #timeline-track-scroll has horizontal scroll without vertical scroll
+    // #timeline-track-scroll has vertical scroll without horizontal scroll
     const scrollBody = getRuleBodies('#timeline-track-scroll');
-    assert.ok(scrollBody.includes('overflow-x: auto'), '#timeline-track-scroll must allow horizontal scroll');
-    assert.ok(scrollBody.includes('overflow-y: hidden'), '#timeline-track-scroll must hide vertical overflow');
+    assert.ok(scrollBody.includes('overflow-y: auto'), '#timeline-track-scroll must allow vertical scroll');
+    assert.ok(scrollBody.includes('overflow-x: hidden'), '#timeline-track-scroll must hide horizontal overflow');
 
-    // .timeline-tick enforces ergonomic min-width >= 38px & flex-shrink: 0 (50 ticks never cram)
-    const tickBody = getRuleBodies('.timeline-tick');
-    const minWidthMatch = tickBody.match(/min-width\s*:\s*(\d+(?:\.\d+)?)px/);
-    assert.ok(minWidthMatch, '.timeline-tick must declare explicit pixel min-width');
-    assert.ok(
-      Number(minWidthMatch[1]) >= 38,
-      `Expected .timeline-tick min-width >= 38px, got ${minWidthMatch[1]}px`
+    // #timeline-range-bar uses a clean solid accent color (NO red-to-green linear-gradient!)
+    const rangeBarBody = getRuleBodies('#timeline-range-bar');
+    assert.ok(rangeBarBody.includes('background:'), '#timeline-range-bar must declare a solid background');
+    assert.equal(
+      /linear-gradient/i.test(rangeBarBody),
+      false,
+      '#timeline-range-bar must NOT use a red-to-green gradient'
     );
-    assert.ok(tickBody.includes('flex-shrink: 0'), '.timeline-tick must set flex-shrink: 0');
+
+    // .timeline-tick version cards enforce ergonomic min-height >= 44px
+    const tickBody = getRuleBodies('.timeline-tick');
+    const minHeightMatch = tickBody.match(/min-height\s*:\s*(\d+(?:\.\d+)?)px/);
+    assert.ok(minHeightMatch, '.timeline-tick must declare explicit pixel min-height');
+    assert.ok(
+      Number(minHeightMatch[1]) >= 44,
+      `Expected .timeline-tick min-height >= 44px, got ${minHeightMatch[1]}px`
+    );
 
     // .diff-bar wraps cleanly in narrow aux_pane viewports
     const diffBarBody = getRuleBodies('.diff-bar');
     assert.ok(diffBarBody.includes('flex-wrap: wrap'));
     assert.ok(diffBarBody.includes('max-width: calc(100% - 20px)'));
 
-    // All required M3/M4 timeline, diff, customizer, and light-theme selectors exist
+    // All required History drawer, Split Wipe, diff, customizer, and light-theme selectors exist
     const requiredSelectors = [
       '.diff-swatch-unchanged',
       '#customizer-readonly-banner',
       '.side-drawer.customizer-readonly .drawer-body',
+      '#history-count-badge',
+      '#history-drawer',
       '#timeline-track',
+      '.vslider-rail-col',
       '.timeline-rail',
       '#timeline-range-bar',
+      '.vslider-node',
       '.timeline-tick-head',
       '.timeline-tick-error',
       '.timeline-tick-pin-dot',
       '#timeline-thumb-from',
       '#timeline-thumb-to',
       '.timeline-thumb',
-      '#timeline-range-badge',
       '#timeline-follow-pill',
       '.timeline-layer-chips',
       '.timeline-layer-chip',
-      '#btn-timeline-diff-prev',
+      '.history-compare-btn',
       '#btn-timeline-restore',
       '#btn-timeline-clear',
+      '.split-curtain',
+      '.split-curtain-knob',
+      '.diff-view-bar',
       '.viewer2d-diff-svg',
+      '.viewer2d-split-svg',
       ":root[data-theme='light']",
       'body.theme-light',
     ];
@@ -2013,7 +2038,7 @@ describe('src/webview/styles.css Layout, Theme & Ergonomic Scrollbar Contracts',
     assert.ok(css.includes('.hud .timeline-layer-chip'), 'styles.css must style .hud .timeline-layer-chip contrast');
     assert.ok(css.includes('#timeline-thumb-from.is-diff-from'), 'styles.css must give #timeline-thumb-from.is-diff-from winning specificity');
     assert.ok(css.includes('#timeline-thumb-to.is-diff-to'), 'styles.css must give #timeline-thumb-to.is-diff-to winning specificity');
-    assert.ok(css.includes('.timeline-tick.timeline-tick-error .timeline-tick-node'), 'styles.css must give error ticks winning specificity over active/hover');
+    assert.ok(css.includes('.timeline-tick.timeline-tick-error'), 'styles.css must give error cards winning specificity');
   });
 
   it('Viewer2D sanitizer blocks arbitrary-prefix XLink href, forbidden tags, CSS hex-escaped url/image-set, spoofed diff layers, and non-physical/overflow viewBox', () => {
@@ -2103,5 +2128,162 @@ describe('src/webview/styles.css Layout, Theme & Ergonomic Scrollbar Contracts',
       h.cleanup();
     }
   });
+
+  it('Renderer3D Split Wipe clips Before vs CSG/After via gl.SCISSOR_TEST with zero leak, lazy VBOs, and split-aware surface picking', () => {
+    const h = createRenderer3dTestHarness();
+    try {
+      const unchanged = buildBoxMesh(0, 0, 0, 10, 10, 10);
+      const added = buildBoxMesh(10, 0, 0, 16, 10, 10);
+      const removed = buildBoxMesh(-6, 0, 0, 0, 10, 10);
+      const current = buildBoxMesh(0, 0, 0, 16, 10, 10);
+      const head = buildBoxMesh(-6, 0, 0, 10, 10, 10);
+
+      // Split Wipe disabled by default: zero scissor draw calls & zero extra split VBO uploads
+      h.gl.resetCreationCounters();
+      h.gl.clearDrawCalls();
+      h.renderer.setThreeWayDiffMeshes(unchanged, added, removed, current, head, false);
+      assert.equal(h.renderer.getSplitWipeState().enabled, false);
+      assert.equal(
+        h.gl.drawCalls.some((c) => c.scissorTest),
+        false,
+        'Split Wipe disabled must not enable SCISSOR_TEST'
+      );
+      const vaosWithoutSplit = h.gl.vaoCreationCount;
+
+      // Enable Split Wipe at ratio 0.40 with rightMode = 'csg' -> lazy-allocates Before VAO only
+      h.gl.clearDrawCalls();
+      h.renderer.setSplitWipeMode(true, 0.4, 'csg');
+      assert.deepEqual(h.renderer.getSplitWipeState(), {
+        enabled: true,
+        ratio: 0.4,
+        rightMode: 'csg',
+      });
+      assert.ok(
+        h.gl.vaoCreationCount > vaosWithoutSplit,
+        'Enabling Split Wipe should lazily upload Before VAO'
+      );
+
+      // Expect both left-scissor (x = 0) and right-scissor (x > 0) mesh draw calls
+      const meshCallsCsg = h.gl.drawCalls.filter((c) => c.programKind === 'mesh');
+      const leftCalls = meshCallsCsg.filter((c) => c.scissorTest && c.scissorBox?.[0] === 0);
+      const rightCalls = meshCallsCsg.filter(
+        (c) => c.scissorTest && (c.scissorBox?.[0] ?? 0) > 0
+      );
+      assert.ok(leftCalls.length >= 1, 'Expected left scissor pass for Before mesh');
+      assert.ok(rightCalls.length >= 2, 'Expected right scissor pass for 3-way CSG channels');
+      assert.equal(leftCalls[0].uniforms.uPassMode, 0, 'Left Before side renders cleanly in normal shading');
+      assert.ok(
+        rightCalls.some((c) => c.uniforms.uPassMode === 1),
+        'Right CSG side renders tinted diff channels'
+      );
+      // Zero SCISSOR_TEST leak after render() completes!
+      assert.equal(
+        h.gl.enabledCaps.has(h.gl.SCISSOR_TEST),
+        false,
+        'SCISSOR_TEST must be disabled before render() returns'
+      );
+
+      // Switch rightMode to 'after' & move ratio to 0.70 -> right side draws clean After (uPassMode === 0)
+      h.gl.clearDrawCalls();
+      h.renderer.setSplitWipeRightMode('after');
+      h.renderer.setSplitWipeRatio(0.7);
+      assert.deepEqual(h.renderer.getSplitWipeState(), {
+        enabled: true,
+        ratio: 0.7,
+        rightMode: 'after',
+      });
+      const meshCallsAfter = h.gl.drawCalls.filter((c) => c.programKind === 'mesh');
+      const rightAfterCalls = meshCallsAfter.filter(
+        (c) => c.scissorTest && (c.scissorBox?.[0] ?? 0) > 0
+      );
+      assert.ok(rightAfterCalls.length >= 1, 'Expected right scissor pass for Clean After mesh');
+      assert.ok(
+        rightAfterCalls.every((c) => c.uniforms.uPassMode === 0),
+        'Right Clean After side must render with clean shading (uPassMode === 0)'
+      );
+      assert.equal(h.gl.enabledCaps.has(h.gl.SCISSOR_TEST), false);
+
+      // Ratio clamping stays strictly within [0.05, 0.95]
+      h.renderer.setSplitWipeRatio(-1);
+      assert.equal(h.renderer.getSplitWipeState().ratio, 0.05);
+      h.renderer.setSplitWipeRatio(2.5);
+      assert.equal(h.renderer.getSplitWipeState().ratio, 0.95);
+
+      // Disabling Split Wipe + clearDiffMode cleans up all GPU resources with zero VAO/VBO leak
+      h.renderer.setSplitWipeMode(false);
+      h.renderer.clearDiffMode();
+      h.renderer.dispose();
+      assert.equal(h.gl.liveVaos.size, 0, 'All VAOs (including split VAOs) must be deleted on dispose');
+      assert.equal(h.gl.liveBuffers.size, 0, 'All VBOs (including split VBOs) must be deleted on dispose');
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('Viewer2D Split Wipe synchronizes clipPath inset, pan/zoom transforms, unified viewBox, and XSS sanitization', () => {
+    const h = createViewer2dTestHarness();
+    try {
+      const unchanged = '<svg viewBox="0 0 10 10" width="10mm" height="10mm"><rect width="10" height="10"/></svg>';
+      const added = '<svg viewBox="10 0 10 10" width="10mm" height="10mm"><rect x="10" width="10" height="10"/></svg>';
+      const removed = '<svg viewBox="-5 0 5 10" width="5mm" height="10mm"><rect x="-5" width="5" height="10"/></svg>';
+      const before =
+        '<svg viewBox="-5 0 15 10" width="15mm" height="10mm"><script>alert(1)</script><rect x="-5" width="15" height="10" data-split-role="spoof"/></svg>';
+      const after = '<svg viewBox="0 0 20 10" width="20mm" height="10mm"><rect x="0" width="20" height="10"/></svg>';
+
+      h.viewer.setDiffSvgs(unchanged, added, removed, undefined, false, before, after);
+      assert.equal(h.viewer.getSplitWipeState().enabled, false);
+
+      const primaryPane = h.container.querySelector('.viewer2d-pane-primary');
+      const beforePane = h.container.querySelector('.viewer2d-pane-split-before');
+      const afterPane = h.container.querySelector('.viewer2d-pane-split-after');
+      assert.ok(primaryPane && beforePane && afterPane);
+      assert.equal(beforePane.style.display, 'none');
+      assert.equal(afterPane.style.display, 'none');
+
+      // Sanitizer stripped <script> and spoofed data-split-role on Before SVG
+      const beforeSvg = beforePane.querySelector('svg[data-split-role="before"]');
+      assert.ok(beforeSvg);
+      assert.equal(beforeSvg.querySelector('script'), null);
+      assert.equal(beforeSvg.getAttribute('viewBox'), '-5 0 25 10');
+
+      // Enable Split Wipe at 0.35 in 'csg' right mode
+      h.viewer.setSplitWipeMode(true, 0.35, 'csg');
+      assert.equal(beforePane.style.display, 'flex');
+      assert.equal(beforePane.style.clipPath, 'inset(0 65.00% 0 0)');
+      assert.equal(primaryPane.style.display, 'flex');
+      assert.equal(primaryPane.style.clipPath, 'inset(0 0 0 35.00%)');
+      assert.equal(afterPane.style.display, 'none');
+
+      // Switch right mode to 'after' and nudge ratio to 0.60
+      h.viewer.setSplitWipeRightMode('after');
+      h.viewer.setSplitWipeRatio(0.6);
+      assert.equal(beforePane.style.clipPath, 'inset(0 40.00% 0 0)');
+      assert.equal(primaryPane.style.display, 'none');
+      assert.equal(afterPane.style.display, 'flex');
+      assert.equal(afterPane.style.clipPath, 'inset(0 0 0 60.00%)');
+
+      // Pan & zoom stays synchronized across primary, before, and after stages
+      h.container.dispatch('pointerdown', { clientX: 50, clientY: 50, pointerId: 1 });
+      h.container.dispatch('pointermove', { clientX: 80, clientY: 70, pointerId: 1 });
+      h.container.dispatch('pointerup', { clientX: 80, clientY: 70, pointerId: 1 });
+      const primaryStage = h.container.querySelector('.viewer2d-stage');
+      const beforeStage = h.container.querySelector('.viewer2d-stage-before');
+      const afterStage = h.container.querySelector('.viewer2d-stage-after');
+      assert.ok(primaryStage && beforeStage && afterStage);
+      assert.equal(beforeStage.style.transform, primaryStage.style.transform);
+      assert.equal(afterStage.style.transform, primaryStage.style.transform);
+      assert.ok(primaryStage.style.transform.includes('translate(30px, 20px)'));
+
+      // Disable Split Wipe cleanly restores unclipped primary pane
+      h.viewer.setSplitWipeMode(false);
+      assert.equal(primaryPane.style.display, 'flex');
+      assert.equal(primaryPane.style.clipPath, '');
+      assert.equal(beforePane.style.display, 'none');
+      assert.equal(afterPane.style.display, 'none');
+    } finally {
+      h.cleanup();
+    }
+  });
 });
+
 

@@ -2799,14 +2799,19 @@ export function inspectViewerHtml(html: string): ViewerHtmlInspection {
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
     .replace(/<!--[\s\S]*?-->/g, '');
 
-  const timelineCss = extractScopedCss(styleBlock, /#timeline-bar|\btimeline[\w-]*/i);
+  const timelineCss = extractScopedCss(
+    styleBlock,
+    /#history-drawer|\bhistory[\w-]*|\btimeline[\w-]*|\bvslider[\w-]*|\bsplit[\w-]*/i,
+  );
   const timelineTickCss = extractScopedCss(
     styleBlock,
     /\btimeline[\w-]*(?:tick|item|node|step)(?![A-Za-z0-9_-])/i,
   );
   const timelineMarkup = [
-    extractElementMarkupById(markupHtml, 'timeline-bar'),
+    extractElementMarkupById(markupHtml, 'history-drawer'),
     extractElementMarkupById(markupHtml, 'hud-diff'),
+    extractElementMarkupById(markupHtml, 'diff-mode-bar'),
+    extractElementMarkupById(markupHtml, 'split-curtain'),
   ]
     .filter(Boolean)
     .join('\n');

@@ -656,27 +656,31 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (14 Tests)', () => {
     assert.equal(v.hasInnerCspMeta, false);
     assert.equal(v.hasLicenseHeader, true);
 
-    // Docked scrollable #timeline-bar (DOM markup + strictly scoped timeline CSS)
+    // Docked right-side scrollable #history-drawer inside #workspace + solid range bar + Split Wipe
+    const workspaceIdx = v.getElementIndex('workspace');
+    const historyIdx = v.getElementIndex('history-drawer');
     const mainEnd = v.markupHtml.indexOf('</main>');
-    const tlIdx = v.getElementIndex('timeline-bar');
     const consoleIdx = v.getElementIndex('console-drawer');
     assert.ok(
-      mainEnd > 0 && tlIdx > mainEnd && consoleIdx > tlIdx,
-      `#timeline-bar (${tlIdx}) must be docked strictly between </main> (${mainEnd}) and #console-drawer (${consoleIdx})`,
+      workspaceIdx >= 0 && historyIdx > workspaceIdx && mainEnd > historyIdx && consoleIdx > mainEnd,
+      `#history-drawer (${historyIdx}) must be docked inside #workspace (${workspaceIdx}..${mainEnd}) ahead of #console-drawer (${consoleIdx})`,
     );
-    assert.match(v.timelineCss, /overflow-x\s*:\s*(?:auto|scroll)\b/);
+    assert.match(v.timelineCss, /overflow-y\s*:\s*(?:auto|scroll)\b/);
     const tickCssTarget = v.timelineTickCss.length > 0 ? v.timelineTickCss : v.timelineCss;
     assert.match(
       tickCssTarget,
-      /(?<![A-Za-z0-9_-])(?:min-width|width|flex-basis)\s*:\s*(?:3[89]|[4-9]\d|\d{3,})(?:\.\d+)?px|(?<![A-Za-z0-9_-])flex\s*:\s*\d+(?:\.\d+)?\s+0\s+(?:3[89]|[4-9]\d|\d{3,})(?:\.\d+)?px/,
-      'timeline CSS must enforce ergonomic tick width >= 38px so 50 ticks do not cram',
+      /(?<![A-Za-z0-9_-])min-height\s*:\s*(?:4[4-9]|[5-9]\d|\d{3,})(?:\.\d+)?px/,
+      'History drawer cards must enforce ergonomic min-height >= 44px',
     );
+    const rangeBarMatch = v.styleBlock.match(/#timeline-range-bar[^{]*\{([^}]*)\}/);
+    assert.ok(rangeBarMatch && !/linear-gradient/i.test(rangeBarMatch[1]));
 
-    // X-Ray + Diff + Edges + 3-channel + 2D + Camera + Historical Customizer + Smart Follow + Pins
+    // X-Ray + Diff + Split Wipe + Edges + 3-channel + 2D + Camera + Historical Customizer + Smart Follow + Pins
     assert.doesNotMatch(v.strippedScriptBlock, /uXRayMode\s*!=\s*0\s*&&\s*uPassMode\s*==\s*0/);
     assert.doesNotMatch(v.strippedScriptBlock, /uPassMode\s*==\s*0\s*&&\s*uXRayMode\s*!=\s*0/);
     assert.match(v.strippedScriptBlock, /depthMask\(\s*(?:false|!1)\s*\)/);
     assert.ok(v.strippedScriptBlock.includes('POLYGON_OFFSET_FILL'));
+    assert.ok(v.strippedScriptBlock.includes('SCISSOR_TEST'));
     const xrayBody = requireDefined(
       extractBalancedMethodBody(v.scriptBlock, 'isXRayActive'),
       'viewer.html must preserve Renderer3D.isXRayActive() method',
@@ -702,6 +706,7 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (14 Tests)', () => {
     for (const token of [
       'setThreeWayDiffMeshes',
       'setDiffLayerVisibility',
+      'setSplitWipeMode',
       'setDiffSvgs',
       'reframePreservingOrientation',
       'diffRole',

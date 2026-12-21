@@ -121,6 +121,10 @@ export interface TimelineMetadata {
   standaloneEntries?: StandaloneTimelineEntry[];
 }
 
+export type DiffViewStyle = 'csg' | 'split';
+
+export type SplitWipeRightMode = 'csg' | 'after';
+
 export type RenderScadAction =
   | 'render'
   | 'cancel'

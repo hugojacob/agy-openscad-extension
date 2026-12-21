@@ -730,3 +730,205 @@ export function selectStandaloneTimelineEntries<T extends { id: string }>(
     .sort((a, b) => a - b)
     .map((idx) => entries[idx]);
 }
+
+export interface VerticalCompareIndices {
+  /** Target / newer iteration index in descending display list (strictly < fromDescIdx) */
+  toDescIdx: number;
+  /** Base / older iteration index in descending display list (strictly > toDescIdx) */
+  fromDescIdx: number;
+}
+
+/**
+ * Returns timeline iterations in newest-first vertical drawer display order:
+ * latest iteration (`vN`) at index `0`, descending down to `v1` and optional `git_head` at the bottom.
+ */
+export function toDisplayDescendingIterations(
+  iterations: readonly IterationSummary[]
+): IterationSummary[] {
+  return [...iterations].reverse();
+}
+
+/**
+ * Counts how many iterations in the timeline are diffable (`status === 'ok'`).
+ */
+export function countDiffableIterations(iterations: readonly IterationSummary[]): number {
+  let count = 0;
+  for (const it of iterations) {
+    if (isDiffableIteration(it)) {
+      count++;
+    }
+  }
+  return count;
+}
+
+/**
+ * Finds the next diffable (`status === 'ok'`) index in a descending display list
+ * stepping by `dir` (`+1` = older / downward, `-1` = newer / upward).
+ */
+export function findNextDiffableDescIndex(
+  descIterations: readonly IterationSummary[],
+  startDescIdx: number,
+  dir: 1 | -1
+): number {
+  for (let i = startDescIdx + dir; i >= 0 && i < descIterations.length; i += dir) {
+    if (isDiffableIteration(descIterations[i])) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Resolves a valid, strictly separated Compare pair (`toDescIdx < fromDescIdx`,
+ * meaning Target `B` is strictly newer than Base `A`) anchored on `anchorDescIdx`.
+ * Returns `null` when fewer than 2 diffable iterations exist.
+ */
+export function findDistinctComparePairForAnchor(
+  descIterations: readonly IterationSummary[],
+  anchorDescIdx: number
+): VerticalCompareIndices | null {
+  let anchor = anchorDescIdx;
+  if (anchor < 0 || anchor >= descIterations.length || !isDiffableIteration(descIterations[anchor])) {
+    anchor = descIterations.findIndex((it) => isDiffableIteration(it));
+    if (anchor < 0) {
+      return null;
+    }
+  }
+
+  const older = findNextDiffableDescIndex(descIterations, anchor, 1);
+  if (older !== -1) {
+    return { toDescIdx: anchor, fromDescIdx: older };
+  }
+
+  const newer = findNextDiffableDescIndex(descIterations, anchor, -1);
+  if (newer !== -1) {
+    return { toDescIdx: newer, fromDescIdx: anchor };
+  }
+
+  return null;
+}
+
+/**
+ * Enforces the strict non-overlap invariant for the vertical dual-thumb Compare slider:
+ * `B` (`toDescIdx`) must stay strictly above `A` (`fromDescIdx`), so `toDescIdx < fromDescIdx`
+ * and both endpoints must be diffable (`status === 'ok'`).
+ *
+ * Returns the clamped index for the dragged handle (`candidateDescIdx`), or `-1` if no
+ * legal distinct position exists.
+ */
+export function clampVerticalCompareDragIndex(
+  descIterations: readonly IterationSummary[],
+  candidateDescIdx: number,
+  currentToDescIdx: number,
+  currentFromDescIdx: number,
+  which: 'to' | 'from'
+): number {
+  if (candidateDescIdx < 0 || candidateDescIdx >= descIterations.length) {
+    return -1;
+  }
+
+  if (which === 'to') {
+    // Target (B) must stay strictly above Base (A): idx < currentFromDescIdx
+    if (candidateDescIdx < currentFromDescIdx && isDiffableIteration(descIterations[candidateDescIdx])) {
+      return candidateDescIdx;
+    }
+    // Clamp to the nearest diffable index strictly above currentFromDescIdx
+    let best = -1;
+    let bestDist = Infinity;
+    for (let i = 0; i < currentFromDescIdx && i < descIterations.length; i++) {
+      if (!isDiffableIteration(descIterations[i])) continue;
+      const dist = Math.abs(i - candidateDescIdx);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = i;
+      }
+    }
+    return best;
+  }
+
+  // Base (A) must stay strictly below Target (B): idx > currentToDescIdx
+  if (candidateDescIdx > currentToDescIdx && isDiffableIteration(descIterations[candidateDescIdx])) {
+    return candidateDescIdx;
+  }
+  let best = -1;
+  let bestDist = Infinity;
+  for (let i = Math.max(0, currentToDescIdx + 1); i < descIterations.length; i++) {
+    if (!isDiffableIteration(descIterations[i])) continue;
+    const dist = Math.abs(i - candidateDescIdx);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = i;
+    }
+  }
+  return best;
+}
+
+/**
+ * Formats an iteration timestamp into a concise relative string for History drawer cards.
+ */
+export function formatRelativeTimestamp(timestampMs: number, nowMs = Date.now()): string {
+  if (!Number.isFinite(timestampMs) || timestampMs <= 0) {
+    return '';
+  }
+  const diffSec = Math.max(0, Math.floor((nowMs - timestampMs) / 1000));
+  if (diffSec < 45) return 'Just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  return `${diffDay}d ago`;
+}
+
+/**
+ * Formats a concise human-readable trigger badge for History drawer cards.
+ */
+export function formatIterationTriggerBadge(trigger: IterationSummary['trigger']): string {
+  switch (trigger) {
+    case 'llm':
+      return 'LLM';
+    case 'manual':
+      return 'Manual';
+    case 'customizer_save':
+      return 'Saved';
+    case 'git_head':
+      return 'Git';
+    default:
+      return 'Render';
+  }
+}
+
+/**
+ * Formats a concise geometry/triangle delta string comparing an iteration against the
+ * previous diffable iteration in the timeline.
+ */
+export function formatIterationCardDelta(
+  current: IterationSummary,
+  previousDiffable?: IterationSummary
+): string {
+  if (current.status === 'error') {
+    return 'Failed';
+  }
+  if (current.mode === '2d') {
+    return '2D SVG';
+  }
+  const curTris = current.triangleCount;
+  if (typeof curTris !== 'number' || !Number.isFinite(curTris)) {
+    return '3D';
+  }
+  const prevTris = previousDiffable?.triangleCount;
+  if (
+    previousDiffable &&
+    previousDiffable.mode === '3d' &&
+    typeof prevTris === 'number' &&
+    Number.isFinite(prevTris)
+  ) {
+    const delta = curTris - prevTris;
+    if (delta === 0) {
+      return `${curTris.toLocaleString()} tris`;
+    }
+    return `${delta > 0 ? '+' : ''}${delta.toLocaleString()} tris`;
+  }
+  return `${curTris.toLocaleString()} tris`;
+}
+

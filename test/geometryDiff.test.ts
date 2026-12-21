@@ -9,6 +9,7 @@ import {
   computeDiffStats,
   computeMeshVolumeMm3,
   computeThreeWayDiffStats,
+  computeTriangleSetMeshDiff,
   DIFF_ADDED_COLOR,
   DIFF_CURRENT_COLOR,
   DIFF_HEAD_COLOR,
@@ -16,6 +17,7 @@ import {
   DIFF_UNCHANGED_COLOR,
   formatDiffHudStats,
   formatSignedDelta,
+  formatSurfaceDiffHudStats,
   formatThreeWayDiffHudStats,
   isValidGitRef,
   tintMesh,
@@ -529,4 +531,92 @@ test('regression I2-C2-D1/D2/D3: handles -0 deltas, decimals > 100 clamping, neg
   );
 });
 
+test('computeTriangleSetMeshDiff partitions unchanged, added, and removed triangles with cyclic invariance and winding sensitivity', () => {
+  // 1. Identical meshes -> 100% unchanged, 0 added, 0 removed (0-copy unchanged fast-path)
+  const boxA = parseOffMesh(makeBoxOff(0, 0, 0, 10, 10, 10));
+  const boxACopy = parseOffMesh(makeBoxOff(0, 0, 0, 10, 10, 10));
+  const ident = computeTriangleSetMeshDiff(boxA, boxACopy);
+  assert.ok(ident);
+  assert.equal(ident.unchangedTriangles, 12);
+  assert.equal(ident.addedTriangles, 0);
+  assert.equal(ident.removedTriangles, 0);
+  assert.equal(ident.unchangedMesh, boxACopy);
+  assert.equal(ident.addedMesh, null);
+  assert.equal(ident.removedMesh, null);
 
+  // 2. Local protuberance edit (shared base box + raised center boss):
+  //    base box's 12 triangles remain unchanged; ONLY the boss triangles appear as added/removed!
+  const combineMeshes = (a: ParsedMesh, b: ParsedMesh): ParsedMesh => {
+    const positions = new Float32Array(a.positions.length + b.positions.length);
+    positions.set(a.positions, 0);
+    positions.set(b.positions, a.positions.length);
+    const normals = new Float32Array(a.normals.length + b.normals.length);
+    normals.set(a.normals, 0);
+    normals.set(b.normals, a.normals.length);
+    const colors = new Float32Array(a.colors.length + b.colors.length);
+    colors.set(a.colors, 0);
+    colors.set(b.colors, a.colors.length);
+    return {
+      positions,
+      normals,
+      colors,
+      edgePositions: new Float32Array(0),
+      triangleCount: a.triangleCount + b.triangleCount,
+      vertexCount: a.vertexCount + b.vertexCount,
+      bounds: computeCombinedBounds(a.bounds, b.bounds),
+    };
+  };
+  const baseShell = parseOffMesh(makeBoxOff(-50, -50, 0, 100, 100, 2));
+  const bossV2 = parseOffMesh(makeBoxOff(-5, -5, 2, 10, 10, 10));
+  const bossV3 = parseOffMesh(makeBoxOff(-5, -5, 2, 10, 10, 15));
+  const modelV2 = combineMeshes(baseShell, bossV2);
+  const modelV3 = combineMeshes(baseShell, bossV3);
+
+  const localDiff = computeTriangleSetMeshDiff(modelV2, modelV3);
+  assert.ok(localDiff);
+  // 12 triangles of baseShell + 2 bottom triangles of boss at z=2 are identical = 14 unchanged!
+  assert.equal(localDiff.unchangedTriangles, 14);
+  assert.equal(localDiff.addedTriangles, 10);
+  assert.equal(localDiff.removedTriangles, 10);
+  assert.ok(localDiff.unchangedMesh && localDiff.unchangedMesh.triangleCount === 14);
+  assert.ok(localDiff.addedMesh && localDiff.addedMesh.triangleCount === 10);
+  assert.ok(localDiff.removedMesh && localDiff.removedMesh.triangleCount === 10);
+  assert.ok(localDiff.unchangedMesh.edgePositions.length > 0);
+  assert.ok(localDiff.addedMesh.bounds.max[2] >= 16.99);
+  assert.ok(localDiff.removedMesh.bounds.max[2] <= 12.01);
+
+  // 3. Cyclic vertex rotation (v0,v1,v2) vs (v1,v2,v0) matches as unchanged,
+  //    while reversed winding (v0,v2,v1) is detected as changed (added + removed)
+  const triBase = makeRawMesh(new Float32Array([0, 0, 0, 10, 0, 0, 0, 10, 0]));
+  const triRotated = makeRawMesh(new Float32Array([10, 0, 0, 0, 10, 0, 0, 0, 0]));
+  const triFlipped = makeRawMesh(new Float32Array([0, 0, 0, 0, 10, 0, 10, 0, 0]));
+
+  const rotDiff = computeTriangleSetMeshDiff(triBase, triRotated);
+  assert.ok(rotDiff);
+  assert.equal(rotDiff.unchangedTriangles, 1);
+  assert.equal(rotDiff.addedTriangles, 0);
+  assert.equal(rotDiff.removedTriangles, 0);
+
+  const flipDiff = computeTriangleSetMeshDiff(triBase, triFlipped);
+  assert.ok(flipDiff);
+  assert.equal(flipDiff.unchangedTriangles, 0);
+  assert.equal(flipDiff.addedTriangles, 1);
+  assert.equal(flipDiff.removedTriangles, 1);
+
+  // 4. Guards: maxTotalTriangles cap & non-finite NaN coordinate return null cleanly
+  assert.equal(computeTriangleSetMeshDiff(modelV2, modelV3, { maxTotalTriangles: 10 }), null);
+  const nanMesh = makeRawMesh(new Float32Array([Number.NaN, 0, 0, 1, 0, 0, 0, 1, 0]));
+  assert.equal(computeTriangleSetMeshDiff(triBase, nanMesh), null);
+
+  // 5. formatSurfaceDiffHudStats formats fallback reason and channel triangle counts cleanly
+  const overlayStats = computeThreeWayDiffStats({
+    currentMesh: modelV3,
+    headMesh: modelV2,
+    computationMode: 'overlay',
+    fallbackReason: 'csg_failed',
+  });
+  const surfHud = formatSurfaceDiffHudStats(overlayStats, localDiff, 'overlay', 'v2→v3');
+  assert.equal(surfHud, 'Diff v2→v3 (Surface diff fallback: csg-failed) · +10 / -10 / =14 tris');
+  const surfBefore = formatSurfaceDiffHudStats(overlayStats, localDiff, 'head', 'v2→v3');
+  assert.ok(surfBefore.startsWith('Before (v2→v3)'));
+});

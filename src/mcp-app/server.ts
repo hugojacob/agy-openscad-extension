@@ -59,8 +59,10 @@ import { saveSnapshotPng } from './snapshotStore.ts';
 import {
   WasmWorkerPool,
   computeDepsSha256,
+  computeThreeWay3mfMeshDiff,
   computeThreeWayMeshDiff,
   computeTwoWaySvgDiff,
+  ensureValidProcessCwd,
   resolveWorkerScriptPath,
   type CustomizerOverrideValue,
   type WasmRenderResponse,
@@ -1461,11 +1463,19 @@ function readFileAtGitRefNode(
   }
 }
 
+interface ServerDiffScadSource {
+  files: WorkspaceFilePayload[];
+  entryFile: string;
+  overrides?: Record<string, CustomizerOverrideValue>;
+}
+
 async function serverExecuteDiffComputation(params: {
   mode: '3d' | '2d';
   requestedMode: DiffComputationMode;
   beforeText: string;
   afterText: string;
+  beforeScad?: ServerDiffScadSource;
+  afterScad?: ServerDiffScadSource;
   backend: RenderBackend;
   timeoutMs?: number;
   supersedeKey?: string;
@@ -1509,8 +1519,9 @@ async function serverExecuteDiffComputation(params: {
       };
     }
 
-    const csgRes = await computeThreeWayMeshDiff(
-      getWasmPool(),
+    const pool = getWasmPool();
+    let csgRes = await computeThreeWayMeshDiff(
+      pool,
       params.beforeText,
       params.afterText,
       {
@@ -1534,6 +1545,97 @@ async function serverExecuteDiffComputation(params: {
         logs: csgRes.logs,
         csgCacheHit: false,
       };
+    }
+
+    // Precision rescue: OpenSCAD's ASCII .off export truncates vertices to 6 significant digits,
+    // which can occasionally collapse tiny fillet/chamfer slivers on re-import. When .off CSG fails
+    // with csg_failed / csg_parse_failed (and both .scad bundles are available), retry once using
+    // 16-digit double-precision 3MF intermediates.
+    if (
+      csgRes.ok &&
+      csgRes.computationMode === 'overlay' &&
+      (csgRes.fallbackReason === 'csg_failed' || csgRes.fallbackReason === 'csg_parse_failed') &&
+      !csgRes.timedOut &&
+      params.beforeScad &&
+      params.afterScad &&
+      params.beforeScad.files.length > 0 &&
+      params.afterScad.files.length > 0
+    ) {
+      const retryGroupId = pool.createSupersedeGroupId();
+      if (params.supersedeKey) {
+        pool.supersede(params.supersedeKey, retryGroupId);
+      }
+      const renderHighPrecision3mf = (src: ServerDiffScadSource) =>
+        runOpenScad({
+          files: src.files,
+          entryFile: src.entryFile,
+          backend: params.backend,
+          args: [
+            ...serverBuildDefineArgs(params.backend, src.overrides ?? {}),
+            '-O',
+            'export-3mf/decimal-precision=16',
+          ],
+          overrides: src.overrides,
+          outputs: [{ path: '/out/model.3mf', exportFormat: '3mf' }],
+          timeoutMs: params.timeoutMs,
+          supersedeKey: params.supersedeKey,
+          supersedeGroupId: retryGroupId,
+          requestKey: params.requestKey,
+          rpcRequestId: params.rpcRequestId,
+        });
+
+      const [before3mf, after3mf] = await Promise.all([
+        renderHighPrecision3mf(params.beforeScad),
+        renderHighPrecision3mf(params.afterScad),
+      ]);
+
+      if (before3mf.cancelled || before3mf.superseded || after3mf.cancelled || after3mf.superseded) {
+        const superseded = Boolean(before3mf.superseded || after3mf.superseded);
+        return {
+          ok: false,
+          cancelled: true,
+          superseded,
+          error: superseded ? 'Diff superseded by a newer request.' : 'OpenSCAD diff cancelled.',
+          computationMode: 'overlay',
+          currentMesh,
+          headMesh,
+          logs: [...before3mf.logs, ...after3mf.logs],
+          csgCacheHit: false,
+        };
+      }
+
+      if (before3mf.ok && before3mf.data && after3mf.ok && after3mf.data) {
+        const retryRes = await computeThreeWay3mfMeshDiff(
+          pool,
+          Buffer.from(before3mf.data).toString('base64'),
+          Buffer.from(after3mf.data).toString('base64'),
+          headMesh,
+          currentMesh,
+          {
+            backend: params.backend,
+            timeoutMs: params.timeoutMs,
+            supersedeKey: params.supersedeKey,
+            requestKey: params.requestKey,
+            rpcRequestId: params.rpcRequestId,
+          }
+        );
+        if (retryRes.cancelled || retryRes.superseded) {
+          return {
+            ok: false,
+            cancelled: true,
+            superseded: Boolean(retryRes.superseded),
+            error: retryRes.error || 'OpenSCAD diff cancelled.',
+            computationMode: 'overlay',
+            currentMesh,
+            headMesh,
+            logs: retryRes.logs,
+            csgCacheHit: false,
+          };
+        }
+        if (retryRes.ok && retryRes.computationMode === 'csg3') {
+          csgRes = retryRes;
+        }
+      }
     }
 
     if (!csgRes.ok) {
@@ -1860,6 +1962,8 @@ async function evaluateScadDiff(params: {
       requestedMode,
       beforeText: headText,
       afterText: currentText,
+      beforeScad: { files: headFiles, entryFile, overrides },
+      afterScad: { files: currentFiles, entryFile, overrides },
       backend,
       timeoutMs: params.timeoutMs,
       supersedeKey: params.supersedeKey,
@@ -2087,6 +2191,8 @@ interface ResolvedDiffOperand {
   errorSummary?: string;
   depsSha256: string;
   dataText?: string;
+  files?: WorkspaceFilePayload[];
+  entryFile?: string;
   hasCachedMesh: boolean;
   cacheHit: boolean;
   persisted: boolean;
@@ -2196,6 +2302,8 @@ async function serverLoadIterationOperand(params: {
       logs: rendered.result.logs,
       depsSha256: rendered.result.depsSha256,
       dataText,
+      files: headFiles,
+      entryFile,
       hasCachedMesh: false,
       cacheHit: rendered.result.cacheHit,
       persisted: false,
@@ -2248,6 +2356,8 @@ async function serverLoadIterationOperand(params: {
       logs: loaded.logs,
       depsSha256: loaded.summary.depsSha256,
       dataText: loaded.dataText,
+      files: loaded.files,
+      entryFile: loaded.entryFile,
       hasCachedMesh: true,
       cacheHit: true,
       persisted: true,
@@ -2331,6 +2441,8 @@ async function serverLoadIterationOperand(params: {
     logs: rendered.result.logs,
     depsSha256: loaded.summary.depsSha256,
     dataText,
+    files: loaded.files,
+    entryFile: loaded.entryFile,
     hasCachedMesh: true,
     cacheHit: rendered.result.cacheHit,
     persisted: true,
@@ -2770,10 +2882,23 @@ async function handleRenderScadAction(
         isInline = info ? info.isInline : !absEntry;
         displayName = rawDisplayName?.trim() || info?.displayName || 'model.scad';
       } else {
-        const identity = computeModelKey({ displayName: rawDisplayName });
-        modelKey = identity.modelKey;
-        isInline = true;
-        displayName = identity.displayName;
+        const matched = rawDisplayName
+          ? getIterationStore().findModelByDisplayName(
+              rawDisplayName,
+              typeof args.code === 'string' ? args.code : undefined
+            )
+          : null;
+        if (matched) {
+          modelKey = matched.modelKey;
+          isInline = matched.isInline;
+          displayName = matched.displayName || rawDisplayName?.trim() || 'model.scad';
+          absEntry = serverResolveAuthorizedFileForModel(modelKey);
+        } else {
+          const identity = computeModelKey({ displayName: rawDisplayName });
+          modelKey = identity.modelKey;
+          isInline = true;
+          displayName = identity.displayName;
+        }
       }
 
       const timeline = serverBuildTimelineMetadata({
@@ -3077,6 +3202,24 @@ async function handleRenderScadAction(
         requestedMode,
         beforeText: fromOp.dataText,
         afterText: toOp.dataText,
+        ...(fromOp.files && fromOp.entryFile
+          ? {
+              beforeScad: {
+                files: fromOp.files,
+                entryFile: fromOp.entryFile,
+                overrides: fromOp.overrides,
+              },
+            }
+          : {}),
+        ...(toOp.files && toOp.entryFile
+          ? {
+              afterScad: {
+                files: toOp.files,
+                entryFile: toOp.entryFile,
+                overrides: toOp.overrides,
+              },
+            }
+          : {}),
         backend,
         timeoutMs,
         supersedeKey,
@@ -3822,6 +3965,8 @@ function shutdownAndExit(code: number): void {
   const cleanup = wasmPool ? wasmPool.dispose() : Promise.resolve();
   void cleanup.finally(() => process.exit(code));
 }
+
+ensureValidProcessCwd();
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on('line', (line) => {
