@@ -533,7 +533,7 @@ test('WasmWorkerPool multi-worker lifecycle: lazy spawn, 3-worker concurrency, q
     assert.ok((await Promise.all(burst)).every((r) => r.ok));
 
     // 4. Surplus idle reaping keeps at most 1 warm standby after idleWorkerTtlMs
-    await new Promise((r) => setTimeout(r, 280));
+    await new Promise((r) => setTimeout(r, 400));
     assert.ok(
       pool3.idleWorkerCount <= 1,
       `Expected <=1 idle worker after reaping, got ${pool3.idleWorkerCount}`

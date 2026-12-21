@@ -82,12 +82,19 @@ test('antigravity-plugin manifest, mcp_config, logo, and skill conform to Antigr
 });
 
 test('build-plugin builds valid mcp-server.mjs, run-mcp-server.sh, and viewer.html under 10 MiB and passes MCP handshake', async () => {
-  execFileSync('node', [join(ROOT, 'scripts/build-plugin.mjs')], { cwd: ROOT, stdio: 'pipe' });
-
   const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
   const workerPath = join(PLUGIN_DIR, 'scripts/wasm-worker.mjs');
   const launcherPath = join(PLUGIN_DIR, 'scripts/run-mcp-server.sh');
   const viewerPath = join(PLUGIN_DIR, 'scripts/viewer.html');
+  if (
+    !existsSync(serverPath) ||
+    !existsSync(workerPath) ||
+    !existsSync(launcherPath) ||
+    !existsSync(viewerPath)
+  ) {
+    execFileSync('node', [join(ROOT, 'scripts/build-plugin.mjs')], { cwd: ROOT, stdio: 'pipe' });
+  }
+
   assert.ok(existsSync(serverPath));
   assert.ok(existsSync(workerPath));
   assert.ok(existsSync(launcherPath));

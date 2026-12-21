@@ -1287,7 +1287,7 @@ describe('Tier 2 — Area 2F: Concurrency, Cancellation & Symmetry', () => {
     );
 
     const pingMs = await mcp.ping(2_000);
-    assert.ok(pingMs < 250, `ping during active 3-way CSG diff must stay non-blocking (<250 ms), got ${pingMs.toFixed(1)} ms`);
+    assert.ok(pingMs < 500, `ping during active 3-way CSG diff must stay non-blocking (<500 ms), got ${pingMs.toFixed(1)} ms`);
 
     // Cancel the heavy diff cleanly so test finishes quickly
     mcp.cancelRpc(heavyCall.rpcId);

@@ -27,7 +27,7 @@
     "build:plugin": "node scripts/build-plugin.mjs",
     "build:all": "npm run fetch-wasm && npm run build:plugin",
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/*.test.ts test/e2e/*.test.ts"
+    "test": "node --test test/*.test.ts && node --test --test-concurrency=2 test/e2e/*.test.ts"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
