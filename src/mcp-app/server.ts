@@ -62,6 +62,7 @@ import {
   computeThreeWay3mfMeshDiff,
   computeThreeWayMeshDiff,
   computeTwoWaySvgDiff,
+  ensureValidProcessCwd,
   resolveWorkerScriptPath,
   type CustomizerOverrideValue,
   type WasmRenderResponse,
@@ -3964,6 +3965,8 @@ function shutdownAndExit(code: number): void {
   const cleanup = wasmPool ? wasmPool.dispose() : Promise.resolve();
   void cleanup.finally(() => process.exit(code));
 }
+
+ensureValidProcessCwd();
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on('line', (line) => {

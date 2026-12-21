@@ -3,7 +3,8 @@
 // Licensed under the MIT License. See LICENSE for details.
 
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { computeThreeWayDiffStats, type ThreeWayDiffStats } from '../shared/geometryDiff.ts';
@@ -300,6 +301,42 @@ export function resolveMaxWorkers(env: NodeJS.ProcessEnv = process.env): number 
     return DEFAULT_MAX_WORKERS;
   }
   return Math.min(MAX_ALLOWED_WORKERS, Math.max(MIN_ALLOWED_WORKERS, parsed));
+}
+
+/**
+ * Ensures `process.cwd()` points to an existing, un-replaced directory.
+ * If the host's working directory was deleted or atomically replaced (e.g. during plugin
+ * reinstall or temp workspace cleanup), switches `process.chdir()` to a durable fallback
+ * (`$HOME`, `os.tmpdir()`, or `/`) so `node:worker_threads` and `path.resolve()` never
+ * crash with `ENOENT: ... uv_cwd`.
+ */
+export function ensureValidProcessCwd(preferredDirs: readonly string[] = []): string | undefined {
+  try {
+    const current = process.cwd();
+    if (current && existsSync(current)) {
+      const dotStat = statSync('.');
+      const pathStat = statSync(current);
+      if (dotStat.dev === pathStat.dev && dotStat.ino === pathStat.ino) {
+        return current;
+      }
+    }
+  } catch {
+    // Working directory was removed/unlinked (ENOENT uv_cwd)
+  }
+
+  const candidates = [...preferredDirs, homedir(), tmpdir(), '/'];
+  for (const dir of candidates) {
+    if (!dir) continue;
+    try {
+      if (existsSync(dir)) {
+        process.chdir(dir);
+        return dir;
+      }
+    } catch {
+      // Try next durable fallback directory
+    }
+  }
+  return undefined;
 }
 
 export function hasNonManifoldLog(rawOutput: readonly string[]): boolean {
@@ -806,6 +843,9 @@ export class WasmWorkerPool {
     if (!this.compiledModule) {
       throw new Error('Cannot spawn WASM worker before module compilation.');
     }
+    // Heal deleted/replaced process working directory before spawning a new worker thread,
+    // otherwise Node's worker_threads ESM loader throws ENOENT (uv_cwd) during startup.
+    ensureValidProcessCwd();
     const initData: WasmWorkerInitData = {
       compiledWasmModule: this.compiledModule,
       jsPath: this.jsPath,
@@ -939,6 +979,7 @@ export class WasmWorkerPool {
   }
 
   private startJob(job: PendingJob): void {
+    ensureValidProcessCwd();
     let worker: Worker;
     try {
       worker = this.takeWorker();

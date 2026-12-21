@@ -656,4 +656,3 @@ export function formatSurfaceDiffHudStats(
   const channels = `+${formatDiffTriCount(surface.addedTriangles)} / -${formatDiffTriCount(surface.removedTriangles)} / =${formatDiffTriCount(surface.unchangedTriangles)} tris`;
   return `${prefix} · ${channels}`;
 }
-

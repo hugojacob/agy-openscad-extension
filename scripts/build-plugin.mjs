@@ -231,6 +231,10 @@ if [ -z "$NODE_BIN" ]; then
   exit 127
 fi
 
+if ! pwd -P >/dev/null 2>&1 || ! cd . 2>/dev/null; then
+  cd "\${HOME:-/}" 2>/dev/null || cd /tmp 2>/dev/null || cd /
+fi
+
 exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
 `;
   writeFileSync(join(SCRIPTS_DIR, 'run-mcp-server.sh'), launcherSh);

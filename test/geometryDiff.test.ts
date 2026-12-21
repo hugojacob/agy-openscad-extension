@@ -620,6 +620,3 @@ test('computeTriangleSetMeshDiff partitions unchanged, added, and removed triang
   const surfBefore = formatSurfaceDiffHudStats(overlayStats, localDiff, 'head', 'v2→v3');
   assert.ok(surfBefore.startsWith('Before (v2→v3)'));
 });
-
-
-

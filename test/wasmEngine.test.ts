@@ -4,7 +4,8 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import {
@@ -21,6 +22,7 @@ import {
   computeThreeWayMeshDiff,
   computeTwoWaySvgDiff,
   computeUnionSvgViewBox,
+  ensureValidProcessCwd,
   hasFatalCsgErrorLog,
   hasNonManifoldLog,
   isEmpty2dBooleanLog,
@@ -1088,4 +1090,89 @@ test('computeThreeWayMeshDiff succeeds on self-repaired polyhedra, purely additi
   }
 });
 
+test('WasmWorkerPool and ensureValidProcessCwd recover automatically when process.cwd() is deleted or replaced (no ENOENT uv_cwd worker crash)', async (t) => {
+  const wasmDir = join(PLUGIN_DIR, 'wasm');
+  if (!existsSync(join(wasmDir, 'openscad.js')) || !existsSync(join(wasmDir, 'openscad.wasm'))) {
+    t.skip('Skipping live dead-cwd worker test because antigravity-plugin/wasm/ is not populated');
+    return;
+  }
 
+  const workerScriptPath = join(PLUGIN_DIR, 'scripts', 'wasm-worker.mjs');
+  if (!existsSync(workerScriptPath)) {
+    execFileSync('node', [join(ROOT, 'scripts/build-plugin.mjs')], { cwd: ROOT, stdio: 'pipe' });
+  }
+
+  const origCwd = process.cwd();
+  const pool = new WasmWorkerPool({
+    wasmDir,
+    workerScriptPath,
+    fonts: [],
+    fontsConfXml: '',
+    defaultTimeoutMs: 15_000,
+    maxWorkers: 3,
+  });
+
+  const tempDirs: string[] = [];
+  try {
+    // 1. Direct helper check on deleted working directory
+    const dead1 = mkdtempSync(join(tmpdir(), 'openscad-dead-cwd-1-'));
+    tempDirs.push(dead1);
+    process.chdir(dead1);
+    rmSync(dead1, { recursive: true, force: true });
+    const recovered1 = ensureValidProcessCwd();
+    assert.ok(recovered1 && existsSync(recovered1), 'ensureValidProcessCwd must heal deleted cwd');
+    assert.equal(existsSync(process.cwd()), true);
+
+    // 2. Live WasmWorkerPool render + 3-worker CSG diff after cwd is deleted AND recreated with a new inode
+    const dead2 = mkdtempSync(join(tmpdir(), 'openscad-dead-cwd-2-'));
+    tempDirs.push(dead2);
+    process.chdir(dead2);
+    rmSync(dead2, { recursive: true, force: true });
+    mkdirSync(dead2, { recursive: true }); // simulates atomic plugin directory replacement!
+
+    const renderA = await pool.render({
+      files: [{ path: 'main.scad', content: 'cube(10);', encoding: 'utf8' }],
+      entryFile: 'main.scad',
+      backend: 'manifold',
+      args: ['--backend=manifold'],
+      outputs: [{ path: '/out/model.off', exportFormat: 'off' }],
+      bypassCache: true,
+    });
+    assert.equal(renderA.ok, true, renderA.error);
+    assert.ok(renderA.data);
+
+    // Now delete cwd completely right before spawning additional parallel workers for 3-way CSG diff!
+    const dead3 = mkdtempSync(join(tmpdir(), 'openscad-dead-cwd-3-'));
+    tempDirs.push(dead3);
+    process.chdir(dead3);
+    rmSync(dead3, { recursive: true, force: true });
+
+    const renderB = await pool.render({
+      files: [{ path: 'main.scad', content: 'cube([20, 10, 10]);', encoding: 'utf8' }],
+      entryFile: 'main.scad',
+      backend: 'manifold',
+      args: ['--backend=manifold'],
+      outputs: [{ path: '/out/model.off', exportFormat: 'off' }],
+      bypassCache: true,
+    });
+    assert.equal(renderB.ok, true, renderB.error);
+    assert.ok(renderB.data);
+
+    const diff = await computeThreeWayMeshDiff(
+      pool,
+      Buffer.from(renderA.data).toString('utf8'),
+      Buffer.from(renderB.data).toString('utf8'),
+      { bypassCache: true }
+    );
+    assert.equal(diff.ok, true, diff.error);
+    assert.equal(diff.computationMode, 'csg3');
+    assert.equal(diff.removedOff, '');
+    assert.ok(diff.addedOff.includes('OFF'));
+  } finally {
+    await pool.dispose();
+    process.chdir(origCwd);
+    for (const d of tempDirs) {
+      rmSync(d, { recursive: true, force: true });
+    }
+  }
+});
