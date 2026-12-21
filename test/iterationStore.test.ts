@@ -979,3 +979,158 @@ test('snapshotStore optional iterationLabel tags filenames safely while preservi
     rmSync(snapDir, { recursive: true, force: true });
   }
 });
+
+test('IterationStore.findModelByDisplayName resolves file-backed history by source match, filename, and recency while rejecting symlinks', () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'openscad-iter-find-'));
+  const outsideDir = mkdtempSync(join(tmpdir(), 'openscad-iter-find-out-'));
+  const workspaceDir = mkdtempSync(join(tmpdir(), 'openscad-iter-ws-'));
+  try {
+    const store = new IterationStore({ rootDir });
+
+    // Empty / whitespace displayName returns null
+    assert.equal(store.findModelByDisplayName(''), null);
+    assert.equal(store.findModelByDisplayName('   '), null);
+    assert.equal(store.findModelByDisplayName('flower_abajour.scad'), null);
+
+    // Two distinct folders with the SAME filename flower_abajour.scad
+    const dirA = join(workspaceDir, 'proj_a');
+    const dirB = join(workspaceDir, 'proj_b');
+    mkdirSync(dirA, { recursive: true });
+    mkdirSync(dirB, { recursive: true });
+    const fileA = join(dirA, 'flower_abajour.scad');
+    const fileB = join(dirB, 'flower_abajour.scad');
+    writeFileSync(fileA, 'cylinder(h=40, r=20);\n', 'utf8');
+    writeFileSync(fileB, 'sphere(r=50);\n', 'utf8');
+
+    const recA = store.recordIteration({
+      filePath: fileA,
+      displayName: 'flower_abajour.scad',
+      trigger: 'llm',
+      status: 'ok',
+      mode: '3d',
+      format: 'off',
+      backend: 'manifold',
+      depsSha256: 'a'.repeat(64),
+      entryFile: 'flower_abajour.scad',
+      sourceCode: 'cylinder(h=40, r=20);\n',
+      files: [{ path: 'flower_abajour.scad', content: 'cylinder(h=40, r=20);\n', encoding: 'utf8' }],
+      dataText: SAMPLE_OFF,
+      timestamp: 1000,
+    });
+
+    const recB = store.recordIteration({
+      filePath: fileB,
+      displayName: 'flower_abajour.scad',
+      trigger: 'llm',
+      status: 'ok',
+      mode: '3d',
+      format: 'off',
+      backend: 'manifold',
+      depsSha256: 'b'.repeat(64),
+      entryFile: 'flower_abajour.scad',
+      sourceCode: 'sphere(r=50);\n',
+      files: [{ path: 'flower_abajour.scad', content: 'sphere(r=50);\n', encoding: 'utf8' }],
+      dataText: SAMPLE_OFF,
+      timestamp: 2000,
+    });
+
+    // Inline model with same displayName (newer timestamp, should still lose to exact source match & file-backed models)
+    const recInline = store.recordIteration({
+      displayName: 'flower_abajour.scad',
+      trigger: 'llm',
+      status: 'ok',
+      mode: '3d',
+      format: 'off',
+      backend: 'manifold',
+      depsSha256: 'c'.repeat(64),
+      entryFile: 'flower_abajour.scad',
+      sourceCode: 'cube(99);\n',
+      files: [{ path: 'flower_abajour.scad', content: 'cube(99);\n', encoding: 'utf8' }],
+      dataText: SAMPLE_OFF,
+      timestamp: 3000,
+    });
+
+    // Exact source disambiguates proj_a even though proj_b and inline are newer
+    const matchedA = store.findModelByDisplayName(
+      'flower_abajour.scad',
+      'cylinder(h=40, r=20);\r\n'
+    );
+    assert.ok(matchedA);
+    assert.equal(matchedA.modelKey, recA.modelKey);
+    assert.equal(matchedA.isInline, false);
+
+    // Exact source disambiguates proj_b
+    const matchedB = store.findModelByDisplayName('flower_abajour.scad', 'sphere(r=50);\n');
+    assert.ok(matchedB);
+    assert.equal(matchedB.modelKey, recB.modelKey);
+
+    // Unrecognized edited source still prefers most-recent file-backed model (proj_b) over inline
+    const matchedEdited = store.findModelByDisplayName(
+      'flower_abajour.scad',
+      'sphere(r=55);\n'
+    );
+    assert.ok(matchedEdited);
+    assert.equal(matchedEdited.modelKey, recB.modelKey);
+
+    // Case-insensitive filename match works when only inline matches
+    const recOnlyInline = store.recordIteration({
+      displayName: 'Custom_Part.scad',
+      trigger: 'llm',
+      status: 'ok',
+      mode: '3d',
+      format: 'off',
+      backend: 'manifold',
+      depsSha256: 'd'.repeat(64),
+      entryFile: 'Custom_Part.scad',
+      sourceCode: 'cube(12);\n',
+      files: [{ path: 'Custom_Part.scad', content: 'cube(12);\n', encoding: 'utf8' }],
+      dataText: SAMPLE_OFF,
+      timestamp: 4000,
+    });
+    const matchedCaseInsensitive = store.findModelByDisplayName('custom_part.scad');
+    assert.ok(matchedCaseInsensitive);
+    assert.equal(matchedCaseInsensitive.modelKey, recOnlyInline.modelKey);
+    assert.equal(matchedCaseInsensitive.isInline, true);
+
+    // Exact source match can also match inline model explicitly when source matches
+    const matchedInlineSource = store.findModelByDisplayName('flower_abajour.scad', 'cube(99);\n');
+    assert.ok(matchedInlineSource);
+    assert.equal(matchedInlineSource.modelKey, recInline.modelKey);
+
+    // Symlinked directory planted inside rootDir is safely skipped without throwing
+    const rogueKey = 'f'.repeat(64);
+    writeFileSync(
+      join(outsideDir, 'manifest.json'),
+      JSON.stringify({
+        version: 1,
+        modelKey: rogueKey,
+        displayName: 'rogue.scad',
+        isInline: false,
+        nextIndex: 2,
+        updatedAt: 9999999,
+        iterations: [
+          {
+            id: 'iter_0001_aaaaaaaa',
+            index: 1,
+            label: 'v1',
+            timestamp: 9999999,
+            trigger: 'llm',
+            status: 'ok',
+            mode: '3d',
+            depsSha256: 'f'.repeat(64),
+            displayName: 'rogue.scad',
+            hasCachedMesh: false,
+          },
+        ],
+      }),
+      'utf8'
+    );
+    symlinkSync(outsideDir, join(rootDir, rogueKey));
+    assert.equal(store.findModelByDisplayName('rogue.scad'), null);
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+    rmSync(workspaceDir, { recursive: true, force: true });
+  }
+});
+

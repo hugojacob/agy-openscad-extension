@@ -25,6 +25,7 @@ import type {
   DiffDisplayMode,
   DiffLayerVisibility,
   ProjectionMode,
+  SplitWipeRightMode,
 } from '../shared/protocol.ts';
 import {
   computeDownscaledDimensions,
@@ -450,6 +451,12 @@ export class Renderer3D {
   private diffAddedEdgeRes: VaoResource | null = null;
   private diffRemovedEdgeRes: VaoResource | null = null;
 
+  // Lazy-allocated Split Wipe VAOs (Before on left half, clean After on right half)
+  private splitBeforeRes: VaoResource | null = null;
+  private splitBeforeEdgeRes: VaoResource | null = null;
+  private splitAfterRes: VaoResource | null = null;
+  private splitAfterEdgeRes: VaoResource | null = null;
+
   private gridRes: VaoResource | null = null;
   private axesRes: VaoResource | null = null;
   private measureLineRes: VaoResource | null = null;
@@ -466,6 +473,9 @@ export class Renderer3D {
   private diffComputationMode: DiffComputationMode = 'overlay';
   private diffFallbackReason: string | null = null;
   private diffLayerVisibility: DiffLayerVisibility = { ...DEFAULT_DIFF_LAYER_VISIBILITY };
+  private splitWipeEnabled = false;
+  private splitWipeRatio = 0.5;
+  private splitWipeRightMode: SplitWipeRightMode = 'csg';
   private lastFramedBounds: BoundingBox | null = null;
   private showGrid = true;
   private showAxes = true;
@@ -579,6 +589,44 @@ export class Renderer3D {
 
   public getDiffLayerVisibility(): DiffLayerVisibility {
     return { ...this.diffLayerVisibility };
+  }
+
+  public setSplitWipeMode(
+    enabled: boolean,
+    ratio?: number,
+    rightMode?: SplitWipeRightMode
+  ): void {
+    this.splitWipeEnabled = Boolean(enabled);
+    if (typeof ratio === 'number' && Number.isFinite(ratio)) {
+      this.splitWipeRatio = Math.max(0.05, Math.min(0.95, ratio));
+    }
+    if (rightMode === 'csg' || rightMode === 'after') {
+      this.splitWipeRightMode = rightMode;
+    }
+    this.render();
+  }
+
+  public setSplitWipeRatio(ratio: number): void {
+    if (!Number.isFinite(ratio)) return;
+    this.splitWipeRatio = Math.max(0.05, Math.min(0.95, ratio));
+    this.render();
+  }
+
+  public setSplitWipeRightMode(rightMode: SplitWipeRightMode): void {
+    this.splitWipeRightMode = rightMode === 'after' ? 'after' : 'csg';
+    this.render();
+  }
+
+  public getSplitWipeState(): {
+    enabled: boolean;
+    ratio: number;
+    rightMode: SplitWipeRightMode;
+  } {
+    return {
+      enabled: this.splitWipeEnabled,
+      ratio: this.splitWipeRatio,
+      rightMode: this.splitWipeRightMode,
+    };
   }
 
   private getActivePickCandidates(): PickableMeshCandidate[] {
@@ -858,6 +906,38 @@ export class Renderer3D {
     this.diffUnchangedEdgeRes = this.deleteVaoResource(this.diffUnchangedEdgeRes);
     this.diffAddedEdgeRes = this.deleteVaoResource(this.diffAddedEdgeRes);
     this.diffRemovedEdgeRes = this.deleteVaoResource(this.diffRemovedEdgeRes);
+    this.splitBeforeRes = this.deleteVaoResource(this.splitBeforeRes);
+    this.splitBeforeEdgeRes = this.deleteVaoResource(this.splitBeforeEdgeRes);
+    this.splitAfterRes = this.deleteVaoResource(this.splitAfterRes);
+    this.splitAfterEdgeRes = this.deleteVaoResource(this.splitAfterEdgeRes);
+  }
+
+  private ensureSplitWipeBuffers(): void {
+    if (
+      !this.splitBeforeRes &&
+      this.diffHeadMesh &&
+      this.diffHeadMesh.positions.length >= 9
+    ) {
+      this.splitBeforeRes = this.createMeshVao(
+        this.diffHeadMesh.positions,
+        this.diffHeadMesh.normals,
+        this.diffHeadMesh.colors
+      );
+      this.splitBeforeEdgeRes = this.createEdgeVao(this.diffHeadMesh.edgePositions);
+    }
+    if (
+      this.splitWipeRightMode === 'after' &&
+      !this.splitAfterRes &&
+      this.diffCurrentMesh &&
+      this.diffCurrentMesh.positions.length >= 9
+    ) {
+      this.splitAfterRes = this.createMeshVao(
+        this.diffCurrentMesh.positions,
+        this.diffCurrentMesh.normals,
+        this.diffCurrentMesh.colors
+      );
+      this.splitAfterEdgeRes = this.createEdgeVao(this.diffCurrentMesh.edgePositions);
+    }
   }
 
   private applyDiffDisplayModeBuffers(): void {
@@ -1028,23 +1108,45 @@ export class Renderer3D {
   }
 
   public pickSurface(clientX: number, clientY: number): SurfacePickResult | null {
-    const candidates = this.getActivePickCandidates();
-    if (candidates.length === 0) {
-      return null;
-    }
     const rect = this.canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) {
       return null;
     }
-    const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
+    const normX = (clientX - rect.left) / rect.width;
+    let candidates: PickableMeshCandidate[];
+    let preferDeltaOverUnchanged =
+      this.xrayMode && this.isDiffMode() && this.diffDisplayMode === 'overlay';
+
+    if (this.isDiffMode() && this.diffDisplayMode === 'overlay' && this.splitWipeEnabled) {
+      if (normX < this.splitWipeRatio) {
+        candidates =
+          this.diffHeadMesh && this.diffHeadMesh.positions.length >= 9
+            ? [{ mesh: this.diffHeadMesh, diffRole: 'removed' }]
+            : [];
+        preferDeltaOverUnchanged = false;
+      } else if (this.splitWipeRightMode === 'after') {
+        candidates =
+          this.diffCurrentMesh && this.diffCurrentMesh.positions.length >= 9
+            ? [{ mesh: this.diffCurrentMesh, diffRole: 'added' }]
+            : [];
+        preferDeltaOverUnchanged = false;
+      } else {
+        candidates = this.getActivePickCandidates();
+      }
+    } else {
+      candidates = this.getActivePickCandidates();
+    }
+
+    if (candidates.length === 0) {
+      return null;
+    }
+    const ndcX = normX * 2 - 1;
     const ndcY = 1 - ((clientY - rect.top) / rect.height) * 2;
     const ray = this.camera.screenToRay(ndcX, ndcY, this.getAspect());
     if (!ray) {
       return null;
     }
 
-    const preferDeltaOverUnchanged =
-      this.xrayMode && this.isDiffMode() && this.diffDisplayMode === 'overlay';
     return pickRayAcrossMeshes(ray, candidates, preferDeltaOverUnchanged);
   }
 
@@ -1271,9 +1373,15 @@ export class Renderer3D {
       gl.drawArrays(gl.LINES, 0, this.axesRes.vertexCount);
     }
 
-    // 2. Solid / X-Ray / Diff 3D mesh pass
+    // 2. Solid / X-Ray / Diff / Split Wipe 3D mesh & optional edge pass
     const isDiffOverlayPass = this.isDiffMode() && this.diffDisplayMode === 'overlay';
     const activeXRay = this.xrayMode;
+    const isSplitWipePass = isDiffOverlayPass && this.splitWipeEnabled;
+
+    if (isSplitWipePass) {
+      this.ensureSplitWipeBuffers();
+    }
+
     const hasMeshToDraw =
       (this.opaqueMeshRes !== null && this.opaqueMeshRes.vertexCount > 0) ||
       (this.translucentMeshRes !== null && this.translucentMeshRes.vertexCount > 0) ||
@@ -1281,20 +1389,58 @@ export class Renderer3D {
       (this.diffOverlayHeadRes !== null && this.diffOverlayHeadRes.vertexCount > 0) ||
       (this.diffUnchangedRes !== null && this.diffUnchangedRes.vertexCount > 0) ||
       (this.diffAddedRes !== null && this.diffAddedRes.vertexCount > 0) ||
-      (this.diffRemovedRes !== null && this.diffRemovedRes.vertexCount > 0);
+      (this.diffRemovedRes !== null && this.diffRemovedRes.vertexCount > 0) ||
+      (isSplitWipePass && this.splitBeforeRes !== null && this.splitBeforeRes.vertexCount > 0) ||
+      (isSplitWipePass && this.splitAfterRes !== null && this.splitAfterRes.vertexCount > 0);
 
-    if (hasMeshToDraw) {
+    const drawSingleCleanMesh = (
+      meshRes: VaoResource | null,
+      edgeRes: VaoResource | null
+    ): void => {
+      if (meshRes && meshRes.vertexCount > 0) {
+        gl.useProgram(this.meshProgram);
+        gl.uniform1i(this.meshUniforms.uPassMode, 0);
+        gl.uniform1i(this.meshUniforms.uXRayMode, activeXRay ? 1 : 0);
+        gl.uniform3f(
+          this.meshUniforms.uXRayRimColor,
+          this.xrayRimColor[0],
+          this.xrayRimColor[1],
+          this.xrayRimColor[2]
+        );
+        gl.uniform1f(this.meshUniforms.uXRayAlpha, this.xrayAlpha);
+        gl.uniform1f(this.meshUniforms.uXRayRimAlpha, this.xrayRimAlpha);
+        gl.uniform4f(this.meshUniforms.uMeshColorOverride, 0.0, 0.0, 0.0, 0.0);
+        if (this.showWireframe && !activeXRay) {
+          gl.enable(gl.POLYGON_OFFSET_FILL);
+          gl.polygonOffset(1.0, 1.0);
+        } else {
+          gl.disable(gl.POLYGON_OFFSET_FILL);
+        }
+        gl.depthMask(!activeXRay);
+        gl.bindVertexArray(meshRes.vao);
+        gl.drawArrays(gl.TRIANGLES, 0, meshRes.vertexCount);
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+        gl.depthMask(true);
+      }
+      if (this.showWireframe && edgeRes && edgeRes.vertexCount > 0) {
+        gl.useProgram(this.lineProgram);
+        gl.uniformMatrix4fv(this.lineUniforms.uViewProj, false, viewProj);
+        gl.uniform1f(this.lineUniforms.uPointSize, 1.0);
+        gl.uniform4f(
+          this.lineUniforms.uColorOverride,
+          this.edgeColor[0],
+          this.edgeColor[1],
+          this.edgeColor[2],
+          this.edgeColor[3]
+        );
+        gl.bindVertexArray(edgeRes.vao);
+        gl.drawArrays(gl.LINES, 0, edgeRes.vertexCount);
+      }
+    };
+
+    const drawDiffOverlayMeshes = (): void => {
       gl.useProgram(this.meshProgram);
-      gl.uniformMatrix4fv(this.meshUniforms.uViewProj, false, viewProj);
-      const camPos = this.camera.getPosition();
-      const viewDir = vec3Normalize(vec3Sub(camPos, this.camera.target));
-      const isOrtho = this.camera.projection === 'orthographic' ? 1 : 0;
-
-      gl.uniform3f(this.meshUniforms.uCameraPos, camPos[0], camPos[1], camPos[2]);
-      gl.uniform3f(this.meshUniforms.uViewDir, viewDir[0], viewDir[1], viewDir[2]);
-      gl.uniform1i(this.meshUniforms.uIsOrtho, isOrtho);
-      gl.uniform1i(this.meshUniforms.uPassMode, isDiffOverlayPass ? 1 : 0);
-      gl.uniform1i(this.meshUniforms.uOverhangMode, 0);
+      gl.uniform1i(this.meshUniforms.uPassMode, 1);
       gl.uniform1i(this.meshUniforms.uXRayMode, activeXRay ? 1 : 0);
       gl.uniform3f(
         this.meshUniforms.uXRayRimColor,
@@ -1306,30 +1452,7 @@ export class Renderer3D {
       gl.uniform1f(this.meshUniforms.uXRayRimAlpha, this.xrayRimAlpha);
       gl.uniform4f(this.meshUniforms.uMeshColorOverride, 0.0, 0.0, 0.0, 0.0);
 
-      if (!isDiffOverlayPass) {
-        if (this.showWireframe && !activeXRay) {
-          gl.enable(gl.POLYGON_OFFSET_FILL);
-          gl.polygonOffset(1.0, 1.0);
-        } else {
-          gl.disable(gl.POLYGON_OFFSET_FILL);
-        }
-
-        if (this.opaqueMeshRes && this.opaqueMeshRes.vertexCount > 0) {
-          gl.depthMask(!activeXRay);
-          gl.bindVertexArray(this.opaqueMeshRes.vao);
-          gl.drawArrays(gl.TRIANGLES, 0, this.opaqueMeshRes.vertexCount);
-          if (activeXRay) {
-            gl.depthMask(true);
-          }
-        }
-
-        if (this.translucentMeshRes && this.translucentMeshRes.vertexCount > 0) {
-          gl.depthMask(false);
-          gl.bindVertexArray(this.translucentMeshRes.vao);
-          gl.drawArrays(gl.TRIANGLES, 0, this.translucentMeshRes.vertexCount);
-          gl.depthMask(true);
-        }
-      } else if (this.diffComputationMode === 'csg3') {
+      if (this.diffComputationMode === 'csg3') {
         if (!activeXRay) {
           // 3-Way Solid Diff: unchanged (slate) -> added (emerald) -> removed (ghost red)
           if (
@@ -1483,13 +1606,174 @@ export class Renderer3D {
         }
       }
 
-      // Unconditional cleanup so POLYGON_OFFSET_FILL and depthMask(false) can never leak
       gl.disable(gl.POLYGON_OFFSET_FILL);
       gl.depthMask(true);
+    };
+
+    const drawDiffOverlayEdges = (): void => {
+      const edgePasses: Array<{ res: VaoResource; rgb: readonly [number, number, number]; alpha: number }> = [];
+      if (this.diffComputationMode === 'csg3') {
+        if (
+          this.diffLayerVisibility.unchanged &&
+          this.diffUnchangedEdgeRes &&
+          this.diffUnchangedEdgeRes.vertexCount > 0
+        ) {
+          edgePasses.push({
+            res: this.diffUnchangedEdgeRes,
+            rgb: this.diffSolidPalette.unchangedEdge,
+            alpha: activeXRay ? 0.45 : 0.72,
+          });
+        }
+        if (
+          this.diffLayerVisibility.removed &&
+          this.diffRemovedEdgeRes &&
+          this.diffRemovedEdgeRes.vertexCount > 0
+        ) {
+          edgePasses.push({
+            res: this.diffRemovedEdgeRes,
+            rgb: this.diffSolidPalette.removedEdge,
+            alpha: activeXRay ? 0.62 : 0.58,
+          });
+        }
+        if (
+          this.diffLayerVisibility.added &&
+          this.diffAddedEdgeRes &&
+          this.diffAddedEdgeRes.vertexCount > 0
+        ) {
+          edgePasses.push({
+            res: this.diffAddedEdgeRes,
+            rgb: this.diffSolidPalette.addedEdge,
+            alpha: activeXRay ? 0.68 : 0.8,
+          });
+        }
+      } else {
+        if (
+          this.diffLayerVisibility.removed &&
+          this.diffOverlayHeadEdgeRes &&
+          this.diffOverlayHeadEdgeRes.vertexCount > 0
+        ) {
+          edgePasses.push({
+            res: this.diffOverlayHeadEdgeRes,
+            rgb: this.diffSolidPalette.removedEdge,
+            alpha: activeXRay ? 0.62 : 0.58,
+          });
+        }
+        if (
+          this.diffLayerVisibility.added &&
+          this.diffOverlayCurrentEdgeRes &&
+          this.diffOverlayCurrentEdgeRes.vertexCount > 0
+        ) {
+          edgePasses.push({
+            res: this.diffOverlayCurrentEdgeRes,
+            rgb: this.diffSolidPalette.addedEdge,
+            alpha: activeXRay ? 0.68 : 0.8,
+          });
+        }
+      }
+
+      if (edgePasses.length > 0) {
+        gl.useProgram(this.lineProgram);
+        gl.uniformMatrix4fv(this.lineUniforms.uViewProj, false, viewProj);
+        gl.uniform1f(this.lineUniforms.uPointSize, 1.0);
+        for (const pass of edgePasses) {
+          gl.uniform4f(
+            this.lineUniforms.uColorOverride,
+            pass.rgb[0],
+            pass.rgb[1],
+            pass.rgb[2],
+            pass.alpha
+          );
+          gl.bindVertexArray(pass.res.vao);
+          gl.drawArrays(gl.LINES, 0, pass.res.vertexCount);
+        }
+      }
+    };
+
+    if (hasMeshToDraw) {
+      gl.useProgram(this.meshProgram);
+      gl.uniformMatrix4fv(this.meshUniforms.uViewProj, false, viewProj);
+      const camPos = this.camera.getPosition();
+      const viewDir = vec3Normalize(vec3Sub(camPos, this.camera.target));
+      const isOrtho = this.camera.projection === 'orthographic' ? 1 : 0;
+
+      gl.uniform3f(this.meshUniforms.uCameraPos, camPos[0], camPos[1], camPos[2]);
+      gl.uniform3f(this.meshUniforms.uViewDir, viewDir[0], viewDir[1], viewDir[2]);
+      gl.uniform1i(this.meshUniforms.uIsOrtho, isOrtho);
+      gl.uniform1i(this.meshUniforms.uPassMode, isDiffOverlayPass ? 1 : 0);
+      gl.uniform1i(this.meshUniforms.uOverhangMode, 0);
+      gl.uniform1i(this.meshUniforms.uXRayMode, activeXRay ? 1 : 0);
+      gl.uniform3f(
+        this.meshUniforms.uXRayRimColor,
+        this.xrayRimColor[0],
+        this.xrayRimColor[1],
+        this.xrayRimColor[2]
+      );
+      gl.uniform1f(this.meshUniforms.uXRayAlpha, this.xrayAlpha);
+      gl.uniform1f(this.meshUniforms.uXRayRimAlpha, this.xrayRimAlpha);
+      gl.uniform4f(this.meshUniforms.uMeshColorOverride, 0.0, 0.0, 0.0, 0.0);
+
+      if (!isDiffOverlayPass) {
+        if (this.showWireframe && !activeXRay) {
+          gl.enable(gl.POLYGON_OFFSET_FILL);
+          gl.polygonOffset(1.0, 1.0);
+        } else {
+          gl.disable(gl.POLYGON_OFFSET_FILL);
+        }
+
+        if (this.opaqueMeshRes && this.opaqueMeshRes.vertexCount > 0) {
+          gl.depthMask(!activeXRay);
+          gl.bindVertexArray(this.opaqueMeshRes.vao);
+          gl.drawArrays(gl.TRIANGLES, 0, this.opaqueMeshRes.vertexCount);
+          if (activeXRay) {
+            gl.depthMask(true);
+          }
+        }
+
+        if (this.translucentMeshRes && this.translucentMeshRes.vertexCount > 0) {
+          gl.depthMask(false);
+          gl.bindVertexArray(this.translucentMeshRes.vao);
+          gl.drawArrays(gl.TRIANGLES, 0, this.translucentMeshRes.vertexCount);
+          gl.depthMask(true);
+        }
+
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+        gl.depthMask(true);
+      } else if (isSplitWipePass && typeof gl.scissor === 'function') {
+        const w = Math.max(1, this.canvas.width);
+        const h = Math.max(1, this.canvas.height);
+        const splitPx = Math.max(0, Math.min(w, Math.round(w * this.splitWipeRatio)));
+        try {
+          gl.enable(gl.SCISSOR_TEST);
+          // Left half: Before (Base) model cleanly shaded
+          if (splitPx > 0) {
+            gl.scissor(0, 0, splitPx, h);
+            drawSingleCleanMesh(this.splitBeforeRes, this.splitBeforeEdgeRes);
+          }
+          // Right half: either clean After model or 3-way CSG / X-Ray Diff
+          const rightWidth = Math.max(0, w - splitPx);
+          if (rightWidth > 0) {
+            gl.scissor(splitPx, 0, rightWidth, h);
+            if (this.splitWipeRightMode === 'after') {
+              drawSingleCleanMesh(this.splitAfterRes, this.splitAfterEdgeRes);
+            } else {
+              drawDiffOverlayMeshes();
+              if (this.showWireframe) {
+                drawDiffOverlayEdges();
+              }
+            }
+          }
+        } finally {
+          gl.disable(gl.SCISSOR_TEST);
+          gl.disable(gl.POLYGON_OFFSET_FILL);
+          gl.depthMask(true);
+        }
+      } else {
+        drawDiffOverlayMeshes();
+      }
     }
 
-    // 3. Optional theme-adaptive wireframe / edges overlay (zero VBO reallocation via uColorOverride)
-    if (this.showWireframe) {
+    // 3. Optional theme-adaptive wireframe / edges overlay (for non-split passes; split pass draws per-half edges inside scissor)
+    if (this.showWireframe && !isSplitWipePass) {
       if (!isDiffOverlayPass) {
         if (this.edgeRes && this.edgeRes.vertexCount > 0) {
           gl.useProgram(this.lineProgram);
@@ -1506,82 +1790,7 @@ export class Renderer3D {
           gl.drawArrays(gl.LINES, 0, this.edgeRes.vertexCount);
         }
       } else {
-        const edgePasses: Array<{ res: VaoResource; rgb: readonly [number, number, number]; alpha: number }> = [];
-        if (this.diffComputationMode === 'csg3') {
-          if (
-            this.diffLayerVisibility.unchanged &&
-            this.diffUnchangedEdgeRes &&
-            this.diffUnchangedEdgeRes.vertexCount > 0
-          ) {
-            edgePasses.push({
-              res: this.diffUnchangedEdgeRes,
-              rgb: this.diffSolidPalette.unchangedEdge,
-              alpha: activeXRay ? 0.45 : 0.72,
-            });
-          }
-          if (
-            this.diffLayerVisibility.removed &&
-            this.diffRemovedEdgeRes &&
-            this.diffRemovedEdgeRes.vertexCount > 0
-          ) {
-            edgePasses.push({
-              res: this.diffRemovedEdgeRes,
-              rgb: this.diffSolidPalette.removedEdge,
-              alpha: activeXRay ? 0.62 : 0.58,
-            });
-          }
-          if (
-            this.diffLayerVisibility.added &&
-            this.diffAddedEdgeRes &&
-            this.diffAddedEdgeRes.vertexCount > 0
-          ) {
-            edgePasses.push({
-              res: this.diffAddedEdgeRes,
-              rgb: this.diffSolidPalette.addedEdge,
-              alpha: activeXRay ? 0.68 : 0.8,
-            });
-          }
-        } else {
-          if (
-            this.diffLayerVisibility.removed &&
-            this.diffOverlayHeadEdgeRes &&
-            this.diffOverlayHeadEdgeRes.vertexCount > 0
-          ) {
-            edgePasses.push({
-              res: this.diffOverlayHeadEdgeRes,
-              rgb: this.diffSolidPalette.removedEdge,
-              alpha: activeXRay ? 0.62 : 0.58,
-            });
-          }
-          if (
-            this.diffLayerVisibility.added &&
-            this.diffOverlayCurrentEdgeRes &&
-            this.diffOverlayCurrentEdgeRes.vertexCount > 0
-          ) {
-            edgePasses.push({
-              res: this.diffOverlayCurrentEdgeRes,
-              rgb: this.diffSolidPalette.addedEdge,
-              alpha: activeXRay ? 0.68 : 0.8,
-            });
-          }
-        }
-
-        if (edgePasses.length > 0) {
-          gl.useProgram(this.lineProgram);
-          gl.uniformMatrix4fv(this.lineUniforms.uViewProj, false, viewProj);
-          gl.uniform1f(this.lineUniforms.uPointSize, 1.0);
-          for (const pass of edgePasses) {
-            gl.uniform4f(
-              this.lineUniforms.uColorOverride,
-              pass.rgb[0],
-              pass.rgb[1],
-              pass.rgb[2],
-              pass.alpha
-            );
-            gl.bindVertexArray(pass.res.vao);
-            gl.drawArrays(gl.LINES, 0, pass.res.vertexCount);
-          }
-        }
+        drawDiffOverlayEdges();
       }
     }
 

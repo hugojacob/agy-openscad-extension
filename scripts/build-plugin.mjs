@@ -317,6 +317,7 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
         </select>
         <button id="btn-customizer" class="btn toggle">Params</button>
         <button id="btn-console" class="btn toggle">Console <span id="console-badge" class="badge hidden">0</span></button>
+        <button id="btn-history" class="btn toggle" title="Toggle Design History drawer">History <span id="history-count-badge" class="badge hidden">0</span></button>
       </div>
     </header>
 
@@ -324,6 +325,12 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
       <div id="viewport-container" class="viewport-container">
         <canvas id="canvas3d"></canvas>
         <div id="viewer2d" class="viewer2d hidden"></div>
+        <div id="split-curtain" class="split-curtain hidden" role="separator" aria-orientation="vertical" aria-label="Split wipe divider" tabindex="0">
+          <div id="split-curtain-line" class="split-curtain-line" aria-hidden="true"></div>
+          <button id="split-curtain-knob" type="button" class="split-curtain-knob" title="Drag horizontally to compare Before vs After">&harr;</button>
+        </div>
+        <div id="split-label-left" class="split-side-label split-side-label-left hidden">BEFORE</div>
+        <div id="split-label-right" class="split-side-label split-side-label-right hidden">AFTER</div>
         <svg id="pin-leader-svg" class="pin-leader-svg" aria-hidden="true"></svg>
         <div id="pin-overlay" class="pin-overlay"></div>
         <div id="pin-popover" class="pin-popover hidden">
@@ -357,14 +364,26 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
           <span id="hud-file" class="hud-title">OpenSCAD</span>
           <span id="hud-stats" class="hud-meta">Ready</span>
         </div>
+        <div id="diff-mode-bar" class="hud hud-top-right diff-view-bar hidden" role="toolbar" aria-label="Diff view mode">
+          <button id="btn-diff-view-split" type="button" class="btn-mini diff-view-btn active" data-diff-view="split" title="Live Split Wipe curtain: Before (A) on left vs Diff/After (B) on right">Split Wipe</button>
+          <button id="btn-diff-view-csg" type="button" class="btn-mini diff-view-btn" data-diff-view="csg" title="Full 3-Way CSG / 2D Diff view">3-Way CSG</button>
+          <button id="btn-diff-xray" type="button" class="btn-mini diff-xray-btn" title="Toggle X-Ray mode (X)">X-Ray: <span id="diff-xray-state">Off</span></button>
+        </div>
         <div id="hud-measure" class="hud hud-top-right hidden">
           <span id="measure-text">Click first point on mesh...</span>
           <button id="btn-measure-clear" class="btn-mini">&times;</button>
         </div>
         <div id="hud-diff" class="hud hud-bottom-left diff-bar hidden">
-          <span class="diff-legend"><span class="diff-swatch diff-swatch-added"></span>Added</span>
-          <span class="diff-legend"><span class="diff-swatch diff-swatch-removed"></span><span id="diff-ref-label">HEAD</span></span>
-          <div class="diff-modes">
+          <div id="timeline-layer-chips" class="timeline-layer-chips" role="group" aria-label="Diff layers">
+            <button type="button" class="timeline-layer-chip active" data-layer="unchanged" aria-pressed="true" title="Toggle unchanged geometry"><span class="diff-swatch diff-swatch-unchanged"></span>Unchanged</button>
+            <button type="button" class="timeline-layer-chip active" data-layer="added" aria-pressed="true" title="Toggle added geometry (green)"><span class="diff-swatch diff-swatch-added"></span>Added</button>
+            <button type="button" class="timeline-layer-chip active" data-layer="removed" aria-pressed="true" title="Toggle removed geometry (red)"><span class="diff-swatch diff-swatch-removed"></span><span id="diff-ref-label">Removed</span></button>
+          </div>
+          <div id="split-right-wrap" class="split-right-wrap hidden">
+            <span class="split-right-label">Right:</span>
+            <button id="btn-split-right-toggle" type="button" class="btn-mini split-right-btn" title="Switch right side of Split Wipe between 3-Way CSG Diff and Clean After">CSG Diff</button>
+          </div>
+          <div id="diff-display-modes" class="diff-modes">
             <button id="btn-diff-overlay" class="btn-mini diff-mode-btn active" data-diff-mode="overlay">Diff</button>
             <button id="btn-diff-current" class="btn-mini diff-mode-btn" data-diff-mode="current">After</button>
             <button id="btn-diff-head" class="btn-mini diff-mode-btn" data-diff-mode="head">Before</button>
@@ -399,35 +418,60 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
         <div id="customizer-readonly-banner" class="customizer-readonly-banner hidden">Viewing historical iteration — Customizer is read-only. Switch to latest iteration to edit parameters.</div>
         <div id="customizer-body" class="drawer-body"></div>
       </aside>
-    </main>
 
-    <section id="timeline-bar" class="timeline-bar hidden" aria-label="Iteration timeline">
-      <div class="timeline-header">
-        <div class="timeline-header-left">
-          <span id="timeline-range-badge" class="timeline-range-badge">v1</span>
-          <button id="timeline-follow-pill" type="button" class="btn-mini timeline-follow-pill hidden" title="Jump to newest iteration">New &rarr;</button>
-          <button id="btn-timeline-diff-prev" type="button" class="btn-mini hidden" title="Compare against previous iteration">Diff vs prev</button>
-        </div>
-        <div class="timeline-header-right">
-          <div id="timeline-layer-chips" class="timeline-layer-chips hidden" role="group" aria-label="Diff layers">
-            <button type="button" class="timeline-layer-chip active" data-layer="unchanged" aria-pressed="true" title="Toggle unchanged geometry"><span class="diff-swatch diff-swatch-unchanged"></span>Unchanged</button>
-            <button type="button" class="timeline-layer-chip active" data-layer="added" aria-pressed="true" title="Toggle added geometry (green)"><span class="diff-swatch diff-swatch-added"></span>Added</button>
-            <button type="button" class="timeline-layer-chip active" data-layer="removed" aria-pressed="true" title="Toggle removed geometry (red)"><span class="diff-swatch diff-swatch-removed"></span>Removed</button>
+      <aside id="history-drawer" class="side-drawer history-drawer hidden" aria-label="Design history">
+        <div class="drawer-header history-drawer-header">
+          <div class="history-title-col">
+            <div class="history-title-row">
+              <span>Design History</span>
+              <span id="history-entrypoint-tag" class="history-entrypoint-tag hidden">Loaded</span>
+            </div>
+            <div class="history-subtitle">Drag A/B slider or click a version</div>
           </div>
-          <button id="btn-timeline-restore" type="button" class="btn-mini timeline-restore-btn hidden" title="Restore workspace file to selected historical iteration">Restore</button>
-          <button id="btn-timeline-clear" type="button" class="btn-mini timeline-clear-btn hidden" title="Clear inline iteration timeline">Clear</button>
+          <div class="drawer-actions">
+            <button id="btn-history-step-older" type="button" class="btn-mini history-step-btn" title="Step to older version (↓)">&#8595;</button>
+            <button id="btn-history-step-newer" type="button" class="btn-mini history-step-btn" title="Step to newer version (↑)">&#8593;</button>
+            <button id="btn-history-close" type="button" class="btn-mini" title="Close Design History">&times;</button>
+          </div>
         </div>
-      </div>
-      <div id="timeline-track-scroll" class="timeline-track-scroll">
-        <div id="timeline-track" class="timeline-track">
-          <div class="timeline-rail" aria-hidden="true"></div>
-          <div id="timeline-range-bar" class="timeline-range-bar" aria-hidden="true"></div>
-          <div id="timeline-ticks" class="timeline-ticks" style="display:inline-flex;align-items:flex-start;"></div>
-          <button id="timeline-thumb-from" type="button" class="timeline-thumb" data-thumb="from" role="slider" aria-label="Diff baseline iteration (from)" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"></button>
-          <button id="timeline-thumb-to" type="button" class="timeline-thumb" data-thumb="to" role="slider" aria-label="Diff target iteration (to)" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"></button>
+        <div class="history-controls-strip">
+          <div id="history-compare-readout" class="history-readout hidden">
+            <span class="history-pill history-pill-from">A: <span id="history-readout-from">v1</span></span>
+            <span class="history-arrow">&rarr;</span>
+            <span class="history-pill history-pill-to">B: <span id="history-readout-to">v2</span></span>
+          </div>
+          <div id="history-single-readout" class="history-readout">
+            <span class="history-pill history-pill-single">Viewing: <span id="timeline-range-badge">v1</span></span>
+          </div>
+          <div class="history-strip-actions">
+            <button id="timeline-follow-pill" type="button" class="btn-mini timeline-follow-pill hidden" title="Jump to newest iteration">New &rarr;</button>
+            <button id="btn-timeline-compare-toggle" type="button" class="btn-mini history-compare-btn" title="Toggle between Compare A → B and Single View">Compare A &rarr; B</button>
+          </div>
         </div>
-      </div>
-    </section>
+        <div id="timeline-track-scroll" class="drawer-body history-scroll">
+          <div id="timeline-empty" class="history-empty hidden">
+            <p class="muted">No tracked versions yet. Render or ask the agent to iterate on this model to build history.</p>
+          </div>
+          <div id="timeline-track" class="vertical-timeline-grid">
+            <div id="vslider-rail-col" class="vslider-rail-col">
+              <div id="vslider-rail-bg" class="timeline-rail" aria-hidden="true"></div>
+              <div id="timeline-range-bar" class="timeline-range-bar" aria-hidden="true"></div>
+              <div id="vslider-nodes" class="vslider-nodes" aria-hidden="true"></div>
+              <button id="timeline-thumb-to" type="button" class="timeline-thumb" data-thumb="to" role="slider" aria-orientation="vertical" aria-label="Target (After) iteration handle (B)" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0">B</button>
+              <button id="timeline-thumb-from" type="button" class="timeline-thumb" data-thumb="from" role="slider" aria-orientation="vertical" aria-label="Base (Before) iteration handle (A)" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0">A</button>
+            </div>
+            <div id="timeline-ticks" class="timeline-ticks"></div>
+          </div>
+        </div>
+        <div class="history-drawer-footer">
+          <span id="history-footer-hint" class="history-footer-hint">Click a version or toggle Compare</span>
+          <div class="history-footer-actions">
+            <button id="btn-timeline-restore" type="button" class="btn-mini timeline-restore-btn hidden" title="Restore .scad file to selected historical iteration">Restore</button>
+            <button id="btn-timeline-clear" type="button" class="btn-mini timeline-clear-btn hidden" title="Clear inline iteration history">Clear</button>
+          </div>
+        </div>
+      </aside>
+    </main>
 
     <section id="console-drawer" class="console-drawer hidden">
       <div class="drawer-header">

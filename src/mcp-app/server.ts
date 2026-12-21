@@ -2770,10 +2770,23 @@ async function handleRenderScadAction(
         isInline = info ? info.isInline : !absEntry;
         displayName = rawDisplayName?.trim() || info?.displayName || 'model.scad';
       } else {
-        const identity = computeModelKey({ displayName: rawDisplayName });
-        modelKey = identity.modelKey;
-        isInline = true;
-        displayName = identity.displayName;
+        const matched = rawDisplayName
+          ? getIterationStore().findModelByDisplayName(
+              rawDisplayName,
+              typeof args.code === 'string' ? args.code : undefined
+            )
+          : null;
+        if (matched) {
+          modelKey = matched.modelKey;
+          isInline = matched.isInline;
+          displayName = matched.displayName || rawDisplayName?.trim() || 'model.scad';
+          absEntry = serverResolveAuthorizedFileForModel(modelKey);
+        } else {
+          const identity = computeModelKey({ displayName: rawDisplayName });
+          modelKey = identity.modelKey;
+          isInline = true;
+          displayName = identity.displayName;
+        }
       }
 
       const timeline = serverBuildTimelineMetadata({

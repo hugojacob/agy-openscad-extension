@@ -6,14 +6,22 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   canDiffIterationPair,
+  clampVerticalCompareDragIndex,
   computeCompactUnifiedDiff,
+  countDiffableIterations,
   DEFAULT_DIFF_LAYER_VISIBILITY,
+  findDistinctComparePairForAnchor,
+  findNextDiffableDescIndex,
   findPreviousDiffableIteration,
+  formatIterationCardDelta,
+  formatIterationTriggerBadge,
+  formatRelativeTimestamp,
   isDiffableIteration,
   resolveNextTimelineSelection,
   selectStandaloneTimelineEntries,
   shouldDeduplicateConsecutiveIteration,
   STANDALONE_MAX_ITERATIONS,
+  toDisplayDescendingIterations,
 } from '../src/shared/iterationHistory.ts';
 import type { IterationSummary } from '../src/shared/protocol.ts';
 
@@ -888,5 +896,85 @@ test('regression I2-D3: computeCompactUnifiedDiff tight maxChars fallback never 
     );
   }
 });
+
+test('vertical Compare slider helpers strictly enforce A != B non-overlap, error-tick skipping, and newest-first display', () => {
+  const head = makeIter(0, { triangleCount: 100 });
+  const v1 = makeIter(1, { trigger: 'manual', triangleCount: 100 });
+  const v2 = makeIter(2, { trigger: 'llm', triangleCount: 180 });
+  const v3Err = makeIter(3, { status: 'error', trigger: 'llm', errorSummary: 'syntax error' });
+  const v4 = makeIter(4, { trigger: 'customizer_save', triangleCount: 250 });
+
+  const chrono = [head, v1, v2, v3Err, v4];
+  const desc = toDisplayDescendingIterations(chrono);
+  assert.deepEqual(
+    desc.map((i) => i.id),
+    ['v4', 'v3', 'v2', 'v1', 'git_head']
+  );
+  assert.equal(countDiffableIterations(chrono), 4);
+
+  // Stepping across error tick v3 (desc index 1) skips straight between v4 (0) and v2 (2)
+  assert.equal(findNextDiffableDescIndex(desc, 0, 1), 2);
+  assert.equal(findNextDiffableDescIndex(desc, 2, -1), 0);
+  assert.equal(findNextDiffableDescIndex(desc, 0, -1), -1);
+  assert.equal(findNextDiffableDescIndex(desc, 4, 1), -1);
+
+  // findDistinctComparePairForAnchor guarantees strictly toDescIdx < fromDescIdx
+  assert.deepEqual(findDistinctComparePairForAnchor(desc, 0), { toDescIdx: 0, fromDescIdx: 2 });
+  assert.deepEqual(findDistinctComparePairForAnchor(desc, 4), { toDescIdx: 3, fromDescIdx: 4 });
+  assert.deepEqual(findDistinctComparePairForAnchor(desc, 1), { toDescIdx: 0, fromDescIdx: 2 });
+  assert.equal(findDistinctComparePairForAnchor([v4, v3Err], 0), null);
+
+  // clampVerticalCompareDragIndex: dragging B ('to') down onto or past A ('from'=3) clamps strictly above A (idx 2)
+  assert.equal(clampVerticalCompareDragIndex(desc, 3, 0, 3, 'to'), 2);
+  assert.equal(clampVerticalCompareDragIndex(desc, 4, 0, 3, 'to'), 2);
+  // Dragging B onto error tick 1 when A=2 clamps strictly to 0 (never overlaps A=2, never lands on error 1!)
+  assert.equal(clampVerticalCompareDragIndex(desc, 1, 0, 2, 'to'), 0);
+  // Dragging A ('from') up onto or past B ('to'=0) clamps strictly below B (skipping error tick 1 -> idx 2!)
+  assert.equal(clampVerticalCompareDragIndex(desc, 0, 0, 4, 'from'), 2);
+  assert.equal(clampVerticalCompareDragIndex(desc, 1, 0, 4, 'from'), 2);
+  // Dragging A onto valid older diffable slot 3 or 4 succeeds directly
+  assert.equal(clampVerticalCompareDragIndex(desc, 3, 0, 4, 'from'), 3);
+  assert.equal(clampVerticalCompareDragIndex(desc, 4, 0, 3, 'from'), 4);
+  // Out-of-bounds candidate returns -1
+  assert.equal(clampVerticalCompareDragIndex(desc, -1, 0, 3, 'to'), -1);
+  assert.equal(clampVerticalCompareDragIndex(desc, 99, 0, 3, 'from'), -1);
+
+  // Exhaustive invariant sweep across every valid (to, from) pair & candidate: result is ALWAYS diffable and strictly separated!
+  for (let curTo = 0; curTo < desc.length; curTo++) {
+    if (!isDiffableIteration(desc[curTo])) continue;
+    for (let curFrom = curTo + 1; curFrom < desc.length; curFrom++) {
+      if (!isDiffableIteration(desc[curFrom])) continue;
+      for (let cand = 0; cand < desc.length; cand++) {
+        const nextTo = clampVerticalCompareDragIndex(desc, cand, curTo, curFrom, 'to');
+        assert.ok(nextTo >= 0 && nextTo < curFrom, `B=${nextTo} must stay strictly < A=${curFrom}`);
+        assert.equal(isDiffableIteration(desc[nextTo]), true);
+
+        const nextFrom = clampVerticalCompareDragIndex(desc, cand, curTo, curFrom, 'from');
+        assert.ok(nextFrom > curTo && nextFrom < desc.length, `A=${nextFrom} must stay strictly > B=${curTo}`);
+        assert.equal(isDiffableIteration(desc[nextFrom]), true);
+      }
+    }
+  }
+
+  // History card metadata formatters
+  const now = 1_700_000_600_000;
+  assert.equal(formatRelativeTimestamp(now - 10_000, now), 'Just now');
+  assert.equal(formatRelativeTimestamp(now - 180_000, now), '3m ago');
+  assert.equal(formatRelativeTimestamp(now - 7_200_000, now), '2h ago');
+  assert.equal(formatRelativeTimestamp(now - 172_800_000, now), '2d ago');
+  assert.equal(formatRelativeTimestamp(0, now), '');
+
+  assert.equal(formatIterationTriggerBadge('llm'), 'LLM');
+  assert.equal(formatIterationTriggerBadge('manual'), 'Manual');
+  assert.equal(formatIterationTriggerBadge('customizer_save'), 'Saved');
+  assert.equal(formatIterationTriggerBadge('git_head'), 'Git');
+
+  assert.equal(formatIterationCardDelta(v3Err, v2), 'Failed');
+  assert.equal(formatIterationCardDelta(makeIter(5, { mode: '2d' }), v4), '2D SVG');
+  assert.equal(formatIterationCardDelta(v2, v1), '+80 tris');
+  assert.equal(formatIterationCardDelta(v1, head), '100 tris');
+  assert.equal(formatIterationCardDelta(v1), '100 tris');
+});
+
 
 

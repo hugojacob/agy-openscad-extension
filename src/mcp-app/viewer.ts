@@ -12,11 +12,18 @@ import {
 } from '../shared/geometryDiff.ts';
 import {
   canDiffIterationPair,
+  clampVerticalCompareDragIndex,
+  countDiffableIterations,
   DEFAULT_DIFF_LAYER_VISIBILITY,
-  findPreviousDiffableIteration,
+  findDistinctComparePairForAnchor,
+  findNextDiffableDescIndex,
+  formatIterationCardDelta,
+  formatIterationTriggerBadge,
+  formatRelativeTimestamp,
   isDiffableIteration,
   resolveNextTimelineSelection,
   STANDALONE_MAX_ITERATIONS,
+  toDisplayDescendingIterations,
   type TimelineSelection,
 } from '../shared/iterationHistory.ts';
 import { parseOffMesh, type ParsedMesh } from '../shared/offParser.ts';
@@ -28,9 +35,11 @@ import type {
   DiffComputationMode,
   DiffDisplayMode,
   DiffLayerVisibility,
+  DiffViewStyle,
   ExportFormat,
   IterationSummary,
   LogEntry,
+  SplitWipeRightMode,
   StandaloneTimelineEntry,
   TimelineMetadata,
 } from '../shared/protocol.ts';
@@ -202,6 +211,17 @@ const hudPins = document.getElementById('hud-pins') as HTMLDivElement;
 const pinsStatusText = document.getElementById('pins-status-text') as HTMLSpanElement;
 const btnPinsClear = document.getElementById('btn-pins-clear') as HTMLButtonElement;
 const btnDiff = document.getElementById('btn-diff') as HTMLButtonElement;
+const diffModeBar = document.getElementById('diff-mode-bar') as HTMLDivElement | null;
+const btnDiffViewSplit = document.getElementById('btn-diff-view-split') as HTMLButtonElement | null;
+const btnDiffViewCsg = document.getElementById('btn-diff-view-csg') as HTMLButtonElement | null;
+const btnDiffXRay = document.getElementById('btn-diff-xray') as HTMLButtonElement | null;
+const diffXRayState = document.getElementById('diff-xray-state') as HTMLSpanElement | null;
+const splitCurtain = document.getElementById('split-curtain') as HTMLDivElement | null;
+const splitLabelLeft = document.getElementById('split-label-left') as HTMLDivElement | null;
+const splitLabelRight = document.getElementById('split-label-right') as HTMLDivElement | null;
+const splitRightWrap = document.getElementById('split-right-wrap') as HTMLDivElement | null;
+const btnSplitRightToggle = document.getElementById('btn-split-right-toggle') as HTMLButtonElement | null;
+const diffDisplayModes = document.getElementById('diff-display-modes') as HTMLDivElement | null;
 const hudDiff = document.getElementById('hud-diff') as HTMLDivElement;
 const diffRefLabel = document.getElementById('diff-ref-label') as HTMLSpanElement;
 const btnDiffClose = document.getElementById('btn-diff-close') as HTMLButtonElement;
@@ -209,6 +229,8 @@ const exportSelect = document.getElementById('export-select') as HTMLSelectEleme
 const btnCustomizer = document.getElementById('btn-customizer') as HTMLButtonElement;
 const btnConsole = document.getElementById('btn-console') as HTMLButtonElement;
 const consoleBadge = document.getElementById('console-badge') as HTMLSpanElement;
+const btnHistory = document.getElementById('btn-history') as HTMLButtonElement | null;
+const historyCountBadge = document.getElementById('history-count-badge') as HTMLSpanElement | null;
 const customizerDrawer = document.getElementById('customizer-drawer') as HTMLElement;
 const customizerReadonlyBanner = document.getElementById(
   'customizer-readonly-banner'
@@ -216,19 +238,31 @@ const customizerReadonlyBanner = document.getElementById(
 const customizerBody = document.getElementById('customizer-body') as HTMLDivElement;
 const btnCustomizerReset = document.getElementById('btn-customizer-reset') as HTMLButtonElement;
 const btnCustomizerSave = document.getElementById('btn-customizer-save') as HTMLButtonElement;
-const timelineBar = document.getElementById('timeline-bar') as HTMLElement | null;
+const historyDrawer = document.getElementById('history-drawer') as HTMLElement | null;
+const historyEntrypointTag = document.getElementById('history-entrypoint-tag') as HTMLSpanElement | null;
+const btnHistoryStepOlder = document.getElementById('btn-history-step-older') as HTMLButtonElement | null;
+const btnHistoryStepNewer = document.getElementById('btn-history-step-newer') as HTMLButtonElement | null;
+const btnHistoryClose = document.getElementById('btn-history-close') as HTMLButtonElement | null;
+const historyCompareReadout = document.getElementById('history-compare-readout') as HTMLDivElement | null;
+const historyReadoutFrom = document.getElementById('history-readout-from') as HTMLSpanElement | null;
+const historyReadoutTo = document.getElementById('history-readout-to') as HTMLSpanElement | null;
+const historySingleReadout = document.getElementById('history-single-readout') as HTMLDivElement | null;
 const timelineRangeBadge = document.getElementById('timeline-range-badge') as HTMLSpanElement | null;
 const timelineFollowPill = document.getElementById('timeline-follow-pill') as HTMLButtonElement | null;
-const btnTimelineDiffPrev = document.getElementById(
-  'btn-timeline-diff-prev'
+const btnTimelineCompareToggle = document.getElementById(
+  'btn-timeline-compare-toggle'
 ) as HTMLButtonElement | null;
 const timelineLayerChips = document.getElementById('timeline-layer-chips') as HTMLDivElement | null;
+const historyFooterHint = document.getElementById('history-footer-hint') as HTMLSpanElement | null;
 const btnTimelineRestore = document.getElementById(
   'btn-timeline-restore'
 ) as HTMLButtonElement | null;
 const btnTimelineClear = document.getElementById('btn-timeline-clear') as HTMLButtonElement | null;
 const timelineTrackScroll = document.getElementById('timeline-track-scroll') as HTMLDivElement | null;
+const timelineEmpty = document.getElementById('timeline-empty') as HTMLDivElement | null;
 const timelineTrack = document.getElementById('timeline-track') as HTMLDivElement | null;
+const vsliderRailBg = document.getElementById('vslider-rail-bg') as HTMLDivElement | null;
+const vsliderNodesEl = document.getElementById('vslider-nodes') as HTMLDivElement | null;
 const timelineTicksEl = document.getElementById('timeline-ticks') as HTMLDivElement | null;
 const timelineRangeBar = document.getElementById('timeline-range-bar') as HTMLDivElement | null;
 const timelineThumbFrom = document.getElementById('timeline-thumb-from') as HTMLButtonElement | null;
@@ -259,9 +293,15 @@ let currentTriangleCount = 0;
 let lastModelIdentity = '';
 let activeDiffStats: ThreeWayDiffStats | DiffStats | null = null;
 let activeDiffRef = 'HEAD';
+let activeDiffFromLabel = 'HEAD';
+let activeDiffToLabel = 'Working';
 let activeDiffRangeLabel: string | null = null;
 let activeDiffMode: DiffDisplayMode = 'overlay';
 let activeDiffComputationMode: DiffComputationMode = 'overlay';
+let activeDiffViewStyle: DiffViewStyle = 'split';
+let splitWipeRatio = 0.5;
+let splitWipeRightMode: SplitWipeRightMode = 'csg';
+let splitCurtainDragging = false;
 let diffLayerVisibility: DiffLayerVisibility = { ...DEFAULT_DIFF_LAYER_VISIBILITY };
 let isStandaloneMode = false;
 let isGlobalHostView = false;
@@ -291,7 +331,10 @@ let customizerOverrides: Record<string, number | boolean | string | number[]> = 
 let customizerSchemaKey = '';
 let customizerDebounce: ReturnType<typeof setTimeout> | undefined;
 
-// Iteration timeline & progressive drag state
+// Right-side Design History drawer, vertical non-overlapping slider & progressive drag state
+let historyDrawerOpen = false;
+let historyDrawerUserToggled = false;
+let historyLoadedViaFileOpen = false;
 let timelineIterations: IterationSummary[] = [];
 let timelineSelection: TimelineSelection | null = null;
 let timelineHasGitHead = false;
@@ -998,6 +1041,7 @@ function applyHostContext(hostCtx: Record<string, unknown>): void {
   if (agyRes && typeof agyRes.write === 'boolean') {
     canWriteFile = agyRes.write;
     btnCustomizerSave.classList.toggle('hidden', !canWriteFile || !currentFileUri);
+    renderTimelineBar(false);
   }
 
   const agyUi = hostCtx['com.google.antigravity/ui'] as { entrypoint?: string } | undefined;
@@ -1331,6 +1375,130 @@ function getNormalizedSelectionIndices(sel: TimelineSelection | null): { fromIdx
   return { fromIdx, toIdx };
 }
 
+function getDisplayDescendingIterations(): IterationSummary[] {
+  return toDisplayDescendingIterations(timelineIterations);
+}
+
+function getSelectionDescIndices(
+  sel: TimelineSelection | null,
+  descIterations: readonly IterationSummary[]
+): { toDescIdx: number; fromDescIdx: number } {
+  if (descIterations.length === 0) {
+    return { toDescIdx: 0, fromDescIdx: 0 };
+  }
+  const { fromIdx, toIdx } = getNormalizedSelectionIndices(sel);
+  const last = descIterations.length - 1;
+  // Chronological [0..last] reverses to descending [last..0], so toIdx >= fromIdx => toDescIdx <= fromDescIdx
+  const toDescIdx = Math.max(0, Math.min(last, last - toIdx));
+  const fromDescIdx = Math.max(0, Math.min(last, last - fromIdx));
+  return { toDescIdx, fromDescIdx };
+}
+
+function setHistoryDrawerOpen(open: boolean, userAction = false): void {
+  if (!historyDrawer) return;
+  if (userAction) {
+    historyDrawerUserToggled = true;
+  }
+  historyDrawerOpen = open;
+  if (open && !customizerDrawer.classList.contains('hidden')) {
+    customizerDrawer.classList.add('hidden');
+    btnCustomizer.classList.remove('active');
+  }
+  historyDrawer.classList.toggle('hidden', !open);
+  btnHistory?.classList.toggle('active', open);
+  renderer3d.resize();
+  if (open) {
+    positionTimelineThumbsAndRange();
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => positionTimelineThumbsAndRange());
+    }
+  }
+}
+
+function syncSplitWipeUi(): void {
+  const isDiff = renderer3d.isDiffMode() || viewer2d.isDiffMode();
+  viewportContainer.classList.toggle('diff-active', isDiff);
+
+  if (diffModeBar) {
+    diffModeBar.classList.toggle('hidden', !isDiff);
+  }
+  const splitEligible = isDiff && activeDiffViewStyle === 'split' && activeDiffMode === 'overlay';
+
+  btnDiffViewSplit?.classList.toggle('active', activeDiffViewStyle === 'split');
+  btnDiffViewCsg?.classList.toggle('active', activeDiffViewStyle === 'csg');
+  if (btnDiffXRay) {
+    const is2d = currentMode === '2d';
+    btnDiffXRay.disabled = is2d;
+    btnDiffXRay.classList.toggle('active', !is2d && xrayMode);
+  }
+  if (diffXRayState) {
+    diffXRayState.textContent = currentMode === '2d' ? 'N/A' : xrayMode ? 'On' : 'Off';
+  }
+
+  renderer3d.setSplitWipeMode(splitEligible, splitWipeRatio, splitWipeRightMode);
+  viewer2d.setSplitWipeMode(splitEligible, splitWipeRatio, splitWipeRightMode);
+
+  if (splitCurtain) {
+    splitCurtain.classList.toggle('hidden', !splitEligible);
+    splitCurtain.style.left = `${(splitWipeRatio * 100).toFixed(2)}%`;
+    splitCurtain.setAttribute('aria-valuenow', String(Math.round(splitWipeRatio * 100)));
+  }
+  if (splitLabelLeft) {
+    splitLabelLeft.classList.toggle('hidden', !splitEligible);
+    splitLabelLeft.textContent = `BEFORE (${activeDiffFromLabel})`;
+  }
+  if (splitLabelRight) {
+    splitLabelRight.classList.toggle('hidden', !splitEligible);
+    splitLabelRight.textContent =
+      splitWipeRightMode === 'after'
+        ? `AFTER (${activeDiffToLabel})`
+        : `CSG DIFF (${activeDiffToLabel})`;
+  }
+  if (splitRightWrap) {
+    splitRightWrap.classList.toggle('hidden', !splitEligible);
+  }
+  if (btnSplitRightToggle) {
+    btnSplitRightToggle.textContent = splitWipeRightMode === 'after' ? 'Clean After' : 'CSG Diff';
+  }
+  if (diffDisplayModes) {
+    diffDisplayModes.classList.toggle('hidden', !isDiff || splitEligible);
+  }
+  if (timelineLayerChips) {
+    const showLayers = isDiff && (!splitEligible || splitWipeRightMode === 'csg');
+    timelineLayerChips.classList.toggle('hidden', !showLayers);
+  }
+}
+
+function setDiffViewStyle(style: DiffViewStyle): void {
+  activeDiffViewStyle = style;
+  if (style === 'split' && activeDiffMode !== 'overlay') {
+    activeDiffMode = 'overlay';
+    document.querySelectorAll<HTMLButtonElement>('.diff-mode-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.diffMode === 'overlay');
+    });
+    renderer3d.setDiffDisplayMode('overlay');
+  }
+  syncSplitWipeUi();
+}
+
+function toggleSplitWipeRightMode(): void {
+  splitWipeRightMode = splitWipeRightMode === 'csg' ? 'after' : 'csg';
+  syncSplitWipeUi();
+}
+
+function updateSplitWipeRatioFromClientX(clientX: number): void {
+  const rect = viewportContainer.getBoundingClientRect();
+  if (rect.width <= 0) return;
+  const nextRatio = Math.max(0.05, Math.min(0.95, (clientX - rect.left) / rect.width));
+  splitWipeRatio = nextRatio;
+  if (splitCurtain) {
+    splitCurtain.style.left = `${(splitWipeRatio * 100).toFixed(2)}%`;
+    splitCurtain.setAttribute('aria-valuenow', String(Math.round(splitWipeRatio * 100)));
+  }
+  renderer3d.setSplitWipeRatio(splitWipeRatio);
+  viewer2d.setSplitWipeRatio(splitWipeRatio);
+}
+
 function applyDiffLayerVisibilityUi(): void {
   document.querySelectorAll<HTMLButtonElement>('.timeline-layer-chip').forEach((chip) => {
     const layer = chip.dataset.layer as keyof DiffLayerVisibility | undefined;
@@ -1349,13 +1517,15 @@ function refreshTimelinePinDots(): void {
   timelineTicksEl.querySelectorAll<HTMLButtonElement>('.timeline-tick').forEach((btn) => {
     const iterId = btn.dataset.iterationId ?? '';
     const count = pinCounts[iterId] ?? 0;
+    const metaRow = btn.querySelector<HTMLDivElement>('.timeline-tick-meta') ?? btn;
     let dot = btn.querySelector<HTMLSpanElement>('.timeline-tick-pin-dot');
     if (count > 0) {
       if (!dot) {
         dot = document.createElement('span');
         dot.className = 'timeline-tick-pin-dot';
-        btn.appendChild(dot);
+        metaRow.appendChild(dot);
       }
+      dot.textContent = `📍 ${count}`;
       dot.title = `${count} spatial pin${count === 1 ? '' : 's'} on this iteration`;
     } else if (dot) {
       dot.remove();
@@ -1371,44 +1541,89 @@ function positionTimelineThumbsAndRange(): void {
   if (tickButtons.length === 0) {
     timelineThumbFrom.classList.add('hidden');
     timelineThumbTo.classList.add('hidden');
-    timelineRangeBar.style.width = '0px';
+    timelineRangeBar.style.height = '0px';
+    if (vsliderRailBg) vsliderRailBg.style.height = '0px';
+    if (vsliderNodesEl) vsliderNodesEl.innerHTML = '';
     return;
   }
 
+  const desc = getDisplayDescendingIterations();
   const effectiveSel = timelineDragSelection ?? timelineSelection;
-  const { fromIdx, toIdx } = getNormalizedSelectionIndices(effectiveSel);
-  const fromBtn = tickButtons[Math.max(0, Math.min(tickButtons.length - 1, fromIdx))];
-  const toBtn = tickButtons[Math.max(0, Math.min(tickButtons.length - 1, toIdx))];
-  if (!fromBtn || !toBtn) return;
+  const { toDescIdx, fromDescIdx } = getSelectionDescIndices(effectiveSel, desc);
+  const isDiffSel = toDescIdx < fromDescIdx;
 
-  const fromX = fromBtn.offsetLeft + fromBtn.offsetWidth / 2;
-  const toX = toBtn.offsetLeft + toBtn.offsetWidth / 2;
-  const isDiffSel = fromIdx !== toIdx;
+  const centers = tickButtons.map((btn) => btn.offsetTop + btn.offsetHeight / 2);
+  const firstY = centers[0] ?? 0;
+  const lastY = centers[centers.length - 1] ?? firstY;
+
+  if (vsliderRailBg) {
+    vsliderRailBg.style.top = `${firstY}px`;
+    vsliderRailBg.style.height = `${Math.max(0, lastY - firstY)}px`;
+  }
+
+  if (vsliderNodesEl) {
+    vsliderNodesEl.innerHTML = '';
+    for (let i = 0; i < centers.length; i++) {
+      const iter = desc[i];
+      const dot = document.createElement('span');
+      dot.className = 'vslider-node';
+      if (iter?.status === 'error') {
+        dot.classList.add('vslider-node-error');
+      } else if (iter?.trigger === 'git_head') {
+        dot.classList.add('vslider-node-head');
+      } else if (isDiffSel && i >= toDescIdx && i <= fromDescIdx) {
+        dot.classList.add('vslider-node-in-range');
+      }
+      dot.style.top = `${centers[i]}px`;
+      vsliderNodesEl.appendChild(dot);
+    }
+  }
+
+  const toY = centers[Math.max(0, Math.min(centers.length - 1, toDescIdx))] ?? firstY;
+  const fromY = centers[Math.max(0, Math.min(centers.length - 1, fromDescIdx))] ?? toY;
 
   timelineTrack.classList.toggle('is-diff', isDiffSel);
-  timelineThumbFrom.classList.remove('hidden');
   timelineThumbTo.classList.remove('hidden');
-  timelineThumbFrom.classList.toggle('is-diff-from', isDiffSel);
-  timelineThumbTo.classList.toggle('is-diff-to', isDiffSel);
-
-  timelineThumbFrom.style.left = `${fromX}px`;
-  timelineThumbTo.style.left = `${toX}px`;
-  timelineThumbFrom.setAttribute('aria-valuemin', '0');
-  timelineThumbFrom.setAttribute('aria-valuemax', String(tickButtons.length - 1));
-  timelineThumbFrom.setAttribute('aria-valuenow', String(fromIdx));
-  timelineThumbFrom.title = `Baseline: ${timelineIterations[fromIdx]?.label ?? ''}`;
+  timelineThumbTo.style.top = `${toY}px`;
   timelineThumbTo.setAttribute('aria-valuemin', '0');
-  timelineThumbTo.setAttribute('aria-valuemax', String(tickButtons.length - 1));
-  timelineThumbTo.setAttribute('aria-valuenow', String(toIdx));
-  timelineThumbTo.title = `Target: ${timelineIterations[toIdx]?.label ?? ''}`;
+  timelineThumbTo.setAttribute('aria-valuemax', String(Math.max(0, centers.length - 1)));
+  timelineThumbTo.setAttribute('aria-valuenow', String(toDescIdx));
 
-  timelineRangeBar.style.left = `${Math.min(fromX, toX)}px`;
-  timelineRangeBar.style.width = `${Math.max(0, Math.abs(toX - fromX))}px`;
+  if (isDiffSel) {
+    // Compare Mode: A (red, older) and B (green, newer) strictly separated (toDescIdx < fromDescIdx)
+    timelineThumbTo.textContent = 'B';
+    timelineThumbTo.classList.add('is-diff-to');
+    timelineThumbTo.title = `Target / After (B): ${desc[toDescIdx]?.label ?? ''} — drag vertically`;
+
+    timelineThumbFrom.classList.remove('hidden');
+    timelineThumbFrom.classList.add('is-diff-from');
+    timelineThumbFrom.textContent = 'A';
+    timelineThumbFrom.style.top = `${fromY}px`;
+    timelineThumbFrom.setAttribute('aria-valuemin', '0');
+    timelineThumbFrom.setAttribute('aria-valuemax', String(Math.max(0, centers.length - 1)));
+    timelineThumbFrom.setAttribute('aria-valuenow', String(fromDescIdx));
+    timelineThumbFrom.title = `Base / Before (A): ${desc[fromDescIdx]?.label ?? ''} — drag vertically`;
+
+    timelineRangeBar.style.top = `${Math.min(toY, fromY)}px`;
+    timelineRangeBar.style.height = `${Math.max(0, Math.abs(fromY - toY))}px`;
+  } else {
+    // Single View Mode: show a single clean blue scrubber handle so A & B never stack on the same position
+    timelineThumbTo.textContent = '↕';
+    timelineThumbTo.classList.remove('is-diff-to');
+    timelineThumbTo.title = `Viewing ${desc[toDescIdx]?.label ?? ''} — drag vertically to scrub versions`;
+
+    timelineThumbFrom.classList.add('hidden');
+    timelineThumbFrom.classList.remove('is-diff-from');
+    timelineRangeBar.style.top = `${toY}px`;
+    timelineRangeBar.style.height = '0px';
+  }
 
   tickButtons.forEach((btn, idx) => {
-    btn.classList.toggle('active', idx === toIdx && !isDiffSel);
-    btn.classList.toggle('endpoint', isDiffSel && (idx === fromIdx || idx === toIdx));
-    btn.classList.toggle('in-range', isDiffSel && idx > fromIdx && idx < toIdx);
+    btn.classList.toggle('active', !isDiffSel && idx === toDescIdx);
+    btn.classList.toggle('endpoint-to', isDiffSel && idx === toDescIdx);
+    btn.classList.toggle('endpoint-from', isDiffSel && idx === fromDescIdx);
+    btn.classList.toggle('endpoint', isDiffSel && (idx === toDescIdx || idx === fromDescIdx));
+    btn.classList.toggle('in-range', isDiffSel && idx > toDescIdx && idx < fromDescIdx);
   });
 }
 
@@ -1418,40 +1633,135 @@ function scrollTimelineToTick(iterId: string): void {
     `.timeline-tick[data-iteration-id="${CSS.escape ? CSS.escape(iterId) : iterId}"]`
   );
   if (!target) return;
-  const viewLeft = timelineTrackScroll.scrollLeft;
-  const viewRight = viewLeft + timelineTrackScroll.clientWidth;
-  const targetLeft = target.offsetLeft;
-  const targetRight = targetLeft + target.offsetWidth;
-  if (targetLeft < viewLeft + 12) {
-    timelineTrackScroll.scrollLeft = Math.max(0, targetLeft - 24);
-  } else if (targetRight > viewRight - 12) {
-    timelineTrackScroll.scrollLeft = Math.max(0, targetRight - timelineTrackScroll.clientWidth + 24);
+  const viewTop = timelineTrackScroll.scrollTop;
+  const viewBottom = viewTop + timelineTrackScroll.clientHeight;
+  const targetTop = target.offsetTop;
+  const targetBottom = targetTop + target.offsetHeight;
+  if (targetTop < viewTop + 12) {
+    timelineTrackScroll.scrollTop = Math.max(0, targetTop - 20);
+  } else if (targetBottom > viewBottom - 12) {
+    timelineTrackScroll.scrollTop = Math.max(0, targetBottom - timelineTrackScroll.clientHeight + 20);
   }
 }
 
-function renderTimelineBar(scrollToActive = false): void {
-  if (!timelineBar || !timelineTicksEl) return;
-  if (timelineIterations.length === 0) {
-    timelineBar.classList.add('hidden');
-    updateHistoricalCustomizerGuard();
-    return;
-  }
-
-  timelineBar.classList.remove('hidden');
-  const effectiveSel = timelineDragSelection ?? timelineSelection;
-  const { fromIdx, toIdx } = getNormalizedSelectionIndices(effectiveSel);
-  const fromIter = timelineIterations[fromIdx];
-  const toIter = timelineIterations[toIdx];
-  const isDiffSel = Boolean(fromIter && toIter && fromIter.id !== toIter.id);
+function getRestorableIteration(
+  sel: TimelineSelection | null
+): IterationSummary | null {
+  if (isStandaloneMode || timelineIterations.length === 0) return null;
+  if (!currentProjectId && !(currentFileUri && canWriteFile)) return null;
   const latest = getLatestTimelineIteration();
+  if (!latest) return null;
+  const { fromIdx, toIdx } = getNormalizedSelectionIndices(sel);
+  const candidate = fromIdx !== toIdx ? timelineIterations[fromIdx] : timelineIterations[toIdx];
+  if (!candidate || candidate.id === latest.id || candidate.status !== 'ok') {
+    return null;
+  }
+  return candidate;
+}
 
+function updateHistoryReadouts(
+  desc: readonly IterationSummary[],
+  toDescIdx: number,
+  fromDescIdx: number
+): void {
+  const toIter = desc[toDescIdx];
+  const fromIter = desc[fromDescIdx];
+  const isDiffSel = Boolean(toIter && fromIter && toDescIdx < fromDescIdx);
+  const diffableCount = countDiffableIterations(timelineIterations);
+
+  if (historyCompareReadout) {
+    historyCompareReadout.classList.toggle('hidden', !isDiffSel);
+  }
+  if (historySingleReadout) {
+    historySingleReadout.classList.toggle('hidden', isDiffSel);
+  }
+  if (historyReadoutFrom && fromIter) {
+    historyReadoutFrom.textContent = fromIter.label;
+  }
+  if (historyReadoutTo && toIter) {
+    historyReadoutTo.textContent = toIter.label;
+  }
   if (timelineRangeBadge && toIter) {
     timelineRangeBadge.textContent = isDiffSel && fromIter
       ? `${fromIter.label} → ${toIter.label}`
       : toIter.label;
-    timelineRangeBadge.title = isDiffSel && fromIter
-      ? `Comparing ${fromIter.label} against ${toIter.label} (${timelineIterations.length} tracked)`
-      : `Iteration ${toIter.label} of ${timelineIterations.length}`;
+  }
+  if (btnTimelineCompareToggle) {
+    btnTimelineCompareToggle.disabled = diffableCount < 2;
+    btnTimelineCompareToggle.textContent = isDiffSel ? 'Single View' : 'Compare A → B';
+    btnTimelineCompareToggle.title =
+      diffableCount < 2
+        ? 'Need at least 2 successful iterations to compare'
+        : isDiffSel
+          ? 'Switch back to viewing a single version'
+          : 'Compare two distinct versions side-by-side (A ≠ B)';
+  }
+  if (historyFooterHint) {
+    historyFooterHint.textContent = isDiffSel
+      ? 'Drag A or B handles vertically (A ≠ B)'
+      : diffableCount >= 2
+        ? 'Click a version or Compare A → B'
+        : 'Render or iterate to build history';
+  }
+}
+
+function renderTimelineBar(scrollToActive = false): void {
+  const totalCount = timelineIterations.length;
+  if (historyCountBadge) {
+    historyCountBadge.textContent = String(totalCount);
+    historyCountBadge.classList.toggle('hidden', totalCount === 0);
+  }
+  if (historyEntrypointTag) {
+    const showTag = historyLoadedViaFileOpen && totalCount > 0;
+    historyEntrypointTag.classList.toggle('hidden', !showTag);
+    if (showTag) {
+      historyEntrypointTag.textContent = 'Loaded on open';
+    }
+  }
+
+  if (!timelineTicksEl) {
+    updateHistoricalCustomizerGuard();
+    return;
+  }
+
+  if (totalCount === 0) {
+    if (timelineEmpty) timelineEmpty.classList.remove('hidden');
+    if (timelineTrack) timelineTrack.classList.add('hidden');
+    if (timelineFollowPill) timelineFollowPill.classList.add('hidden');
+    if (btnTimelineRestore) btnTimelineRestore.classList.add('hidden');
+    if (btnTimelineClear) btnTimelineClear.classList.add('hidden');
+    if (btnHistoryStepOlder) btnHistoryStepOlder.disabled = true;
+    if (btnHistoryStepNewer) btnHistoryStepNewer.disabled = true;
+    if (btnTimelineCompareToggle) {
+      btnTimelineCompareToggle.disabled = true;
+      btnTimelineCompareToggle.textContent = 'Compare A → B';
+    }
+    if (historyCompareReadout) historyCompareReadout.classList.add('hidden');
+    if (historySingleReadout) historySingleReadout.classList.remove('hidden');
+    if (timelineRangeBadge) timelineRangeBadge.textContent = '—';
+    if (historyFooterHint) historyFooterHint.textContent = 'No versions tracked yet';
+    timelineTicksEl.innerHTML = '';
+    positionTimelineThumbsAndRange();
+    updateHistoricalCustomizerGuard();
+    return;
+  }
+
+  if (timelineEmpty) timelineEmpty.classList.add('hidden');
+  if (timelineTrack) timelineTrack.classList.remove('hidden');
+
+  const desc = getDisplayDescendingIterations();
+  const effectiveSel = timelineDragSelection ?? timelineSelection;
+  const { toDescIdx, fromDescIdx } = getSelectionDescIndices(effectiveSel, desc);
+  const toIter = desc[toDescIdx];
+  const isDiffSel = toDescIdx < fromDescIdx;
+
+  updateHistoryReadouts(desc, toDescIdx, fromDescIdx);
+
+  if (btnHistoryStepNewer) {
+    btnHistoryStepNewer.disabled = findNextDiffableDescIndex(desc, toDescIdx, -1) === -1;
+  }
+  if (btnHistoryStepOlder) {
+    btnHistoryStepOlder.disabled = findNextDiffableDescIndex(desc, toDescIdx, 1) === -1;
   }
 
   if (timelineFollowPill) {
@@ -1464,45 +1774,32 @@ function renderTimelineBar(scrollToActive = false): void {
     }
   }
 
-  if (btnTimelineDiffPrev) {
-    const prevDiffable =
-      !isDiffSel && toIter && isDiffableIteration(toIter)
-        ? findPreviousDiffableIteration(timelineIterations, toIter.id)
-        : null;
-    btnTimelineDiffPrev.classList.toggle('hidden', !prevDiffable);
-    if (prevDiffable) {
-      btnTimelineDiffPrev.textContent = `Diff vs ${prevDiffable.label}`;
-    }
-  }
-
-  const isDiffActive = isDiffSel || renderer3d.isDiffMode() || viewer2d.isDiffMode();
-  if (timelineLayerChips) {
-    timelineLayerChips.classList.toggle('hidden', !isDiffActive);
-  }
-
   if (btnTimelineRestore) {
-    const canRestore =
-      !isStandaloneMode &&
-      !isDiffSel &&
-      Boolean(toIter && latest && toIter.id !== latest.id && toIter.status === 'ok') &&
-      Boolean(currentProjectId || currentFileUri);
-    btnTimelineRestore.classList.toggle('hidden', !canRestore);
-    if (!canRestore || restoreDriftPendingIterId !== toIter?.id) {
+    const restorable = getRestorableIteration(effectiveSel);
+    btnTimelineRestore.classList.toggle('hidden', !restorable);
+    if (!restorable || restoreDriftPendingIterId !== restorable.id) {
       restoreDriftPendingIterId = null;
-      if (toIter) {
-        btnTimelineRestore.textContent = `Restore ${toIter.label}`;
+      if (restorable) {
+        btnTimelineRestore.textContent = `Restore ${restorable.label}`;
+        btnTimelineRestore.title = `Restore ${currentDisplayName} to ${restorable.label}`;
       }
     }
   }
 
   if (btnTimelineClear) {
-    const showClear = timelineIsInline && !isStandaloneMode && timelineIterations.length > 0;
+    const showClear = timelineIsInline && !isStandaloneMode && totalCount > 0;
     btnTimelineClear.classList.toggle('hidden', !showClear);
   }
 
   const pinCounts = summarizePinCountsByIteration(spatialPins);
+  const nowMs = Date.now();
   timelineTicksEl.innerHTML = '';
-  for (const iter of timelineIterations) {
+
+  for (let descIdx = 0; descIdx < desc.length; descIdx++) {
+    const iter = desc[descIdx];
+    const olderDiffableIdx = findNextDiffableDescIndex(desc, descIdx, 1);
+    const prevDiffable = olderDiffableIdx !== -1 ? desc[olderDiffableIdx] : undefined;
+
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'timeline-tick';
@@ -1511,34 +1808,82 @@ function renderTimelineBar(scrollToActive = false): void {
     btn.dataset.iterationId = iter.id;
     btn.dataset.status = iter.status;
     btn.dataset.trigger = iter.trigger;
+    btn.dataset.descIdx = String(descIdx);
     btn.title =
       iter.status === 'error'
         ? `${iter.label} — Failed render: ${iter.errorSummary || 'Syntax/geometry error'} (click to inspect logs)`
-        : `${iter.label} (${iter.trigger.replace('_', ' ')})${iter.triangleCount !== undefined ? ` · ${iter.triangleCount.toLocaleString()} tris` : ''}`;
+        : `${iter.label} (${formatIterationTriggerBadge(iter.trigger)})${iter.triangleCount !== undefined ? ` · ${iter.triangleCount.toLocaleString()} tris` : ''}`;
 
-    const node = document.createElement('span');
-    node.className = 'timeline-tick-node';
-    btn.appendChild(node);
+    const topRow = document.createElement('div');
+    topRow.className = 'timeline-tick-top';
+
+    const topLeft = document.createElement('span');
+    topLeft.className = 'timeline-tick-top-left';
 
     const lbl = document.createElement('span');
     lbl.className = 'timeline-tick-label';
     lbl.textContent = iter.label;
-    btn.appendChild(lbl);
+    topLeft.appendChild(lbl);
 
-    if (iter.status === 'error') {
-      const errBadge = document.createElement('span');
-      errBadge.className = 'timeline-tick-error-badge';
-      errBadge.textContent = '!';
-      btn.appendChild(errBadge);
-    }
+    const trig = document.createElement('span');
+    trig.className = 'timeline-tick-trigger';
+    trig.textContent = iter.status === 'error' ? 'Error' : formatIterationTriggerBadge(iter.trigger);
+    topLeft.appendChild(trig);
+
+    topRow.appendChild(topLeft);
+
+    const timeEl = document.createElement('span');
+    timeEl.className = 'timeline-tick-time';
+    timeEl.textContent =
+      iter.trigger === 'git_head' ? 'Git' : formatRelativeTimestamp(iter.timestamp, nowMs);
+    topRow.appendChild(timeEl);
+    btn.appendChild(topRow);
+
+    const bottomRow = document.createElement('div');
+    bottomRow.className = 'timeline-tick-bottom';
+
+    const metaRow = document.createElement('span');
+    metaRow.className = 'timeline-tick-meta';
+
+    const deltaEl = document.createElement('span');
+    deltaEl.className = 'timeline-tick-delta';
+    deltaEl.textContent =
+      iter.status === 'error' && iter.errorSummary
+        ? iter.errorSummary.slice(0, 32)
+        : formatIterationCardDelta(iter, prevDiffable);
+    metaRow.appendChild(deltaEl);
 
     const pinCount = pinCounts[iter.id] ?? 0;
     if (pinCount > 0) {
       const pinDot = document.createElement('span');
       pinDot.className = 'timeline-tick-pin-dot';
+      pinDot.textContent = `📍 ${pinCount}`;
       pinDot.title = `${pinCount} spatial pin${pinCount === 1 ? '' : 's'} on ${iter.label}`;
-      btn.appendChild(pinDot);
+      metaRow.appendChild(pinDot);
     }
+
+    bottomRow.appendChild(metaRow);
+
+    let roleText = '';
+    let roleCls = '';
+    if (!isDiffSel && descIdx === toDescIdx) {
+      roleText = 'Viewing';
+      roleCls = 'timeline-tick-role-single';
+    } else if (isDiffSel && descIdx === toDescIdx) {
+      roleText = 'Target (B)';
+      roleCls = 'timeline-tick-role-to';
+    } else if (isDiffSel && descIdx === fromDescIdx) {
+      roleText = 'Base (A)';
+      roleCls = 'timeline-tick-role-from';
+    }
+    if (roleText) {
+      const roleEl = document.createElement('span');
+      roleEl.className = `timeline-tick-role ${roleCls}`;
+      roleEl.textContent = roleText;
+      bottomRow.appendChild(roleEl);
+    }
+
+    btn.appendChild(bottomRow);
 
     btn.addEventListener('click', () => {
       pendingNewIterationId = null;
@@ -1552,23 +1897,24 @@ function renderTimelineBar(scrollToActive = false): void {
   }
 
   positionTimelineThumbsAndRange();
+  syncSplitWipeUi();
   updateHistoricalCustomizerGuard();
   if (scrollToActive && toIter) {
     scrollTimelineToTick(toIter.id);
   }
 }
 
-function findClosestDiffableTickIndex(clientX: number): number {
-  if (!timelineTicksEl) return 0;
+function findClosestCardDescIndex(clientY: number, onlyDiffable: boolean): number {
+  if (!timelineTicksEl) return -1;
+  const desc = getDisplayDescendingIterations();
   const tickButtons = Array.from(timelineTicksEl.querySelectorAll<HTMLButtonElement>('.timeline-tick'));
   let bestIdx = -1;
   let bestDist = Infinity;
-  for (let i = 0; i < tickButtons.length; i++) {
-    const iter = timelineIterations[i];
-    if (!isDiffableIteration(iter)) continue;
+  for (let i = 0; i < tickButtons.length && i < desc.length; i++) {
+    if (onlyDiffable && !isDiffableIteration(desc[i])) continue;
     const rect = tickButtons[i].getBoundingClientRect();
-    const cx = rect.left + rect.width / 2;
-    const dist = Math.abs(clientX - cx);
+    const cy = rect.top + rect.height / 2;
+    const dist = Math.abs(clientY - cy);
     if (dist < bestDist) {
       bestDist = dist;
       bestIdx = i;
@@ -1609,6 +1955,8 @@ function previewInstantDragOverlay(fromId: string, toId: string): void {
   if (fromCached.mode !== toCached.mode) return;
 
   const rangeLabel = `${fromIter.label}→${toIter.label}`;
+  activeDiffFromLabel = fromIter.label;
+  activeDiffToLabel = toIter.label;
   if (fromCached.mode === '3d') {
     try {
       const headMesh = parseOffMesh(fromCached.dataText);
@@ -1629,10 +1977,11 @@ function previewInstantDragOverlay(fromId: string, toId: string): void {
       currentBounds = stats.combinedBounds;
       currentTriangleCount = currentMesh.triangleCount;
       hudFile.textContent = `${currentDisplayName} (${rangeLabel})`;
-      diffRefLabel.textContent = fromIter.label;
+      diffRefLabel.textContent = 'Removed';
       hudDiff.classList.remove('hidden');
       renderer3d.setDiffMeshes(currentMesh, headMesh, true, activeDiffMode);
       renderer3d.setDiffLayerVisibility(diffLayerVisibility);
+      syncSplitWipeUi();
       hudStats.textContent = formatThreeWayDiffHudStats(stats, activeDiffMode, rangeLabel);
     } catch {
       // Ignore parse issues during drag scrub
@@ -1647,9 +1996,18 @@ function previewInstantDragOverlay(fromId: string, toId: string): void {
       activeDiffRangeLabel = rangeLabel;
       activeIterationId = toIter.id;
       hudFile.textContent = `${currentDisplayName} (${rangeLabel})`;
-      diffRefLabel.textContent = fromIter.label;
+      diffRefLabel.textContent = 'Removed';
       hudDiff.classList.remove('hidden');
-      viewer2d.setDiffSvgs('', toCached.dataText, fromCached.dataText, diffLayerVisibility, true);
+      viewer2d.setDiffSvgs(
+        '',
+        toCached.dataText,
+        fromCached.dataText,
+        diffLayerVisibility,
+        true,
+        fromCached.dataText,
+        toCached.dataText
+      );
+      syncSplitWipeUi();
       hudStats.textContent = `2D Diff ${rangeLabel} (Overlay preview)`;
     } catch {
       // Ignore parse issues during drag scrub
@@ -1817,10 +2175,49 @@ async function loadIterationDiff(
 }
 
 async function handleRestoreSelectedIteration(): Promise<void> {
-  if (isStandaloneMode || !currentModelKey || !timelineSelection) return;
-  const iterId = timelineSelection.toId;
-  const iter = timelineIterations.find((it) => it.id === iterId);
-  if (!iter || iter.status !== 'ok') return;
+  if (isStandaloneMode || !currentModelKey) return;
+  const iter = getRestorableIteration(timelineSelection);
+  if (!iter) return;
+  const iterId = iter.id;
+
+  // Direct .scad file open (view_scad_file): fetch historical source & write via host resource write
+  if (!currentProjectId && currentFileUri && canWriteFile) {
+    const gen = ++renderGeneration;
+    setSpinner(true, `Restoring ${iter.label}...`, false);
+    try {
+      const iterRes = await rpcRequest('tools/call', {
+        name: 'render_scad',
+        arguments: {
+          action: 'get_iteration',
+          modelKey: currentModelKey,
+          iterationId: iterId,
+        },
+      });
+      if (gen !== renderGeneration) return;
+      const iterSc = iterRes.structuredContent as RenderPayload | undefined;
+      if (!iterSc?.ok || typeof iterSc.sourceCode !== 'string') {
+        setSpinner(false);
+        renderConsoleLogs([], `Restore failed: could not load source for ${iter.label}.`);
+        return;
+      }
+      await rpcRequest('com.google.antigravity/resources/write', {
+        uri: currentFileUri,
+        text: iterSc.sourceCode,
+      });
+      if (gen !== renderGeneration) return;
+      currentSourceCode = iterSc.sourceCode;
+      setSpinner(false);
+      renderConsoleLogs([
+        { severity: 'info', message: `Restored ${currentDisplayName} to ${iter.label}.` },
+      ]);
+      await requestServerRender(true, 'manual');
+    } catch (err) {
+      if (gen !== renderGeneration) return;
+      setSpinner(false);
+      renderConsoleLogs([], `Restore failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return;
+  }
 
   const force = restoreDriftPendingIterId === iterId;
   const gen = ++renderGeneration;
@@ -1948,6 +2345,72 @@ async function refreshTimelineListFromServer(): Promise<void> {
   }
 }
 
+async function hydrateHistoryForOpenedFile(
+  displayName: string,
+  sourceCode: string,
+  expectedFileUri: string
+): Promise<void> {
+  if (isStandaloneMode) return;
+  try {
+    const res = await rpcRequest('tools/call', {
+      name: 'render_scad',
+      arguments: {
+        action: 'list_iterations',
+        displayName,
+        code: sourceCode,
+      },
+    });
+    if (currentFileUri !== expectedFileUri || currentProjectId !== null) return;
+    const sc = res.structuredContent as
+      | {
+          ok?: boolean;
+          modelKey?: string;
+          hasGitHead?: boolean;
+          isInline?: boolean;
+          iterations?: IterationSummary[];
+          persistedPins?: SpatialPin[];
+        }
+      | undefined;
+    if (sc?.ok && Array.isArray(sc.iterations) && sc.iterations.length > 0) {
+      if (sc.modelKey) {
+        currentModelKey = sc.modelKey;
+      }
+      timelineIterations = sc.iterations;
+      timelineHasGitHead = Boolean(sc.hasGitHead);
+      timelineIsInline = Boolean(sc.isInline);
+      historyLoadedViaFileOpen = true;
+      const latest = getLatestTimelineIteration();
+      if (latest) {
+        timelineSelection = { fromId: latest.id, toId: latest.id };
+        activeIterationId = latest.id;
+        if (latest.depsSha256) {
+          latestRecordedDepsSha256 = latest.depsSha256;
+        }
+      }
+      if (spatialPins.length === 0 && Array.isArray(sc.persistedPins) && sc.persistedPins.length > 0) {
+        hydratePersistedPins(sc.persistedPins);
+      }
+      renderTimelineBar(true);
+      if (!historyDrawerUserToggled && !historyDrawerOpen) {
+        setHistoryDrawerOpen(true, false);
+      }
+    } else {
+      historyLoadedViaFileOpen = false;
+      renderTimelineBar(false);
+    }
+  } catch {
+    // Non-fatal if persisted history lookup fails
+  }
+}
+
+function maybeAutoOpenHistoryDrawer(isDiffPayload: boolean): void {
+  if (historyDrawerUserToggled || historyDrawerOpen) return;
+  if (!customizerDrawer.classList.contains('hidden')) return;
+  if (timelineIterations.length >= 2 || (isDiffPayload && timelineIterations.length > 0)) {
+    setHistoryDrawerOpen(true, false);
+  }
+}
+
 function syncTimelineFromPayload(
   payload: RenderPayload,
   isExternalToolResult: boolean
@@ -1971,6 +2434,7 @@ function syncTimelineFromPayload(
     activeIterationId = null;
     activeDiffRangeLabel = null;
     restoreDriftPendingIterId = null;
+    historyLoadedViaFileOpen = false;
     clearAllPins(false);
   }
   if (nextModelKey) {
@@ -1991,6 +2455,9 @@ function syncTimelineFromPayload(
   timelineIterations = tl.iterations;
   timelineHasGitHead = Boolean(tl.hasGitHead);
   timelineIsInline = Boolean(tl.isInline);
+  if (isExternalToolResult) {
+    historyLoadedViaFileOpen = false;
+  }
 
   const latestIter = getLatestTimelineIteration();
   if (latestIter?.depsSha256) {
@@ -2010,6 +2477,7 @@ function syncTimelineFromPayload(
     activeIterationId = payload.toIterationId;
     pendingNewIterationId = null;
     renderTimelineBar(false);
+    maybeAutoOpenHistoryDrawer(true);
     return { skipViewportOverwrite: false, switchedModel };
   }
 
@@ -2032,16 +2500,19 @@ function syncTimelineFromPayload(
 
     if (follow.action === 'stay_notify') {
       renderTimelineBar(false);
+      maybeAutoOpenHistoryDrawer(false);
       return { skipViewportOverwrite: true, switchedModel };
     }
     if (follow.action === 'slide_diff') {
       activeIterationId = follow.selection.toId;
       renderTimelineBar(true);
+      maybeAutoOpenHistoryDrawer(true);
       return { skipViewportOverwrite: true, slideDiffTo: follow.selection, switchedModel };
     }
     // follow_single or init
     activeIterationId = follow.selection.toId;
     renderTimelineBar(true);
+    maybeAutoOpenHistoryDrawer(false);
     return { skipViewportOverwrite: false, switchedModel };
   }
 
@@ -2051,6 +2522,7 @@ function syncTimelineFromPayload(
     pendingNewIterationId = null;
   }
   renderTimelineBar(true);
+  maybeAutoOpenHistoryDrawer(Boolean(payload.isDiff));
   return { skipViewportOverwrite: false, switchedModel };
 }
 
@@ -2226,9 +2698,28 @@ function applyRenderResult(
     const rangeLabel =
       payload.fromLabel && payload.toLabel ? `${payload.fromLabel}→${payload.toLabel}` : `${fromLabel}→${toLabel}`;
     activeDiffRef = fromLabel;
+    activeDiffFromLabel = fromLabel;
+    activeDiffToLabel = toLabel;
     activeDiffRangeLabel = rangeLabel;
     activeDiffComputationMode = payload.computationMode ?? 'overlay';
     activeDiffMode = 'overlay';
+
+    if (payload.fromIterationId) {
+      cacheViewerMesh(
+        currentModelKey,
+        payload.fromIterationId,
+        payload.mode === '2d' ? '2d' : '3d',
+        payload.headDataText
+      );
+    }
+    if (payload.toIterationId) {
+      cacheViewerMesh(
+        currentModelKey,
+        payload.toIterationId,
+        payload.mode === '2d' ? '2d' : '3d',
+        payload.dataText
+      );
+    }
 
     if (payload.mode === '2d') {
       currentMode = '2d';
@@ -2248,14 +2739,16 @@ function applyRenderResult(
           addedSvg,
           removedSvg,
           diffLayerVisibility,
-          sameModelPreserveCamera
+          sameModelPreserveCamera,
+          payload.headDataText,
+          payload.dataText
         );
         hudFile.textContent = `${currentDisplayName} (${rangeLabel})`;
-        diffRefLabel.textContent = fromLabel;
+        diffRefLabel.textContent = 'Removed';
         hudDiff.classList.remove('hidden');
         btnDiff.classList.add('active');
-        if (timelineLayerChips) timelineLayerChips.classList.remove('hidden');
         applyDiffLayerVisibilityUi();
+        syncSplitWipeUi();
         const fallbackNote = payload.fallbackReason ? ` (Overlay: ${payload.fallbackReason})` : '';
         hudStats.textContent = `2D Diff ${rangeLabel}${fallbackNote} · ${Math.round(payload.durationMs ?? 0)} ms`;
         syncPinsAfterRender(wasExternal, '2d', timelineSync.switchedModel);
@@ -2304,7 +2797,7 @@ function applyRenderResult(
       currentBounds = threeWayStats.combinedBounds;
       currentTriangleCount = currentMesh.triangleCount;
       hudFile.textContent = `${currentDisplayName} (${rangeLabel})`;
-      diffRefLabel.textContent = fromLabel;
+      diffRefLabel.textContent = 'Removed';
       renderer3d.resize();
       if (isThreeWay) {
         renderer3d.setThreeWayDiffMeshes(
@@ -2323,7 +2816,6 @@ function applyRenderResult(
       applyDiffLayerVisibilityUi();
       hudDiff.classList.remove('hidden');
       btnDiff.classList.add('active');
-      if (timelineLayerChips) timelineLayerChips.classList.remove('hidden');
       setDiffUiMode('overlay');
       syncPinsAfterRender(wasExternal, '3d', timelineSync.switchedModel);
       updateHistoricalCustomizerGuard();
@@ -2395,6 +2887,7 @@ function setDiffUiMode(mode: DiffDisplayMode): void {
     btn.classList.toggle('active', btn.dataset.diffMode === mode);
   });
   renderer3d.setDiffDisplayMode(mode);
+  syncSplitWipeUi();
   if (activeDiffStats) {
     if ('computationMode' in activeDiffStats) {
       hudStats.textContent = formatThreeWayDiffHudStats(
@@ -2414,7 +2907,8 @@ function exitDiffMode(restoreNormal = true): void {
   activeDiffComputationMode = 'overlay';
   hudDiff.classList.add('hidden');
   btnDiff.classList.remove('active');
-  if (timelineLayerChips) timelineLayerChips.classList.add('hidden');
+  renderer3d.setSplitWipeMode(false);
+  viewer2d.setSplitWipeMode(false);
   if (restoreNormal) {
     renderer3d.clearDiffMode();
     if (timelineSelection && timelineSelection.fromId !== timelineSelection.toId) {
@@ -2432,6 +2926,7 @@ function exitDiffMode(restoreNormal = true): void {
     rebuildPinMarkers();
     updateHistoricalCustomizerGuard();
   }
+  syncSplitWipeUi();
 }
 
 async function requestServerDiff(): Promise<void> {
@@ -2946,8 +3441,19 @@ async function loadAntigravityFile(name: string, resourceUri: string): Promise<v
   const gen = ++renderGeneration;
   currentFileUri = resourceUri;
   currentProjectId = null;
+  currentModelKey = null;
   currentDisplayName = name;
-  clearAllPins();
+  timelineIterations = [];
+  timelineSelection = null;
+  pendingNewIterationId = null;
+  activeIterationId = null;
+  activeDiffRangeLabel = null;
+  restoreDriftPendingIterId = null;
+  historyLoadedViaFileOpen = false;
+  historyDrawerUserToggled = false;
+  viewerMeshCache.clear();
+  clearAllPins(false);
+  renderTimelineBar(false);
   lastModelIdentity = resourceUri;
   hudFile.textContent = name;
   setSpinner(true, `Loading ${name}...`);
@@ -2969,6 +3475,8 @@ async function loadAntigravityFile(name: string, resourceUri: string): Promise<v
     }
     customizerOverrides = {};
     customizerSchemaKey = '';
+    // Match & hydrate persisted Design History immediately in parallel with WASM render
+    void hydrateHistoryForOpenedFile(name, currentSourceCode, resourceUri);
     await requestServerRender(false);
   } catch (err) {
     if (gen !== renderGeneration) return;
@@ -3046,6 +3554,7 @@ function toggleXRayDisplay(): void {
   xrayMode = !xrayMode;
   renderer3d.setXRayMode(xrayMode);
   updateDisplayPopoverUi();
+  syncSplitWipeUi();
   if (spatialPins.length > 0) {
     updatePinOverlayPositions(true);
   }
@@ -3217,7 +3726,112 @@ document.querySelectorAll<HTMLButtonElement>('.diff-mode-btn').forEach((btn) => 
   });
 });
 
-// Timeline bar controls: layer chips, follow pill, diff-prev, restore, clear, dual thumbs
+// Viewport Diff Mode Switcher & Live Split Wipe Curtain
+btnDiffViewSplit?.addEventListener('click', () => setDiffViewStyle('split'));
+btnDiffViewCsg?.addEventListener('click', () => setDiffViewStyle('csg'));
+btnDiffXRay?.addEventListener('click', () => toggleXRayDisplay());
+btnSplitRightToggle?.addEventListener('click', () => toggleSplitWipeRightMode());
+
+if (splitCurtain) {
+  splitCurtain.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    splitCurtainDragging = true;
+    splitCurtain.classList.add('dragging');
+    try {
+      splitCurtain.setPointerCapture(e.pointerId);
+    } catch {
+      // Non-fatal in minimal DOM shims
+    }
+    updateSplitWipeRatioFromClientX(e.clientX);
+  });
+
+  splitCurtain.addEventListener('pointermove', (e) => {
+    if (!splitCurtainDragging) return;
+    e.preventDefault();
+    e.stopPropagation();
+    updateSplitWipeRatioFromClientX(e.clientX);
+  });
+
+  const endSplitCurtainDrag = (e: PointerEvent): void => {
+    if (!splitCurtainDragging) return;
+    splitCurtainDragging = false;
+    splitCurtain.classList.remove('dragging');
+    try {
+      if (splitCurtain.hasPointerCapture(e.pointerId)) {
+        splitCurtain.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  splitCurtain.addEventListener('pointerup', endSplitCurtainDrag);
+  splitCurtain.addEventListener('pointercancel', endSplitCurtainDrag);
+
+  splitCurtain.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      splitWipeRatio = Math.max(0.05, splitWipeRatio - 0.05);
+      syncSplitWipeUi();
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      splitWipeRatio = Math.min(0.95, splitWipeRatio + 0.05);
+      syncSplitWipeUi();
+    }
+  });
+}
+
+// Right-Side Design History Drawer Controls
+btnHistory?.addEventListener('click', () => {
+  setHistoryDrawerOpen(!historyDrawerOpen, true);
+});
+btnHistoryClose?.addEventListener('click', () => {
+  setHistoryDrawerOpen(false, true);
+});
+
+btnHistoryStepOlder?.addEventListener('click', () => {
+  const desc = getDisplayDescendingIterations();
+  if (desc.length === 0) return;
+  const { toDescIdx } = getSelectionDescIndices(timelineSelection, desc);
+  const nextIdx = findNextDiffableDescIndex(desc, toDescIdx, 1);
+  if (nextIdx === -1) return;
+  const targetId = desc[nextIdx].id;
+  commitTimelineSelection({ fromId: targetId, toId: targetId });
+});
+
+btnHistoryStepNewer?.addEventListener('click', () => {
+  const desc = getDisplayDescendingIterations();
+  if (desc.length === 0) return;
+  const { toDescIdx } = getSelectionDescIndices(timelineSelection, desc);
+  const nextIdx = findNextDiffableDescIndex(desc, toDescIdx, -1);
+  if (nextIdx === -1) return;
+  const targetId = desc[nextIdx].id;
+  commitTimelineSelection({ fromId: targetId, toId: targetId });
+});
+
+btnTimelineCompareToggle?.addEventListener('click', () => {
+  const desc = getDisplayDescendingIterations();
+  if (desc.length < 2) return;
+  const { toDescIdx, fromDescIdx } = getSelectionDescIndices(timelineSelection, desc);
+  if (toDescIdx < fromDescIdx) {
+    // Exit Compare Mode -> Single View on Target (B)
+    const targetId = desc[toDescIdx]?.id;
+    if (targetId) {
+      commitTimelineSelection({ fromId: targetId, toId: targetId });
+    }
+    return;
+  }
+  // Enter Compare Mode -> strictly distinct A & B pair (toDescIdx < fromDescIdx)
+  const pair = findDistinctComparePairForAnchor(desc, toDescIdx);
+  if (!pair) return;
+  commitTimelineSelection({
+    fromId: desc[pair.fromDescIdx].id,
+    toId: desc[pair.toDescIdx].id,
+  });
+});
+
+// Diff layer chips, follow pill, restore, clear, vertical non-overlapping dual thumbs
 document.querySelectorAll<HTMLButtonElement>('.timeline-layer-chip').forEach((chip) => {
   chip.addEventListener('click', () => {
     const layer = chip.dataset.layer as keyof DiffLayerVisibility | undefined;
@@ -3238,14 +3852,6 @@ timelineFollowPill?.addEventListener('click', () => {
   timelineSelection = { fromId: targetId, toId: targetId };
   renderTimelineBar(true);
   void loadIterationById(targetId, true);
-});
-
-btnTimelineDiffPrev?.addEventListener('click', () => {
-  const curId = timelineSelection?.toId || activeIterationId || getLatestTimelineIteration()?.id;
-  if (!curId) return;
-  const prev = findPreviousDiffableIteration(timelineIterations, curId);
-  if (!prev) return;
-  commitTimelineSelection({ fromId: prev.id, toId: curId });
 });
 
 btnTimelineRestore?.addEventListener('click', () => {
@@ -3283,31 +3889,49 @@ function bindTimelineThumbInteraction(
 
   thumbEl.addEventListener('pointermove', (e) => {
     if (timelineDraggingThumb !== which || !timelineDragSelection) return;
-    const idx = findClosestDiffableTickIndex(e.clientX);
-    if (idx < 0 || !timelineIterations[idx]) return;
-    const pickedId = timelineIterations[idx].id;
-    const nextSel: TimelineSelection =
-      which === 'from'
-        ? { fromId: pickedId, toId: timelineDragSelection.toId }
-        : { fromId: timelineDragSelection.fromId, toId: pickedId };
+    const desc = getDisplayDescendingIterations();
+    if (desc.length === 0) return;
 
+    const { toDescIdx, fromDescIdx } = getSelectionDescIndices(timelineDragSelection, desc);
+    const isCompareDrag = toDescIdx < fromDescIdx;
+
+    let nextToDescIdx = toDescIdx;
+    let nextFromDescIdx = fromDescIdx;
+    if (isCompareDrag) {
+      const candidate = findClosestCardDescIndex(e.clientY, false);
+      if (candidate < 0) return;
+      const clamped = clampVerticalCompareDragIndex(desc, candidate, toDescIdx, fromDescIdx, which);
+      if (clamped < 0) return;
+      if (which === 'to') {
+        nextToDescIdx = clamped;
+      } else {
+        nextFromDescIdx = clamped;
+      }
+      // Strict invariant: A & B may NEVER occupy the same position
+      if (nextToDescIdx >= nextFromDescIdx) {
+        return;
+      }
+    } else {
+      const candidate = findClosestCardDescIndex(e.clientY, true);
+      if (candidate < 0) return;
+      nextToDescIdx = candidate;
+      nextFromDescIdx = candidate;
+    }
+
+    const nextFromId = desc[nextFromDescIdx]?.id ?? '';
+    const nextToId = desc[nextToDescIdx]?.id ?? '';
     if (
-      nextSel.fromId === timelineDragSelection.fromId &&
-      nextSel.toId === timelineDragSelection.toId
+      !nextFromId ||
+      !nextToId ||
+      (nextFromId === timelineDragSelection.fromId && nextToId === timelineDragSelection.toId)
     ) {
       return;
     }
-    timelineDragSelection = nextSel;
-    const { fromIdx, toIdx } = getNormalizedSelectionIndices(nextSel);
-    const orderedFrom = timelineIterations[fromIdx]?.id ?? pickedId;
-    const orderedTo = timelineIterations[toIdx]?.id ?? pickedId;
+
+    timelineDragSelection = { fromId: nextFromId, toId: nextToId };
     positionTimelineThumbsAndRange();
-    if (timelineRangeBadge) {
-      const fLabel = timelineIterations[fromIdx]?.label ?? '';
-      const tLabel = timelineIterations[toIdx]?.label ?? '';
-      timelineRangeBadge.textContent = orderedFrom === orderedTo ? tLabel : `${fLabel} → ${tLabel}`;
-    }
-    previewInstantDragOverlay(orderedFrom, orderedTo);
+    updateHistoryReadouts(desc, nextToDescIdx, nextFromDescIdx);
+    previewInstantDragOverlay(nextFromId, nextToId);
   });
 
   const endThumbDrag = (e: PointerEvent): void => {
@@ -3335,43 +3959,45 @@ function bindTimelineThumbInteraction(
   thumbEl.addEventListener('pointercancel', endThumbDrag);
 
   thumbEl.addEventListener('keydown', (e) => {
-    if (timelineIterations.length === 0) return;
-    let delta = 0;
-    if (e.key === 'ArrowLeft') delta = -1;
-    else if (e.key === 'ArrowRight') delta = 1;
-    else if (e.key === 'Home') delta = -timelineIterations.length;
-    else if (e.key === 'End') delta = timelineIterations.length;
-    else return;
+    const desc = getDisplayDescendingIterations();
+    if (desc.length === 0) return;
 
-    e.preventDefault();
-    const { fromIdx, toIdx } = getNormalizedSelectionIndices(timelineSelection);
-    let cur = which === 'from' ? fromIdx : toIdx;
-    const step = delta < 0 ? -1 : 1;
-    if (e.key === 'Home') {
-      cur = timelineIterations.findIndex((it) => isDiffableIteration(it));
+    let candidate = -1;
+    const { toDescIdx, fromDescIdx } = getSelectionDescIndices(timelineSelection, desc);
+    const isCompare = toDescIdx < fromDescIdx;
+    const curDesc = which === 'from' ? fromDescIdx : toDescIdx;
+
+    if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+      candidate = findNextDiffableDescIndex(desc, curDesc, -1);
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
+      candidate = findNextDiffableDescIndex(desc, curDesc, 1);
+    } else if (e.key === 'Home') {
+      candidate = desc.findIndex((it) => isDiffableIteration(it));
     } else if (e.key === 'End') {
-      for (let i = timelineIterations.length - 1; i >= 0; i--) {
-        if (isDiffableIteration(timelineIterations[i])) {
-          cur = i;
+      for (let i = desc.length - 1; i >= 0; i--) {
+        if (isDiffableIteration(desc[i])) {
+          candidate = i;
           break;
         }
       }
     } else {
-      let next = cur + step;
-      while (next >= 0 && next < timelineIterations.length && !isDiffableIteration(timelineIterations[next])) {
-        next += step;
-      }
-      if (next >= 0 && next < timelineIterations.length) {
-        cur = next;
-      }
+      return;
     }
-    if (cur < 0 || cur >= timelineIterations.length) return;
-    const pickedId = timelineIterations[cur].id;
-    const nextSel: TimelineSelection =
-      which === 'from'
-        ? { fromId: pickedId, toId: timelineIterations[toIdx]?.id ?? pickedId }
-        : { fromId: timelineIterations[fromIdx]?.id ?? pickedId, toId: pickedId };
-    commitTimelineSelection(nextSel);
+
+    e.preventDefault();
+    if (candidate < 0) return;
+
+    if (isCompare) {
+      const clamped = clampVerticalCompareDragIndex(desc, candidate, toDescIdx, fromDescIdx, which);
+      if (clamped < 0) return;
+      const nextTo = which === 'to' ? clamped : toDescIdx;
+      const nextFrom = which === 'from' ? clamped : fromDescIdx;
+      if (nextTo >= nextFrom) return;
+      commitTimelineSelection({ fromId: desc[nextFrom].id, toId: desc[nextTo].id });
+    } else {
+      const pickedId = desc[candidate].id;
+      commitTimelineSelection({ fromId: pickedId, toId: pickedId });
+    }
   });
 }
 
@@ -3387,7 +4013,11 @@ exportSelect.addEventListener('change', () => {
 btnCustomizer.addEventListener('click', () => {
   const hidden = customizerDrawer.classList.toggle('hidden');
   btnCustomizer.classList.toggle('active', !hidden);
-  renderer3d.resize();
+  if (!hidden && historyDrawerOpen) {
+    setHistoryDrawerOpen(false, true);
+  } else {
+    renderer3d.resize();
+  }
 });
 btnCustomizerReset.addEventListener('click', () => {
   if (isViewingHistoricalIteration()) return;
@@ -3475,6 +4105,9 @@ const resizeObserver = new ResizeObserver(() => {
   positionTimelineThumbsAndRange();
 });
 resizeObserver.observe(viewportContainer);
+if (timelineTicksEl) {
+  resizeObserver.observe(timelineTicksEl);
+}
 
 window.addEventListener('unload', () => {
   if (pinRaycastTimer) clearTimeout(pinRaycastTimer);

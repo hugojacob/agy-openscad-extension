@@ -3,7 +3,7 @@
 // Licensed under the MIT License. See LICENSE for details.
 
 import { DEFAULT_DIFF_LAYER_VISIBILITY } from '../shared/iterationHistory.ts';
-import type { DiffChannelRole, DiffLayerVisibility } from '../shared/protocol.ts';
+import type { DiffChannelRole, DiffLayerVisibility, SplitWipeRightMode } from '../shared/protocol.ts';
 
 const FORBIDDEN_SVG_TAGS = new Set([
   'script',
@@ -41,6 +41,7 @@ const FORBIDDEN_SVG_ATTR_LOCALS = new Set([
   'ping',
   'data-diff-layer',
   'data-diff-svg',
+  'data-split-role',
   'data-orig-fill',
 ]);
 
@@ -371,13 +372,101 @@ function applyDiffStyleToSvgSubtree(
   });
 }
 
+function parseAndSanitizeViewer2dSvg(
+  rawSvg: string,
+  errorMsg: string
+): { svgEl: SVGSVGElement; viewBox: SvgViewBox | null } {
+  const parser = new DOMParser();
+  const parsedDoc = parser.parseFromString(rawSvg, 'image/svg+xml');
+  const parseError = parsedDoc.querySelector('parsererror');
+  const rootEl = parsedDoc.documentElement;
+  if (
+    parseError ||
+    !rootEl ||
+    rootEl.localName.toLowerCase() !== 'svg' ||
+    (rootEl.namespaceURI && rootEl.namespaceURI !== SVG_DIFF_NAMESPACE)
+  ) {
+    throw new Error(errorMsg);
+  }
+  const svgEl = rootEl as unknown as SVGSVGElement;
+  sanitizeSvgElement(svgEl);
+  const viewBox = parseSvgViewBox(
+    svgEl.getAttribute('viewBox'),
+    svgEl.getAttribute('width'),
+    svgEl.getAttribute('height')
+  );
+  return { svgEl, viewBox };
+}
+
+function styleViewer2dNeutralSvgShapes(root: Element): void {
+  const shapes = root.querySelectorAll(SVG_DIFF_SHAPE_SELECTOR);
+  shapes.forEach((el) => {
+    const tag = el.localName.toLowerCase();
+    const fill = (el.getAttribute('fill') ?? '').trim().toLowerCase();
+    if (tag === 'line' || tag === 'polyline') {
+      el.setAttribute('fill', 'none');
+    } else if (!fill || fill === 'lightgray') {
+      el.setAttribute('fill', 'rgba(249, 215, 44, 0.85)');
+    }
+    el.setAttribute('stroke', '#38bdf8');
+    el.setAttribute('vector-effect', 'non-scaling-stroke');
+  });
+}
+
+function buildUnifiedSplitSideSvg(
+  role: 'before' | 'after',
+  unified: SvgViewBox,
+  sourceEl: SVGSVGElement | null,
+  fallbackGroups: readonly Element[]
+): SVGSVGElement {
+  const sideSvg = document.createElementNS(SVG_DIFF_NAMESPACE, 'svg') as unknown as SVGSVGElement;
+  sideSvg.setAttribute('xmlns', SVG_DIFF_NAMESPACE);
+  sideSvg.setAttribute('version', '1.1');
+  sideSvg.setAttribute('class', 'viewer2d-split-svg');
+  sideSvg.setAttribute('data-split-role', role);
+  const vbMinX = formatViewer2dSvgNum(unified.minX);
+  const vbMinY = formatViewer2dSvgNum(unified.minY);
+  const vbW = formatViewer2dSvgNum(unified.width);
+  const vbH = formatViewer2dSvgNum(unified.height);
+  sideSvg.setAttribute('viewBox', `${vbMinX} ${vbMinY} ${vbW} ${vbH}`);
+  sideSvg.setAttribute('width', `${vbW}${unified.unit}`);
+  sideSvg.setAttribute('height', `${vbH}${unified.unit}`);
+  sideSvg.style.display = 'block';
+  sideSvg.style.overflow = 'visible';
+
+  if (sourceEl) {
+    for (const child of Array.from(sourceEl.children)) {
+      if (child.localName.toLowerCase() === 'title') {
+        continue;
+      }
+      sideSvg.appendChild(document.importNode(child, true));
+    }
+  } else {
+    for (const grp of fallbackGroups) {
+      const cloned = document.importNode(grp, true) as Element;
+      cloned.removeAttribute('data-diff-layer');
+      cloned.removeAttribute('display');
+      sideSvg.appendChild(cloned);
+    }
+  }
+
+  styleViewer2dNeutralSvgShapes(sideSvg);
+  return sideSvg;
+}
+
 /**
  * Interactive 2D SVG pan/zoom viewer for 2D OpenSCAD models (automatic fallback
- * when OpenSCAD reports the top-level object is 2D), including 3-layer boolean diffs.
+ * when OpenSCAD reports the top-level object is 2D), including 3-layer boolean diffs
+ * and synchronized Split Wipe comparison.
  */
 export class Viewer2D {
   private readonly container: HTMLElement;
+  private primaryPane: HTMLDivElement;
   private svgHost: HTMLDivElement;
+  private splitBeforePane: HTMLDivElement;
+  private splitBeforeHost: HTMLDivElement;
+  private splitAfterPane: HTMLDivElement;
+  private splitAfterHost: HTMLDivElement;
   private scale = 1;
   private offsetX = 0;
   private offsetY = 0;
@@ -386,14 +475,41 @@ export class Viewer2D {
   private lastY = 0;
   private isDiffModeActive = false;
   private diffLayerVisibility: DiffLayerVisibility = { ...DEFAULT_DIFF_LAYER_VISIBILITY };
+  private splitWipeEnabled = false;
+  private splitWipeRatio = 0.5;
+  private splitWipeRightMode: SplitWipeRightMode = 'csg';
+  private hasSplitBeforeSvg = false;
+  private hasSplitAfterSvg = false;
   private isLightTheme = false;
   private themeOverride: boolean | null = null;
 
   constructor(container: HTMLElement) {
     this.container = container;
+
+    this.primaryPane = document.createElement('div');
+    this.primaryPane.className = 'viewer2d-pane viewer2d-pane-primary';
     this.svgHost = document.createElement('div');
     this.svgHost.className = 'viewer2d-stage';
-    this.container.appendChild(this.svgHost);
+    this.primaryPane.appendChild(this.svgHost);
+
+    this.splitBeforePane = document.createElement('div');
+    this.splitBeforePane.className = 'viewer2d-pane viewer2d-pane-split-before';
+    this.splitBeforePane.style.display = 'none';
+    this.splitBeforeHost = document.createElement('div');
+    this.splitBeforeHost.className = 'viewer2d-stage-before';
+    this.splitBeforePane.appendChild(this.splitBeforeHost);
+
+    this.splitAfterPane = document.createElement('div');
+    this.splitAfterPane.className = 'viewer2d-pane viewer2d-pane-split-after';
+    this.splitAfterPane.style.display = 'none';
+    this.splitAfterHost = document.createElement('div');
+    this.splitAfterHost.className = 'viewer2d-stage-after';
+    this.splitAfterPane.appendChild(this.splitAfterHost);
+
+    this.container.appendChild(this.primaryPane);
+    this.container.appendChild(this.splitBeforePane);
+    this.container.appendChild(this.splitAfterPane);
+
     this.isLightTheme = detectViewer2dLightTheme();
     this.bindEvents();
   }
@@ -420,6 +536,77 @@ export class Viewer2D {
       this.diffLayerVisibility.removed = vis.removed;
     }
     this.applyDiffLayerVisibility();
+  }
+
+  public setSplitWipeMode(
+    enabled: boolean,
+    ratio?: number,
+    rightMode?: SplitWipeRightMode
+  ): void {
+    this.splitWipeEnabled = Boolean(enabled);
+    if (typeof ratio === 'number' && Number.isFinite(ratio)) {
+      this.splitWipeRatio = Math.max(0.05, Math.min(0.95, ratio));
+    }
+    if (rightMode === 'csg' || rightMode === 'after') {
+      this.splitWipeRightMode = rightMode;
+    }
+    this.applySplitWipeLayout();
+  }
+
+  public setSplitWipeRatio(ratio: number): void {
+    if (!Number.isFinite(ratio)) {
+      return;
+    }
+    this.splitWipeRatio = Math.max(0.05, Math.min(0.95, ratio));
+    this.applySplitWipeLayout();
+  }
+
+  public setSplitWipeRightMode(rightMode: SplitWipeRightMode): void {
+    this.splitWipeRightMode = rightMode === 'after' ? 'after' : 'csg';
+    this.applySplitWipeLayout();
+  }
+
+  public getSplitWipeState(): {
+    enabled: boolean;
+    ratio: number;
+    rightMode: SplitWipeRightMode;
+  } {
+    return {
+      enabled: this.splitWipeEnabled,
+      ratio: this.splitWipeRatio,
+      rightMode: this.splitWipeRightMode,
+    };
+  }
+
+  private applySplitWipeLayout(): void {
+    const active = this.splitWipeEnabled && this.isDiffModeActive && this.hasSplitBeforeSvg;
+    if (!active) {
+      this.primaryPane.style.display = 'flex';
+      this.primaryPane.style.clipPath = '';
+      this.splitBeforePane.style.display = 'none';
+      this.splitBeforePane.style.clipPath = '';
+      this.splitAfterPane.style.display = 'none';
+      this.splitAfterPane.style.clipPath = '';
+      return;
+    }
+
+    const leftPct = (this.splitWipeRatio * 100).toFixed(2);
+    const rightClip = ((1 - this.splitWipeRatio) * 100).toFixed(2);
+
+    this.splitBeforePane.style.display = 'flex';
+    this.splitBeforePane.style.clipPath = `inset(0 ${rightClip}% 0 0)`;
+
+    if (this.splitWipeRightMode === 'after' && this.hasSplitAfterSvg) {
+      this.primaryPane.style.display = 'none';
+      this.primaryPane.style.clipPath = '';
+      this.splitAfterPane.style.display = 'flex';
+      this.splitAfterPane.style.clipPath = `inset(0 0 0 ${leftPct}%)`;
+    } else {
+      this.splitAfterPane.style.display = 'none';
+      this.splitAfterPane.style.clipPath = '';
+      this.primaryPane.style.display = 'flex';
+      this.primaryPane.style.clipPath = `inset(0 0 0 ${leftPct}%)`;
+    }
   }
 
   public refreshThemeColors(isLightThemeOverride?: boolean): void {
@@ -451,22 +638,7 @@ export class Viewer2D {
   }
 
   public setSvg(svgText: string, preserveView: boolean): void {
-    const parser = new DOMParser();
-    const parsedDoc = parser.parseFromString(svgText, 'image/svg+xml');
-    const parseError = parsedDoc.querySelector('parsererror');
-    const rootEl = parsedDoc.documentElement;
-
-    if (
-      parseError ||
-      !rootEl ||
-      rootEl.localName.toLowerCase() !== 'svg' ||
-      (rootEl.namespaceURI && rootEl.namespaceURI !== SVG_DIFF_NAMESPACE)
-    ) {
-      throw new Error('OpenSCAD returned invalid SVG output.');
-    }
-
-    const svgEl = rootEl as unknown as SVGSVGElement;
-    sanitizeSvgElement(svgEl);
+    const { svgEl } = parseAndSanitizeViewer2dSvg(svgText, 'OpenSCAD returned invalid SVG output.');
 
     const imported = document.importNode(svgEl, true);
     imported.style.display = 'block';
@@ -483,8 +655,13 @@ export class Viewer2D {
     });
 
     this.isDiffModeActive = false;
+    this.hasSplitBeforeSvg = false;
+    this.hasSplitAfterSvg = false;
     this.diffLayerVisibility = { ...DEFAULT_DIFF_LAYER_VISIBILITY };
     this.svgHost.replaceChildren(imported);
+    this.splitBeforeHost.replaceChildren();
+    this.splitAfterHost.replaceChildren();
+    this.applySplitWipeLayout();
 
     if (!preserveView) {
       this.fitToView();
@@ -498,7 +675,9 @@ export class Viewer2D {
     addedSvg: string,
     removedSvg: string,
     layerVis?: Partial<DiffLayerVisibility>,
-    preserveView = false
+    preserveView = false,
+    beforeSvg?: string,
+    afterSvg?: string
   ): void {
     const rawByRole: Record<DiffChannelRole, string> = {
       unchanged: unchangedSvg,
@@ -518,27 +697,21 @@ export class Viewer2D {
         parsedChannels.push({ role, svgEl: null, viewBox: null });
         continue;
       }
-      const parser = new DOMParser();
-      const parsedDoc = parser.parseFromString(trimmed, 'image/svg+xml');
-      const parseError = parsedDoc.querySelector('parsererror');
-      const rootEl = parsedDoc.documentElement;
-      if (
-        parseError ||
-        !rootEl ||
-        rootEl.localName.toLowerCase() !== 'svg' ||
-        (rootEl.namespaceURI && rootEl.namespaceURI !== SVG_DIFF_NAMESPACE)
-      ) {
-        throw new Error('OpenSCAD returned invalid 2D diff SVG output.');
-      }
-      const svgEl = rootEl as unknown as SVGSVGElement;
-      sanitizeSvgElement(svgEl);
-      const viewBox = parseSvgViewBox(
-        svgEl.getAttribute('viewBox'),
-        svgEl.getAttribute('width'),
-        svgEl.getAttribute('height')
+      const parsed = parseAndSanitizeViewer2dSvg(
+        trimmed,
+        'OpenSCAD returned invalid 2D diff SVG output.'
       );
-      parsedChannels.push({ role, svgEl, viewBox });
+      parsedChannels.push({ role, svgEl: parsed.svgEl, viewBox: parsed.viewBox });
     }
+
+    const trimmedBefore = (beforeSvg ?? '').trim();
+    const parsedBefore = trimmedBefore
+      ? parseAndSanitizeViewer2dSvg(trimmedBefore, 'OpenSCAD returned invalid 2D diff SVG output.')
+      : null;
+    const trimmedAfter = (afterSvg ?? '').trim();
+    const parsedAfter = trimmedAfter
+      ? parseAndSanitizeViewer2dSvg(trimmedAfter, 'OpenSCAD returned invalid 2D diff SVG output.')
+      : null;
 
     this.isLightTheme = this.themeOverride ?? detectViewer2dLightTheme();
     if (layerVis && typeof layerVis === 'object') {
@@ -553,7 +726,11 @@ export class Viewer2D {
       }
     }
 
-    const unified = computeUnifiedSvgViewBox(parsedChannels.map((c) => c.viewBox));
+    const unified = computeUnifiedSvgViewBox([
+      ...parsedChannels.map((c) => c.viewBox),
+      parsedBefore?.viewBox ?? null,
+      parsedAfter?.viewBox ?? null,
+    ]);
     const palette = computeSvgDiffLayerPalette(this.isLightTheme);
 
     const compositeSvg = document.createElementNS(SVG_DIFF_NAMESPACE, 'svg') as unknown as SVGSVGElement;
@@ -571,6 +748,7 @@ export class Viewer2D {
     compositeSvg.style.display = 'block';
     compositeSvg.style.overflow = 'visible';
 
+    const groupsByRole: Partial<Record<DiffChannelRole, Element>> = {};
     for (const channel of parsedChannels) {
       const group = document.createElementNS(SVG_DIFF_NAMESPACE, 'g');
       group.setAttribute('data-diff-layer', channel.role);
@@ -583,12 +761,37 @@ export class Viewer2D {
         }
         applyDiffStyleToSvgSubtree(group, palette[channel.role], true);
       }
+      groupsByRole[channel.role] = group;
       compositeSvg.appendChild(group);
     }
 
+    const beforeFallbackGroups = [groupsByRole.unchanged, groupsByRole.removed].filter(
+      (g): g is Element => Boolean(g)
+    );
+    const afterFallbackGroups = [groupsByRole.unchanged, groupsByRole.added].filter(
+      (g): g is Element => Boolean(g)
+    );
+    const splitBeforeSvg = buildUnifiedSplitSideSvg(
+      'before',
+      unified,
+      parsedBefore?.svgEl ?? null,
+      beforeFallbackGroups
+    );
+    const splitAfterSvg = buildUnifiedSplitSideSvg(
+      'after',
+      unified,
+      parsedAfter?.svgEl ?? null,
+      afterFallbackGroups
+    );
+
     this.isDiffModeActive = true;
+    this.hasSplitBeforeSvg = true;
+    this.hasSplitAfterSvg = true;
     this.svgHost.replaceChildren(compositeSvg);
+    this.splitBeforeHost.replaceChildren(splitBeforeSvg);
+    this.splitAfterHost.replaceChildren(splitAfterSvg);
     this.applyDiffLayerVisibility();
+    this.applySplitWipeLayout();
 
     if (!preserveView) {
       this.fitToView();
@@ -618,7 +821,10 @@ export class Viewer2D {
   public fitToView(): void {
     this.offsetX = 0;
     this.offsetY = 0;
-    const svg = this.svgHost.querySelector('svg');
+    const svg =
+      this.primaryPane.style.display === 'none'
+        ? (this.splitAfterHost.querySelector('svg') ?? this.splitBeforeHost.querySelector('svg'))
+        : this.svgHost.querySelector('svg');
     const cRect = this.container.getBoundingClientRect();
     if (svg && cRect.width > 0 && cRect.height > 0) {
       const sRect = svg.getBoundingClientRect();
@@ -703,7 +909,10 @@ export class Viewer2D {
   }
 
   private applyTransform(): void {
-    this.svgHost.style.transform = `translate(${this.offsetX}px, ${this.offsetY}px) scale(${this.scale})`;
+    const transform = `translate(${this.offsetX}px, ${this.offsetY}px) scale(${this.scale})`;
+    this.svgHost.style.transform = transform;
+    this.splitBeforeHost.style.transform = transform;
+    this.splitAfterHost.style.transform = transform;
   }
 
   private endDrag(pointerId: number): void {

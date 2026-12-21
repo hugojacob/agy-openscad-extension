@@ -49,23 +49,23 @@ agy-openscad-extension/
 ├── src/
 │   ├── mcp-app/                     # Node.js MCP server & MCP App UI controller
 │   │   ├── server.ts                # Stdio JSON-RPC 2.0 MCP server + tool & action dispatch
-│   │   ├── iterationStore.ts        # Disk-persisted 50/model, 100 MiB FIFO iteration & pin store (${PLUGIN_DATA}/iterations)
+│   │   ├── iterationStore.ts        # Disk-persisted 50/model, 100 MiB FIFO iteration, pin & displayName-lookup store (${PLUGIN_DATA}/iterations)
 │   │   ├── snapshotStore.ts         # PNG validation (magic/IHDR/1 MiB) & FIFO-20 non-repo store
 │   │   ├── wasmEngine.ts            # Parallel 3-worker WasmWorkerPool, 3-way CSG/2D SVG diff & SHA-256 LRU cache
 │   │   ├── wasmWorker.ts            # Dedicated node:worker_threads OpenSCAD WASM worker
 │   │   ├── wasmWorkerTypes.ts       # Shared worker job contract & multi-pass log deduplication
-│   │   └── viewer.ts                # MCP Apps iframe postMessage client, dual-thumb timeline & pin controller
+│   │   └── viewer.ts                # MCP Apps iframe postMessage client, right-side History drawer, Split Wipe & pin controller
 │   ├── webview/                     # Browser rendering layer (shared with viewer.ts)
-│   │   ├── renderer3d.ts            # Zero-dependency Z-up WebGL2 CAD renderer + 3-channel X-Ray diff & pin picking
-│   │   ├── viewer2d.ts              # Sandboxed DOMParser 2D SVG pan/zoom & 3-layer boolean diff viewer
-│   │   └── styles.css               # Theme-aware stylesheet (bridged via hostContext tokens + docked timeline)
+│   │   ├── renderer3d.ts            # Zero-dependency Z-up WebGL2 CAD renderer + 3-channel X-Ray diff, gl.SCISSOR_TEST Split Wipe & pin picking
+│   │   ├── viewer2d.ts              # Sandboxed DOMParser 2D SVG pan/zoom, 3-layer boolean diff & Split Wipe viewer
+│   │   └── styles.css               # Theme-aware stylesheet (bridged via hostContext tokens, right-side History drawer & Split Wipe)
 │   └── shared/                      # Browser + Node isomorphic pure-TS modules (NO node:* imports!)
-│       ├── protocol.ts              # Shared domain types (Backend, CameraPreset, IterationSummary, LogEntry, etc.)
+│       ├── protocol.ts              # Shared domain types (Backend, CameraPreset, DiffViewStyle, IterationSummary, LogEntry, etc.)
 │       ├── openscadParser.ts        # Dependency extractor, Customizer parser/updater, log parser
 │       ├── offParser.ts             # ASCII OFF/COFF/NOFF parser, normals, edges, bounds
 │       ├── math3d.ts                # Z-up Mat4/Vec3 math, OrbitCamera, zero-reset reframe, Möller–Trumbore raycast
 │       ├── geometryDiff.ts          # 3-way CSG & overlay diff tinting, union bounds, Git ref validation, HUD stats
-│       ├── iterationHistory.ts      # Smart-follow state machine, consecutive dedup, compact unified .scad diffs
+│       ├── iterationHistory.ts      # Smart-follow state machine, vertical non-overlapping A/B slider, dedup & compact unified .scad diffs
 │       ├── spatialPins.ts           # 3D spatial pin math, X-Ray occlusion bypass, downscaling & prompt formatter
 │       └── viewerTheme.ts           # 13-token Light/Dark host theme bridge, edge contrast & 3-channel Fresnel math
 ├── scripts/

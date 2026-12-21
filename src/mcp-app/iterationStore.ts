@@ -1220,6 +1220,120 @@ export class IterationStore {
     };
   }
 
+  /**
+   * Resolves a persisted model manifest by filename (basename) and optional source text.
+   * Used when opening a `.scad` file directly via `view_scad_file`, where the host provides
+   * an opaque `antigravity-file://` URI and display filename instead of a raw workspace path.
+   *
+   * Ranking priority:
+   * 1. Exact source match against the latest (or recent) stored iteration bundle
+   * 2. Exact filename match on a file-backed model (`!isInline`)
+   * 3. Case-insensitive filename match / inline model fallback
+   * Ties break by most recently updated (`updatedAt` descending).
+   */
+  findModelByDisplayName(displayName: string, sourceCode?: string): StoredModelInfo | null {
+    const trimmed = typeof displayName === 'string' ? displayName.trim() : '';
+    if (!trimmed) {
+      return null;
+    }
+    const targetBase = basename(trimmed);
+    if (!targetBase || targetBase === '.' || targetBase === '..') {
+      return null;
+    }
+    const targetLower = targetBase.toLowerCase();
+    const normalizedSource =
+      typeof sourceCode === 'string' && sourceCode.length > 0
+        ? sourceCode.replace(/\r\n/g, '\n')
+        : null;
+
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(this.realRoot, { withFileTypes: true });
+    } catch {
+      return null;
+    }
+
+    let best: { score: number; updatedAt: number; manifest: StoredModelManifest } | null = null;
+
+    for (const entry of entries) {
+      if (entry.isSymbolicLink() || !entry.isDirectory() || !isValidModelKey(entry.name)) {
+        continue;
+      }
+      const manifest = this.readManifest(entry.name);
+      if (!manifest || manifest.iterations.length === 0) {
+        continue;
+      }
+      const candidateBase = basename(manifest.displayName || '');
+      if (!candidateBase) {
+        continue;
+      }
+      const exactName = candidateBase === targetBase;
+      const ciName = !exactName && candidateBase.toLowerCase() === targetLower;
+      if (!exactName && !ciName) {
+        continue;
+      }
+
+      let score = exactName ? 20 : 10;
+      if (!manifest.isInline) {
+        score += 5;
+      }
+
+      if (normalizedSource !== null) {
+        // Check latest + up to 4 recent bundles for an exact source match
+        const checkStart = Math.max(0, manifest.iterations.length - 5);
+        for (let i = manifest.iterations.length - 1; i >= checkStart; i--) {
+          const meta = manifest.iterations[i];
+          if (!ITERATION_SAFE_FILENAME_RE.test(meta.bundleFileName)) {
+            continue;
+          }
+          try {
+            const bundlePath = iterStoreAssertWithinRealRoot(
+              this.realRoot,
+              join(this.getItemsDir(this.getModelDir(manifest.modelKey)), meta.bundleFileName)
+            );
+            if (!existsSync(bundlePath)) continue;
+            const st = lstatSync(bundlePath);
+            if (st.isSymbolicLink() || !st.isFile()) continue;
+            const parsed = JSON.parse(
+              gunzipSync(readFileSync(bundlePath)).toString('utf8')
+            ) as { sourceCode?: unknown };
+            if (
+              typeof parsed.sourceCode === 'string' &&
+              parsed.sourceCode.replace(/\r\n/g, '\n') === normalizedSource
+            ) {
+              // Latest iteration exact source match scores highest
+              score += i === manifest.iterations.length - 1 ? 100 : 60;
+              break;
+            }
+          } catch {
+            // Skip unreadable/corrupted bundle cleanly
+          }
+        }
+      }
+
+      if (
+        !best ||
+        score > best.score ||
+        (score === best.score && manifest.updatedAt > best.updatedAt)
+      ) {
+        best = { score, updatedAt: manifest.updatedAt, manifest };
+      }
+    }
+
+    if (!best) {
+      return null;
+    }
+    const m = best.manifest;
+    return {
+      modelKey: m.modelKey,
+      canonicalId: m.canonicalId,
+      displayName: m.displayName,
+      ...(m.filePath ? { filePath: m.filePath } : {}),
+      isInline: m.isInline,
+      nextIndex: m.nextIndex,
+    };
+  }
+
   getIteration(modelKey: string, iterationId: string): LoadedIterationRecord | null {
     this.assertModelKey(modelKey);
     this.assertIterationId(iterationId);
