@@ -941,7 +941,7 @@ export function formatIterationCardDelta(
 export interface FallbackIterationDescriptionInput {
   trigger: IterationTrigger;
   status: IterationStatus;
-  isInitial: boolean;
+  isInitial?: boolean;
   previousSourceCode?: string;
   currentSourceCode: string;
   overrides?: Record<string, number | boolean | string | number[]>;
