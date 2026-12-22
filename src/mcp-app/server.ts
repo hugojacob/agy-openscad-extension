@@ -69,10 +69,15 @@ import {
   type CustomizerOverrideValue,
   type WasmRenderResponse,
 } from './wasmEngine.ts';
-import type { BundledFontData, WasmOutputSpec } from './wasmWorkerTypes.ts';
+import {
+  detectNodeRuntimeInfo,
+  type BundledFontData,
+  type WasmOutputSpec,
+} from './wasmWorkerTypes.ts';
 
 const VIEWER_RESOURCE_URI = 'ui://openscad/viewer.html';
 const SERVER_INFO = { name: 'openscad-preview', version: '1.4.1' };
+const NODE_RUNTIME_INFO = detectNodeRuntimeInfo();
 const MAX_INLINE_MESH_BYTES = 750 * 1024; // Stay well under Antigravity's 1 MiB trajectory step limit
 const VALID_DEFINE_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SERVER_DEFERRED_CACHE_MAX_ENTRIES = 64;
@@ -82,6 +87,13 @@ const SERVER_ITER_DEFERRED_ID_RE = /^iter:([0-9a-f]{64}):(iter_\d{4,}_[0-9a-f]{8
 const SERVER_MAX_DIFF_CONTEXT_IDS = 16;
 
 let clientSupportsUi = false;
+
+function serverWithRuntimeLogs(logs: LogEntry[]): LogEntry[] {
+  if (!NODE_RUNTIME_INFO.isSupported && NODE_RUNTIME_INFO.warning) {
+    return [{ severity: 'warning', message: NODE_RUNTIME_INFO.warning }, ...logs];
+  }
+  return logs;
+}
 
 interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -1304,7 +1316,7 @@ async function evaluateScad(params: {
       overrides,
       bounds,
       triangleCount,
-      logs: result.logs,
+      logs: serverWithRuntimeLogs(result.logs),
       durationMs,
       cacheHit: result.cacheHit,
       depsSha256: result.depsSha256,
@@ -1375,16 +1387,17 @@ async function evaluateScad(params: {
     const errText = err instanceof Error ? err.message : String(err);
     return {
       isError: true,
-      content: [{ type: 'text', text: `OpenSCAD render error (${durationMs} ms): ${errText}` }],
+      content: [{ type: 'text', text: `OpenSCAD render error (${durationMs} ms, ${NODE_RUNTIME_INFO.label}): ${errText}` }],
       structuredContent: {
         ok: false,
         error: errText,
+        runtime: NODE_RUNTIME_INFO.label,
         displayName,
         sourceCode,
         projectId,
         parameters: [],
         overrides,
-        logs: [{ severity: 'error' as const, message: errText }],
+        logs: serverWithRuntimeLogs([{ severity: 'error' as const, message: errText }]),
         durationMs,
       },
     };
@@ -2132,7 +2145,7 @@ async function evaluateScadDiff(params: {
       ...(diffComp.diffStats ? { bounds: diffComp.diffStats.combinedBounds } : {}),
       ...(diffComp.diffStats ? { triangleCount: diffComp.diffStats.currentTriangles } : {}),
       ...(diffComp.diffStats ? { diffStats: diffComp.diffStats } : {}),
-      logs: combinedLogs,
+      logs: serverWithRuntimeLogs(combinedLogs),
       durationMs,
       cacheHit: allCached,
       headCacheHit: headRender.cacheHit,
@@ -2211,14 +2224,15 @@ async function evaluateScadDiff(params: {
     const errText = err instanceof Error ? err.message : String(err);
     return {
       isError: true,
-      content: [{ type: 'text', text: `OpenSCAD diff error (${durationMs} ms): ${errText}` }],
+      content: [{ type: 'text', text: `OpenSCAD diff error (${durationMs} ms, ${NODE_RUNTIME_INFO.label}): ${errText}` }],
       structuredContent: {
         ok: false,
         isDiff: true,
         error: errText,
+        runtime: NODE_RUNTIME_INFO.label,
         displayName,
         projectId,
-        logs: [{ severity: 'error' as const, message: errText }],
+        logs: serverWithRuntimeLogs([{ severity: 'error' as const, message: errText }]),
         durationMs,
       },
     };
@@ -3767,6 +3781,19 @@ async function handleRequest(req: JsonRpcRequest): Promise<void> {
                 'io.modelcontextprotocol/ui': {},
               },
             },
+            _meta: {
+              runtime: {
+                nodeVersion: NODE_RUNTIME_INFO.nodeVersion,
+                nodeMajor: NODE_RUNTIME_INFO.nodeMajor,
+                ...(NODE_RUNTIME_INFO.electronVersion
+                  ? { electronVersion: NODE_RUNTIME_INFO.electronVersion }
+                  : {}),
+                isBundledRuntime: NODE_RUNTIME_INFO.isBundledRuntime,
+                isSupported: NODE_RUNTIME_INFO.isSupported,
+                label: NODE_RUNTIME_INFO.label,
+                ...(NODE_RUNTIME_INFO.warning ? { warning: NODE_RUNTIME_INFO.warning } : {}),
+              },
+            },
           },
         });
         return;
@@ -4055,6 +4082,9 @@ function shutdownAndExit(code: number): void {
 }
 
 ensureValidProcessCwd();
+if (!NODE_RUNTIME_INFO.isSupported && NODE_RUNTIME_INFO.warning) {
+  process.stderr.write(`[openscad-preview] ${NODE_RUNTIME_INFO.warning}\n`);
+}
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on('line', (line) => {

@@ -90,8 +90,8 @@ agy-openscad-extension/
 │       ├── tier3Pairwise.test.ts
 │       └── tier4Scenarios.test.ts
 └── .github/workflows/
-    ├── ci.yml                       # PR/push CI: Node 26 LTS, typecheck, fetch-wasm, build:plugin, test, artifact
-    └── publish.yaml                 # Tag release pipeline: Node 26 LTS, builds & attaches plugin .tar.gz
+    ├── ci.yml                       # PR/push CI: Node 24 & 26 matrix, typecheck, fetch-wasm, build:plugin, test, artifact
+    └── publish.yaml                 # Tag release pipeline: Node 24 (matches Antigravity bundled major), builds & attaches plugin .tar.gz
 ```
 
 ### Strict Module-Boundary Invariants

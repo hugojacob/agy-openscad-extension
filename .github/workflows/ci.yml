@@ -14,14 +14,18 @@ on:
 jobs:
   build-test-package:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [24, 26]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Setup Node.js 26
+      - name: Setup Node.js ${{ matrix.node-version }}
         uses: actions/setup-node@v7
         with:
-          node-version: 26
+          node-version: ${{ matrix.node-version }}
 
       - name: Install dependencies
         run: npm install
@@ -46,6 +50,7 @@ jobs:
           fi
 
       - name: Upload Antigravity Plugin artifact
+        if: matrix.node-version == 24
         uses: actions/upload-artifact@v7
         with:
           name: openscad-preview-antigravity-plugin

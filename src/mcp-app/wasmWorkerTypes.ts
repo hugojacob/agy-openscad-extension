@@ -92,3 +92,63 @@ export function deduplicateMultiPassRawOutput(
   }
   return result;
 }
+
+export const MIN_SUPPORTED_NODE_MAJOR = 22;
+
+export interface NodeRuntimeInfo {
+  /** Semver version string without leading 'v', e.g. "24.22.0" */
+  nodeVersion: string;
+  /** Parsed major version integer (0 if unavailable/unparseable) */
+  nodeMajor: number;
+  /** Electron version string when launched via Antigravity Desktop's bundled runtime (ELECTRON_RUN_AS_NODE=1) */
+  electronVersion?: string;
+  /** True when running inside Antigravity Desktop's bundled Electron Node runtime */
+  isBundledRuntime: boolean;
+  /** True when nodeMajor >= MIN_SUPPORTED_NODE_MAJOR */
+  isSupported: boolean;
+  /** Compact, path-free diagnostic label, e.g. "Node v24.22.0 (Antigravity bundled)" */
+  label: string;
+  /** Actionable warning message when running below the minimum supported Node.js major */
+  warning?: string;
+}
+
+/**
+ * Inspects Node.js runtime metadata (`process.versions`) at startup to distinguish
+ * Antigravity Desktop's bundled Electron runtime (`ELECTRON_RUN_AS_NODE=1`) from a
+ * system Node.js binary and guard against unsupported Node majors.
+ */
+export function detectNodeRuntimeInfo(
+  versions: { readonly node?: string; readonly electron?: string } =
+    typeof process !== 'undefined' && process.versions ? process.versions : {},
+  minMajor = MIN_SUPPORTED_NODE_MAJOR
+): NodeRuntimeInfo {
+  const rawNode = typeof versions.node === 'string' ? versions.node.trim().replace(/^v/i, '') : '';
+  const nodeVersion = rawNode || 'unknown';
+  const majorMatch = rawNode.match(/^(\d+)/);
+  const nodeMajor = majorMatch ? Number.parseInt(majorMatch[1], 10) : 0;
+  const electronVersion =
+    typeof versions.electron === 'string' && versions.electron.trim().length > 0
+      ? versions.electron.trim()
+      : undefined;
+  const isBundledRuntime = Boolean(electronVersion);
+  const safeMinMajor = Number.isFinite(minMajor) && minMajor > 0 ? Math.floor(minMajor) : MIN_SUPPORTED_NODE_MAJOR;
+  const isSupported = nodeMajor >= safeMinMajor;
+  const sourceTag = isBundledRuntime ? 'Antigravity bundled' : 'system';
+  const label =
+    nodeVersion === 'unknown'
+      ? `Node unknown (${sourceTag})`
+      : `Node v${nodeVersion} (${sourceTag})`;
+  const warning = isSupported
+    ? undefined
+    : `OpenSCAD Preview requires Node.js >=${safeMinMajor}.0.0; detected ${label}. Upgrade Node.js or run inside Antigravity Desktop.`;
+
+  return {
+    nodeVersion,
+    nodeMajor,
+    ...(electronVersion ? { electronVersion } : {}),
+    isBundledRuntime,
+    isSupported,
+    label,
+    ...(warning ? { warning } : {}),
+  };
+}

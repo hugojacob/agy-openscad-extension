@@ -155,6 +155,23 @@ test('build-plugin builds valid mcp-server.mjs, run-mcp-server.sh, and viewer.ht
       'io.modelcontextprotocol/ui'
     ]
   );
+  const initMeta = initRes._meta as
+    | {
+        runtime?: {
+          nodeVersion?: string;
+          nodeMajor?: number;
+          isBundledRuntime?: boolean;
+          isSupported?: boolean;
+          label?: string;
+        };
+      }
+    | undefined;
+  assert.equal(initMeta?.runtime?.nodeVersion, process.versions.node);
+  assert.equal(initMeta?.runtime?.nodeMajor, Number.parseInt(process.versions.node.split('.')[0], 10));
+  assert.equal(initMeta?.runtime?.isBundledRuntime, false);
+  assert.equal(initMeta?.runtime?.isSupported, true);
+  assert.equal(initMeta?.runtime?.label, `Node v${process.versions.node} (system)`);
+  assert.equal(JSON.stringify(initMeta).includes(process.execPath), false);
 
   const tools = (
     responses.find((r) => r.id === 2)?.result as { tools: Array<Record<string, unknown>> }
