@@ -188,7 +188,7 @@ agy plugin install ./antigravity-plugin
 - Keep `.agents/` untracked and never commit scratch or `.agents/` files.
 
 ### Versioning & Tag Convention (IMPORTANT)
-- **Current baseline version**: `1.4.1`.
+- **Current baseline version**: `1.5.0`.
 - **Plain SemVer tags ONLY — NO `v` prefix**: Use `1.0.0`, `1.0.1`, `1.1.0`, `2.0.0`, etc. (Do **not** tag `v1.0.0`.)
 - Keep the version synchronized in **all 4 places** before releasing:
   1. `package.json` (`"version"`)
@@ -205,7 +205,7 @@ agy plugin install ./antigravity-plugin
   2. `npm run fetch-wasm` (downloads OpenSCAD `2026.11-RC1` WASM)
   3. Installs `fonts-dejavu-core` and runs `npm run build:plugin -- --minify`
   4. Runs `npm test` (unit + live OpenSCAD WASM integration tests)
-  5. Packages `openscad-preview-antigravity-plugin-${TAG}.tar.gz` extracting into a top-level `openscad-preview-antigravity-plugin-${TAG}/` directory (containing the built plugin files: `LICENSE`, `plugin.json`, `mcp_config.json`, `scripts/`, `wasm/`, `fonts/`, `skills/`, `assets/`, `README.md`)
+  5. Packages `openscad-preview-antigravity-plugin-${TAG}.tar.gz` extracting into a top-level `openscad-preview-antigravity-plugin-${TAG}/` directory (containing the built plugin files: `LICENSE`, `plugin.json`, `mcp_config.json`, `scripts/`, `wasm/`, `fonts/`, `skills/`, `rules/`, `assets/`, `README.md`)
   6. Uploads `openscad-preview-antigravity-plugin-${TAG}.tar.gz` to the GitHub Release for `${TAG}` (or creates the release if it does not yet exist).
 - **Cutting a new release**:
   1. Bump the 4 version fields above on a branch, pass CI, and merge into `master`.
