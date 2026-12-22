@@ -12,7 +12,8 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-test-package:
+  test-matrix:
+    name: build-test-package (Node ${{ matrix.node-version }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -56,3 +57,16 @@ jobs:
           name: openscad-preview-antigravity-plugin
           path: antigravity-plugin/
           retention-days: 30
+
+  build-test-package:
+    name: build-test-package
+    needs: [test-matrix]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify Node 24 & 26 matrix succeeded
+        run: |
+          if [ "${{ needs.test-matrix.result }}" != "success" ]; then
+            echo "Matrix job result: ${{ needs.test-matrix.result }}"
+            exit 1
+          fi
