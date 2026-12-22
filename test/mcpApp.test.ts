@@ -4,7 +4,17 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -60,25 +70,71 @@ async function sendMcpRequests(
   });
 }
 
-test('antigravity-plugin manifest, mcp_config, logo, and skill conform to Antigravity v1 spec', () => {
-  const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'plugin.json'), 'utf8'));
-  assert.match(manifest.name, /^[a-z0-9]+(-[a-z0-9]+)*$/);
+test('antigravity-plugin manifest, mcp_config, logo, rules, and skill conform to Antigravity v1 spec', () => {
+  const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'plugin.json'), 'utf8')) as Record<
+    string,
+    unknown
+  >;
+  const allowedManifestKeys = new Set([
+    '$schema',
+    'name',
+    'displayName',
+    'description',
+    'version',
+    'disabled',
+    'logo',
+    'suggestedPrompts',
+    'skills',
+    'author',
+    'homepage',
+    'repository',
+    'license',
+    'keywords',
+    'extensions',
+  ]);
+  for (const key of Object.keys(manifest)) {
+    assert.ok(allowedManifestKeys.has(key), `plugin.json contains unsupported v1 schema key: ${key}`);
+  }
+  assert.match(String(manifest.name), /^[a-z0-9]+(-[a-z0-9]+)*$/);
   assert.ok(manifest.displayName && manifest.description && manifest.version);
   assert.ok(Array.isArray(manifest.suggestedPrompts) && manifest.suggestedPrompts.length <= 3);
-  assert.ok(existsSync(join(PLUGIN_DIR, manifest.logo)));
+  assert.ok(existsSync(join(PLUGIN_DIR, String(manifest.logo))));
 
   const mcpCfg = JSON.parse(readFileSync(join(PLUGIN_DIR, 'mcp_config.json'), 'utf8'));
-  assert.equal(mcpCfg.mcpServers.openscad.command, 'node');
+  const serverCfg = mcpCfg.mcpServers.openscad;
+  assert.equal(serverCfg.command, 'node');
   assert.ok(
-    mcpCfg.mcpServers.openscad.args.some((a: string) =>
-      a.includes('${PLUGIN_ROOT}/scripts/mcp-server.mjs')
-    )
+    serverCfg.args.some((a: string) => a.includes('${PLUGIN_ROOT}/scripts/mcp-server.mjs'))
   );
+  assert.equal(serverCfg.timeoutSeconds, 60);
+  assert.equal(serverCfg.env?.PLUGIN_DATA, '${PLUGIN_DATA}');
+  assert.equal(serverCfg.tools?.preview_openscad?.eager, true);
+  assert.equal(serverCfg.tools?.diff_openscad?.eager, true);
+  assert.equal(serverCfg.variables, undefined, 'mcp_config.json must not declare required variables');
 
   const skillPath = join(PLUGIN_DIR, 'skills/openscad-preview/SKILL.md');
   assert.ok(existsSync(skillPath));
   const skillText = readFileSync(skillPath, 'utf8');
   assert.match(skillText, /^---\s*\nname:\s*openscad-preview\b/);
+
+  const rulePath = join(PLUGIN_DIR, 'rules/openscad-authoring.md');
+  assert.ok(existsSync(rulePath), 'rules/openscad-authoring.md must exist');
+  const ruleText = readFileSync(rulePath, 'utf8');
+  assert.match(
+    ruleText,
+    /^---\r?\ntrigger:\s*glob\r?\nglobs:\s*"\*\.scad,\s*\*\*\/\*\.scad"\r?\ndescription:\s*"[^"]+"\r?\n---/,
+    'openscad-authoring.md must start with valid Antigravity glob rule YAML frontmatter'
+  );
+  assert.match(ruleText, /DejaVu Sans/);
+  assert.match(ruleText, /preview_openscad/);
+  assert.match(ruleText, /diff_openscad/);
+
+  const pluginReadme = readFileSync(join(PLUGIN_DIR, 'README.md'), 'utf8');
+  assert.equal(
+    /customize,\s*and\s+export\s+`\.scad`/i.test(pluginReadme),
+    false,
+    'plugin README should not advertise broken iframe export'
+  );
 });
 
 test('build-plugin builds valid mcp-server.mjs, run-mcp-server.sh, and viewer.html under 10 MiB and passes MCP handshake', async () => {
@@ -177,12 +233,49 @@ test('build-plugin builds valid mcp-server.mjs, run-mcp-server.sh, and viewer.ht
     responses.find((r) => r.id === 2)?.result as { tools: Array<Record<string, unknown>> }
   ).tools;
   const previewTool = tools.find((t) => t.name === 'preview_openscad');
+  const diffTool = tools.find((t) => t.name === 'diff_openscad');
   const fileTool = tools.find((t) => t.name === 'view_scad_file');
   const renderTool = tools.find((t) => t.name === 'render_scad');
-  assert.ok(previewTool && fileTool && renderTool);
+  assert.ok(previewTool && diffTool && fileTool && renderTool);
   const renderProps = (renderTool.inputSchema as { properties: Record<string, { enum?: string[] }> }).properties;
   assert.ok(renderProps.action && renderProps.requestKey && renderProps.supersedeKey && renderProps.pngBase64);
   assert.ok(renderProps.action.enum?.includes('save_snapshot'));
+
+  const readOnlyAnnotations = {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  };
+  assert.deepEqual(previewTool.annotations, readOnlyAnnotations);
+  assert.deepEqual(diffTool.annotations, readOnlyAnnotations);
+  assert.deepEqual(fileTool.annotations, readOnlyAnnotations);
+  assert.deepEqual(renderTool.annotations, {
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: false,
+  });
+
+  const helperPrefix = '[Internal MCP App viewer helper — agents should call preview_openscad]';
+  assert.ok(String(fileTool.description).startsWith(helperPrefix));
+  assert.ok(String(renderTool.description).startsWith(helperPrefix));
+
+  const previewMeta = previewTool._meta as Record<string, Record<string, unknown>>;
+  const previewEntrypoints = previewMeta['com.google.antigravity/ui'].entrypoints as Array<{
+    type: string;
+    title: string;
+  }>;
+  assert.equal(previewEntrypoints[0].type, 'aux_pane');
+  assert.equal(previewEntrypoints[0].title, 'OpenSCAD Preview');
+
+  const diffMeta = diffTool._meta as Record<string, Record<string, unknown>>;
+  const diffEntrypoints = diffMeta['com.google.antigravity/ui'].entrypoints as Array<{
+    type: string;
+    title: string;
+  }>;
+  assert.equal(diffEntrypoints[0].type, 'aux_pane');
+  assert.equal(diffEntrypoints[0].title, 'OpenSCAD 3D Diff');
 
   const fileMeta = fileTool._meta as Record<string, Record<string, unknown>>;
   const fileEntrypoints = fileMeta['com.google.antigravity/ui'].entrypoints as Array<{
@@ -408,7 +501,9 @@ test('mcp-server writes standalone HTML preview in non-UI CLI clients and respec
   }
 
   const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
-  const tmpOut = mkdtempSync(join(tmpdir(), 'scad-html-fallback-'));
+  const previewTmpBase = join(tmpdir(), 'openscad-preview');
+  mkdirSync(previewTmpBase, { recursive: true });
+  const tmpOut = realpathSync(mkdtempSync(join(previewTmpBase, 'scad-html-fallback-')));
   let autoHtmlPath: string | undefined;
 
   try {
@@ -500,6 +595,125 @@ test('mcp-server writes standalone HTML preview in non-UI CLI clients and respec
     if (autoHtmlPath && existsSync(autoHtmlPath)) {
       rmSync(autoHtmlPath, { force: true });
     }
+  }
+});
+
+test('mcp-server writeStandalonePreviewHtml blocks traversal, symlinks, non-HTML extensions, and clobbering non-preview files', async (t) => {
+  const hasWasm =
+    existsSync(join(PLUGIN_DIR, 'wasm/openscad.js')) &&
+    existsSync(join(PLUGIN_DIR, 'wasm/openscad.wasm'));
+  if (!hasWasm) {
+    t.skip('Skipping live WASM outputHtmlPath hardening test because antigravity-plugin/wasm/ is not populated');
+    return;
+  }
+
+  const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
+  const tmpPluginData = mkdtempSync(join(tmpdir(), 'openscad-html-sec-data-'));
+  const tmpOutside = realpathSync(mkdtempSync(join(tmpdir(), 'openscad-html-sec-outside-')));
+  const tmpWorkspace = realpathSync(mkdtempSync(join(tmpdir(), 'openscad-html-sec-ws-')));
+  const scadPath = join(tmpWorkspace, 'part.scad');
+  writeFileSync(scadPath, 'cube([6, 6, 6]);\n', 'utf8');
+
+  const outsideHtml = join(tmpOutside, 'escape.html');
+  const workspaceSubdir = join(tmpWorkspace, 'previews');
+  const allowedWsHtml = join(workspaceSubdir, 'part.preview.html');
+  const nonHtmlPath = join(tmpWorkspace, 'not_html.js');
+  const userHtmlPath = join(tmpWorkspace, 'user_page.html');
+  writeFileSync(userHtmlPath, '<!doctype html><html><body><h1>Important User Page</h1></body></html>', 'utf8');
+
+  const realTargetDir = join(tmpWorkspace, 'real_dir');
+  mkdirSync(realTargetDir, { recursive: true });
+  const symlinkDir = join(tmpWorkspace, 'link_dir');
+  symlinkSync(realTargetDir, symlinkDir);
+  const symlinkDirHtml = join(symlinkDir, 'through_dir_link.html');
+
+  const symlinkFileTarget = join(tmpWorkspace, 'real_preview.html');
+  writeFileSync(symlinkFileTarget, '<!-- OpenSCAD 3D Preview -->', 'utf8');
+  const symlinkFile = join(tmpWorkspace, 'link_file.html');
+  symlinkSync(symlinkFileTarget, symlinkFile);
+
+  const session = openMcpSession(serverPath, { PLUGIN_DATA: tmpPluginData });
+  try {
+    await session.call('initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: { extensions: { 'io.modelcontextprotocol/ui': {} } },
+    });
+
+    // 1. Inline code writing outside tmpdir()/openscad-preview is rejected
+    const rOutsideInline = await session.callTool('preview_openscad', {
+      code: 'cube(5);',
+      outputHtmlPath: outsideHtml,
+    });
+    assert.equal(rOutsideInline.structuredContent.previewHtmlPath, undefined);
+    assert.equal(existsSync(outsideHtml), false);
+    assert.match(rOutsideInline.content[0].text, /outside the temporary preview directory/i);
+
+    // 2. Workspace file writing outside active workspace root via traversal is rejected
+    const rTraversal = await session.callTool('preview_openscad', {
+      filePath: scadPath,
+      outputHtmlPath: join(tmpWorkspace, '..', 'escape.html'),
+    });
+    assert.equal(rTraversal.structuredContent.previewHtmlPath, undefined);
+    assert.match(rTraversal.content[0].text, /outside the active workspace/i);
+
+    // 3. Non-.html/.htm extension inside workspace is rejected
+    const rBadExt = await session.callTool('preview_openscad', {
+      filePath: scadPath,
+      outputHtmlPath: nonHtmlPath,
+    });
+    assert.equal(rBadExt.structuredContent.previewHtmlPath, undefined);
+    assert.equal(existsSync(nonHtmlPath), false);
+    assert.match(rBadExt.content[0].text, /\.html or \.htm extension/i);
+
+    // 4. Symlinked parent directory inside workspace is rejected
+    const rSymlinkDir = await session.callTool('preview_openscad', {
+      filePath: scadPath,
+      outputHtmlPath: symlinkDirHtml,
+    });
+    assert.equal(rSymlinkDir.structuredContent.previewHtmlPath, undefined);
+    assert.equal(existsSync(join(realTargetDir, 'through_dir_link.html')), false);
+    assert.match(rSymlinkDir.content[0].text, /symlink/i);
+
+    // 5. Symlinked target file inside workspace is rejected
+    const rSymlinkFile = await session.callTool('preview_openscad', {
+      filePath: scadPath,
+      outputHtmlPath: symlinkFile,
+    });
+    assert.equal(rSymlinkFile.structuredContent.previewHtmlPath, undefined);
+    assert.equal(readFileSync(symlinkFileTarget, 'utf8'), '<!-- OpenSCAD 3D Preview -->');
+    assert.match(rSymlinkFile.content[0].text, /symlink/i);
+
+    // 6. Existing .html file without OpenSCAD preview marker is NOT clobbered
+    const rNoClobber = await session.callTool('preview_openscad', {
+      filePath: scadPath,
+      outputHtmlPath: userHtmlPath,
+    });
+    assert.equal(rNoClobber.structuredContent.previewHtmlPath, undefined);
+    assert.equal(
+      readFileSync(userHtmlPath, 'utf8'),
+      '<!doctype html><html><body><h1>Important User Page</h1></body></html>'
+    );
+    assert.match(rNoClobber.content[0].text, /without OpenSCAD preview marker/i);
+
+    // 7. Valid new .html inside active workspace succeeds, and re-writing over it also succeeds
+    const rAllowed = await session.callTool('preview_openscad', {
+      filePath: scadPath,
+      outputHtmlPath: allowedWsHtml,
+    });
+    assert.equal(rAllowed.structuredContent.previewHtmlPath, allowedWsHtml);
+    assert.ok(existsSync(allowedWsHtml));
+    assert.ok(readFileSync(allowedWsHtml, 'utf8').includes('__OPENSCAD_PRELOADED_PAYLOAD__'));
+
+    const rOverwritePreview = await session.callTool('preview_openscad', {
+      filePath: scadPath,
+      outputHtmlPath: allowedWsHtml,
+    });
+    assert.equal(rOverwritePreview.structuredContent.previewHtmlPath, allowedWsHtml);
+  } finally {
+    await session.close();
+    rmSync(tmpPluginData, { recursive: true, force: true });
+    rmSync(tmpOutside, { recursive: true, force: true });
+    rmSync(tmpWorkspace, { recursive: true, force: true });
   }
 });
 
@@ -1724,7 +1938,9 @@ test('mcp-server standalone CLI HTML embeds tracked timeline capped at <=10 iter
 
   const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
   const tmpPluginData = mkdtempSync(join(tmpdir(), 'openscad-mcp-html10-data-'));
-  const tmpHtmlDir = mkdtempSync(join(tmpdir(), 'openscad-mcp-html10-out-'));
+  const previewTmpBase = join(tmpdir(), 'openscad-preview');
+  mkdirSync(previewTmpBase, { recursive: true });
+  const tmpHtmlDir = realpathSync(mkdtempSync(join(previewTmpBase, 'openscad-mcp-html10-out-')));
   const htmlPath = join(tmpHtmlDir, 'timeline_cli.html');
 
   const session = openMcpSession(serverPath, { PLUGIN_DATA: tmpPluginData });

@@ -4,7 +4,19 @@
       "command": "node",
       "args": [
         "${PLUGIN_ROOT}/scripts/mcp-server.mjs"
-      ]
+      ],
+      "timeoutSeconds": 60,
+      "env": {
+        "PLUGIN_DATA": "${PLUGIN_DATA}"
+      },
+      "tools": {
+        "preview_openscad": {
+          "eager": true
+        },
+        "diff_openscad": {
+          "eager": true
+        }
+      }
     }
   }
 }
