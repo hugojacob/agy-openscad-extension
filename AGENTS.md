@@ -69,7 +69,9 @@ agy-openscad-extension/
 │       ├── geometryDiff.ts          # 3-way CSG & overlay diff tinting, union bounds, Git ref validation, HUD stats
 │       ├── iterationHistory.ts      # Smart-follow state machine, vertical non-overlapping A/B slider, dedup & compact unified .scad diffs
 │       ├── spatialPins.ts           # 3D spatial pin math, X-Ray occlusion bypass, downscaling & prompt formatter
-│       └── viewerTheme.ts           # 13-token Light/Dark host theme bridge, edge contrast & 3-channel Fresnel math
+│       ├── viewCube.ts              # Fusion-Exact 26-region ViewCube topology, CSS matrix3d, ray-AABB & RGB triad math
+│       ├── viewerTheme.ts           # 13-token Light/Dark host theme bridge, edge contrast & 3-channel Fresnel math
+│       └── viewportShortcuts.ts     # Pure CAD viewport keyboard shortcut resolver (1-7, isolated Numpad, 2D filter, input guards)
 ├── scripts/
 │   ├── fetch-wasm.mjs               # Downloads & extracts OpenSCAD WASM into dist/wasm/
 │   └── build-plugin.mjs             # Bundles mcp-server.mjs, wasm-worker.mjs & viewer.html (esbuild or Node strip fallback)
@@ -83,7 +85,9 @@ agy-openscad-extension/
 │   ├── openscadParser.test.ts
 │   ├── rendererDiffContract.test.ts # WebGL2 3-channel X-Ray diff, multi-mesh pick, Viewer2D sanitizer & CSS contracts
 │   ├── spatialPins.test.ts          # Spatial pin projection, occlusion, prompt formatting & FIFO-20 store tests
+│   ├── viewCube.test.ts             # 26-region ViewCube topology, orthonormal CSS matrix3d, 0% dead-zone ray-AABB & triad tests
 │   ├── viewerTheme.test.ts          # 13-token Light/Dark bridge, edge contrast & 3-channel clamped Fresnel tests
+│   ├── viewportShortcuts.test.ts    # CAD keyboard shortcuts, strict Numpad isolation, 2D filter & input target guard tests
 │   ├── wasmEngine.test.ts           # SHA-256 LRU cache, key invalidation & live 3-worker CSG/SVG diff pool tests
 │   └── e2e/                         # Opaque-box 4-tier E2E suite (0 src/* imports; tests built plugin over stdio MCP)
 │       ├── e2eHarness.ts

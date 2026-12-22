@@ -64,6 +64,27 @@ import {
 } from '../shared/spatialPins.ts';
 import { resolveHostThemeCssVars } from '../shared/viewerTheme.ts';
 import {
+  vcComputeCameraBasis,
+  vcComputeCssMatrix3d,
+  vcComputeFaceShade,
+  vcComputePoleRollTarget,
+  vcComputeViewportTier,
+  vcIsPoleView,
+  vcProjectTriadAxes,
+  vcResolveEffectiveRegion,
+  VIEWCUBE_FACE_TOPOLOGY,
+  VIEWCUBE_PRESET_TO_REGION,
+  VIEWCUBE_REGIONS,
+  type ViewCubeFaceId,
+  type ViewCubeRegionId,
+  type ViewCubeTier,
+} from '../shared/viewCube.ts';
+import {
+  resolveViewportShortcut,
+  VIEWPORT_SHORTCUT_CATALOG,
+  type ViewportShortcutAction,
+} from '../shared/viewportShortcuts.ts';
+import {
   Renderer3D,
   type MeasurementState,
   type SurfacePickResult,
@@ -178,6 +199,7 @@ function base64ToArrayBuffer(base64: string): ArrayBuffer {
 }
 
 // DOM Elements
+const appEl = document.getElementById('app') as HTMLDivElement;
 const viewportContainer = document.getElementById('viewport-container') as HTMLDivElement;
 const canvas3d = document.getElementById('canvas3d') as HTMLCanvasElement;
 const viewer2dEl = document.getElementById('viewer2d') as HTMLDivElement;
@@ -185,8 +207,12 @@ const btnRender = document.getElementById('btn-render') as HTMLButtonElement;
 const btnSendAgent = document.getElementById('btn-send-agent') as HTMLButtonElement;
 const btnSendNewThread = document.getElementById('btn-send-new-thread') as HTMLButtonElement;
 const btnAttach = document.getElementById('btn-attach') as HTMLButtonElement;
+const viewMenuWrap = document.getElementById('view-menu-wrap') as HTMLDivElement | null;
+const btnView = document.getElementById('btn-view') as HTMLButtonElement | null;
+const viewPopover = document.getElementById('view-popover') as HTMLDivElement | null;
+const btnViewOrtho = document.getElementById('btn-view-ortho') as HTMLButtonElement | null;
+const btnViewShortcuts = document.getElementById('btn-view-shortcuts') as HTMLButtonElement | null;
 const btnFit = document.getElementById('btn-fit') as HTMLButtonElement;
-const btnProj = document.getElementById('btn-proj') as HTMLButtonElement;
 const displayMenuWrap = document.getElementById('display-menu-wrap') as HTMLDivElement;
 const btnDisplay = document.getElementById('btn-display') as HTMLButtonElement;
 const displayPopover = document.getElementById('display-popover') as HTMLDivElement;
@@ -195,6 +221,26 @@ const btnGrid = document.getElementById('btn-grid') as HTMLButtonElement;
 const btnAxes = document.getElementById('btn-axes') as HTMLButtonElement;
 const btnWireframe = document.getElementById('btn-wireframe') as HTMLButtonElement;
 const btnXRay = document.getElementById('btn-xray') as HTMLButtonElement;
+const hudTopLeftStack = document.getElementById('hud-top-left-stack') as HTMLDivElement | null;
+const viewcubeWidget = document.getElementById('viewcube-widget') as HTMLDivElement | null;
+const vcStage = document.getElementById('vc-stage') as HTMLDivElement | null;
+const vcTriadAxes = document.getElementById('vc-triad-axes') as unknown as SVGGElement | null;
+const vcHomeBtn = document.getElementById('vc-home-btn') as HTMLButtonElement | null;
+const vcRollCcw = document.getElementById('vc-roll-ccw') as HTMLButtonElement | null;
+const vcRollCw = document.getElementById('vc-roll-cw') as HTMLButtonElement | null;
+const vcCube = document.getElementById('vc-cube') as HTMLDivElement | null;
+const vcCaretBtn = document.getElementById('vc-caret-btn') as HTMLButtonElement | null;
+const vcProjLabel = document.getElementById('vc-proj-label') as HTMLSpanElement | null;
+const vcHoverReadout = document.getElementById('vc-hover-readout') as HTMLDivElement | null;
+const vcContextMenu = document.getElementById('vc-context-menu') as HTMLDivElement | null;
+const vcMenuProj = document.getElementById('vc-menu-proj') as HTMLButtonElement | null;
+const vcMenuFit = document.getElementById('vc-menu-fit') as HTMLButtonElement | null;
+const vcMenuHome = document.getElementById('vc-menu-home') as HTMLButtonElement | null;
+const vcMenuShortcuts = document.getElementById('vc-menu-shortcuts') as HTMLButtonElement | null;
+const toastPill = document.getElementById('toast-pill') as HTMLDivElement | null;
+const shortcutsModal = document.getElementById('shortcuts-modal') as HTMLDivElement | null;
+const shortcutsGrid = document.getElementById('shortcuts-grid') as HTMLDivElement | null;
+const btnShortcutsClose = document.getElementById('btn-shortcuts-close') as HTMLButtonElement | null;
 const btnMeasure = document.getElementById('btn-measure') as HTMLButtonElement;
 const btnMeasureClear = document.getElementById('btn-measure-clear') as HTMLButtonElement;
 const btnPin = document.getElementById('btn-pin') as HTMLButtonElement;
@@ -292,6 +338,28 @@ const emptyTitle = document.getElementById('empty-title') as HTMLHeadingElement;
 const emptyMessage = document.getElementById('empty-message') as HTMLParagraphElement;
 
 let currentMode: '3d' | '2d' = '3d';
+let vcCurrentTier: ViewCubeTier = 'standard';
+let vcCurrentHoverRegion: ViewCubeRegionId | null = null;
+let vcLastTriadOrderKey = '';
+let vcToastTimer: ReturnType<typeof setTimeout> | null = null;
+const vcRegionCells = new Map<ViewCubeRegionId, HTMLButtonElement[]>();
+const vcFaceEls = new Map<
+  ViewCubeFaceId,
+  {
+    el: HTMLDivElement;
+    centerBtn: HTMLButtonElement;
+    fullText: string;
+    shortText: string;
+    normal: [number, number, number];
+  }
+>();
+interface VcTriadNodeGroup {
+  group: SVGGElement;
+  line: SVGLineElement;
+  text: SVGTextElement;
+}
+const vcTriadPool = new Map<'x' | 'y' | 'z', VcTriadNodeGroup>();
+let vcTriadOriginDot: SVGCircleElement | null = null;
 let currentSourceCode = '';
 let currentDisplayName = 'model.scad';
 let currentFileUri: string | null = null;
@@ -425,6 +493,7 @@ function updateDisplayPopoverUi(): void {
   btnWireframe.setAttribute('aria-checked', String(showWireframe));
   btnXRay.classList.toggle('active', xrayMode);
   btnXRay.setAttribute('aria-checked', String(xrayMode));
+  syncViewCubeModeUi();
 }
 
 function updatePinBadgeAndButton(): void {
@@ -444,6 +513,7 @@ function updatePinHud(): void {
   updatePinCardSendButton();
   if (currentMode !== '3d') {
     hudPins.classList.add('hidden');
+    viewportContainer.classList.remove('pins-visible');
     return;
   }
 
@@ -456,6 +526,7 @@ function updatePinHud(): void {
     hudPins.classList.toggle('hud-pins-prior', anyPriorTurn);
     btnPinsClear.classList.toggle('hidden', count === 0);
     hudPins.classList.remove('hidden');
+    viewportContainer.classList.add('pins-visible');
     return;
   }
 
@@ -465,8 +536,10 @@ function updatePinHud(): void {
       hudPins.classList.remove('hud-pins-prior');
       btnPinsClear.classList.add('hidden');
       hudPins.classList.remove('hidden');
+      viewportContainer.classList.add('pins-visible');
     } else {
       hudPins.classList.add('hidden');
+      viewportContainer.classList.remove('pins-visible');
     }
     return;
   }
@@ -484,6 +557,7 @@ function updatePinHud(): void {
         : `${count}/${MAX_SPATIAL_PINS} pins (#1–#${count})`;
   }
   hudPins.classList.remove('hidden');
+  viewportContainer.classList.add('pins-visible');
 }
 
 function createPinSvgNode(tag: string, attrs: Record<string, string | number>): SVGElement {
@@ -825,7 +899,9 @@ function updatePinOverlayPositions(runImmediateRaycast = false): void {
 }
 
 function handleCameraChanged(): void {
-  if (spatialPins.length === 0 || currentMode !== '3d') return;
+  if (currentMode !== '3d') return;
+  syncViewCubeTransform();
+  if (spatialPins.length === 0) return;
   updatePinOverlayPositions(false);
   schedulePinOcclusionRaycast();
 }
@@ -1076,16 +1152,19 @@ function applyHostContext(hostCtx: Record<string, unknown>): void {
 
   renderer3d.refreshThemeColors();
   viewer2d.refreshThemeColors(isLightTheme);
+  syncViewCubeTransform();
 }
 
 function handleMeasurementUpdate(state: MeasurementState): void {
   currentMeasurement = state;
   if (!measureMode && !state.p1) {
     hudMeasure.classList.add('hidden');
+    updateOverlayStackOffsets();
     return;
   }
   if (!measureMode && state.p1 && !state.p2) {
     hudMeasure.classList.add('hidden');
+    updateOverlayStackOffsets();
     return;
   }
   hudMeasure.classList.remove('hidden');
@@ -1102,6 +1181,7 @@ function handleMeasurementUpdate(state: MeasurementState): void {
       `Distance: ${state.distance.toFixed(2)} mm  ` +
       `(ΔX ${dx.toFixed(2)}, ΔY ${dy.toFixed(2)}, ΔZ ${dz.toFixed(2)})`;
   }
+  updateOverlayStackOffsets();
 }
 
 function getSupersedeKey(prefix = 'render'): string {
@@ -1476,6 +1556,7 @@ function updateHudChangeDescription(): void {
   hudChangeDesc.classList.toggle('hud-change-desc-to', accent === 'to');
   hudChangeDesc.classList.toggle('hud-change-desc-from', accent === 'from');
   viewportContainer.classList.toggle('has-hud-desc', Boolean(text));
+  updateOverlayStackOffsets();
 }
 
 function syncSplitWipeUi(): void {
@@ -1510,9 +1591,7 @@ function syncSplitWipeUi(): void {
   if (splitLabelLeft) {
     splitLabelLeft.classList.toggle('hidden', !splitEligible);
     splitLabelLeft.textContent = `BEFORE (${activeDiffFromLabel})`;
-    if (splitEligible && hudInfo && hudInfo.offsetHeight > 0) {
-      splitLabelLeft.style.top = `${Math.max(58, hudInfo.offsetTop + hudInfo.offsetHeight + 8)}px`;
-    } else {
+    if (!splitEligible) {
       splitLabelLeft.style.top = '';
     }
   }
@@ -1547,6 +1626,7 @@ function syncSplitWipeUi(): void {
     const showLayers = isDiff && (!splitEligible || splitWipeRightMode === 'csg');
     timelineLayerChips.classList.toggle('hidden', !showLayers);
   }
+  updateOverlayStackOffsets();
 }
 
 function setDiffViewStyle(style: DiffViewStyle): void {
@@ -3774,21 +3854,677 @@ btnSendAgent.addEventListener('click', () => void dispatchToAgent('message'));
 btnSendNewThread.addEventListener('click', () => void dispatchToAgent('new_thread'));
 btnAttach.addEventListener('click', () => void dispatchToAgent('attach'));
 
+function showActionToast(message: string, durationMs = 1500): void {
+  if (!toastPill) return;
+  toastPill.textContent = message;
+  toastPill.classList.add('visible');
+  if (vcToastTimer) clearTimeout(vcToastTimer);
+  vcToastTimer = setTimeout(() => {
+    toastPill.classList.remove('visible');
+    vcToastTimer = null;
+  }, durationMs);
+}
+
+function updateOverlayStackOffsets(): void {
+  const stackHeight = hudTopLeftStack ? hudTopLeftStack.offsetHeight : hudInfo?.offsetHeight ?? 0;
+  const stackBottom = Math.max(48, 10 + stackHeight + 6);
+  viewportContainer.style.setProperty('--hud-stack-bottom', `${stackBottom}px`);
+
+  if (splitLabelLeft && !splitLabelLeft.classList.contains('hidden')) {
+    let leftClear = stackBottom + 2;
+    if (
+      diffModeBar &&
+      !diffModeBar.classList.contains('hidden') &&
+      viewportContainer.classList.contains('vp-diff-left')
+    ) {
+      leftClear = Math.max(leftClear, stackBottom + diffModeBar.offsetHeight + 8);
+    }
+    splitLabelLeft.style.top = `${Math.max(58, leftClear)}px`;
+  }
+}
+
+function syncProjectionControls(): void {
+  const isOrtho = renderer3d.getProjection() === 'orthographic';
+  if (btnViewOrtho) {
+    btnViewOrtho.classList.toggle('active', isOrtho);
+    btnViewOrtho.setAttribute('aria-checked', String(isOrtho));
+  }
+  if (vcMenuProj) {
+    vcMenuProj.classList.toggle('active', isOrtho);
+    vcMenuProj.setAttribute('aria-checked', String(isOrtho));
+  }
+  if (vcProjLabel) {
+    vcProjLabel.textContent = isOrtho ? 'ORTHO' : 'PERSP';
+  }
+  if (viewcubeWidget) {
+    viewcubeWidget.classList.toggle('is-ortho', isOrtho);
+  }
+}
+
+function toggleProjectionMode(): void {
+  if (currentMode !== '3d') return;
+  const next = renderer3d.getProjection() === 'perspective' ? 'orthographic' : 'perspective';
+  renderer3d.setProjection(next);
+  syncProjectionControls();
+  showActionToast(next === 'orthographic' ? 'Projection: Orthographic' : 'Projection: Perspective');
+}
+
+function setViewPopoverOpen(open: boolean): void {
+  if (!viewPopover || !btnView) return;
+  if (open) {
+    setDisplayPopoverOpen(false);
+    setVcContextMenuOpen(false);
+  }
+  viewPopover.classList.toggle('hidden', !open);
+  btnView.setAttribute('aria-expanded', String(open));
+  btnView.classList.toggle('active', open);
+}
+
+function setVcContextMenuOpen(open: boolean): void {
+  if (!vcContextMenu || !vcCaretBtn) return;
+  if (currentMode !== '3d') open = false;
+  if (open) {
+    setViewPopoverOpen(false);
+    setDisplayPopoverOpen(false);
+    setVcHoverRegion(null);
+  }
+  vcContextMenu.classList.toggle('hidden', !open);
+  vcCaretBtn.setAttribute('aria-expanded', String(open));
+}
+
+function setShortcutsModalOpen(open: boolean): void {
+  if (!shortcutsModal) return;
+  if (open) {
+    setViewPopoverOpen(false);
+    setDisplayPopoverOpen(false);
+    setVcContextMenuOpen(false);
+    syncShortcutsModalState();
+  }
+  shortcutsModal.classList.toggle('hidden', !open);
+}
+
+function closeAllMenusAndModals(): boolean {
+  let closed = false;
+  if (shortcutsModal && !shortcutsModal.classList.contains('hidden')) {
+    setShortcutsModalOpen(false);
+    closed = true;
+  }
+  if (viewPopover && !viewPopover.classList.contains('hidden')) {
+    setViewPopoverOpen(false);
+    closed = true;
+  }
+  if (vcContextMenu && !vcContextMenu.classList.contains('hidden')) {
+    setVcContextMenuOpen(false);
+    closed = true;
+  }
+  if (!displayPopover.classList.contains('hidden')) {
+    setDisplayPopoverOpen(false);
+    closed = true;
+  }
+  if (!pinPopover.classList.contains('hidden')) {
+    closePinPopover();
+    closed = true;
+  }
+  return closed;
+}
+
+function syncViewCubeModeUi(): void {
+  const is2d = currentMode === '2d';
+  viewportContainer.classList.toggle('mode-2d', is2d);
+  if (viewcubeWidget) {
+    viewcubeWidget.classList.toggle('hidden', is2d);
+  }
+  if (is2d) {
+    setVcContextMenuOpen(false);
+    setVcHoverRegion(null);
+  }
+  document.querySelectorAll<HTMLButtonElement>('#view-popover .preset').forEach((btn) => {
+    btn.disabled = is2d;
+  });
+  if (btnViewOrtho) {
+    btnViewOrtho.disabled = is2d;
+  }
+  syncProjectionControls();
+  syncShortcutsModalState();
+  if (!is2d) {
+    syncViewCubeTransform();
+  }
+  updateOverlayStackOffsets();
+}
+
+function setVcHoverRegion(regionId: ViewCubeRegionId | null): void {
+  if (vcCurrentHoverRegion === regionId) return;
+  if (vcCurrentHoverRegion) {
+    const prevCells = vcRegionCells.get(vcCurrentHoverRegion);
+    if (prevCells) {
+      for (const cell of prevCells) cell.classList.remove('vc-hot');
+    }
+  }
+  vcCurrentHoverRegion = regionId;
+  if (regionId) {
+    const nextCells = vcRegionCells.get(regionId);
+    if (nextCells) {
+      for (const cell of nextCells) cell.classList.add('vc-hot');
+    }
+    if (vcHoverReadout) {
+      vcHoverReadout.textContent = VIEWCUBE_REGIONS[regionId].label;
+      vcHoverReadout.classList.add('visible');
+    }
+  } else if (vcHoverReadout) {
+    vcHoverReadout.classList.remove('visible');
+  }
+}
+
+function initStaticTriadPool(): void {
+  if (!vcTriadAxes || vcTriadPool.size > 0) return;
+  const svgNS = 'http://www.w3.org/2000/svg';
+  const defs: Array<{ id: 'x' | 'y' | 'z'; label: string; color: string }> = [
+    { id: 'x', label: 'X', color: '#f24d4d' },
+    { id: 'y', label: 'Y', color: '#40d959' },
+    { id: 'z', label: 'Z', color: '#4d99ff' },
+  ];
+  for (const d of defs) {
+    const group = document.createElementNS(svgNS, 'g');
+    const line = document.createElementNS(svgNS, 'line');
+    line.setAttribute('x1', '12');
+    line.setAttribute('y1', '74');
+    line.setAttribute('stroke', d.color);
+    line.setAttribute('stroke-width', '1.8');
+    line.setAttribute('stroke-linecap', 'round');
+
+    const text = document.createElementNS(svgNS, 'text');
+    text.setAttribute('fill', d.color);
+    text.setAttribute('font-size', '6.6');
+    text.setAttribute('font-weight', '700');
+    text.setAttribute('font-family', 'monospace');
+    text.setAttribute('text-anchor', 'middle');
+    text.textContent = d.label;
+
+    group.appendChild(line);
+    group.appendChild(text);
+    vcTriadAxes.appendChild(group);
+    vcTriadPool.set(d.id, { group, line, text });
+  }
+  vcTriadOriginDot = document.createElementNS(svgNS, 'circle');
+  vcTriadOriginDot.setAttribute('cx', '12');
+  vcTriadOriginDot.setAttribute('cy', '74');
+  vcTriadOriginDot.setAttribute('r', '1.8');
+  vcTriadAxes.appendChild(vcTriadOriginDot);
+}
+
+function mountFusionViewCube(): void {
+  if (!vcCube || vcFaceEls.size > 0) return;
+  vcCube.textContent = '';
+  for (const face of VIEWCUBE_FACE_TOPOLOGY) {
+    const faceEl = document.createElement('div');
+    faceEl.className = `vc-face ${face.cls}`;
+    let centerBtn: HTMLButtonElement | null = null;
+
+    face.grid.forEach((regionId, idx) => {
+      const reg = VIEWCUBE_REGIONS[regionId];
+      const cell = document.createElement('button');
+      cell.type = 'button';
+      cell.tabIndex = -1;
+      cell.dataset.region = regionId;
+      cell.dataset.face = face.id;
+      cell.setAttribute('aria-label', `Snap camera to ${reg.label}`);
+      if (idx === 4) {
+        cell.className = 'vc-cell vc-cell-center';
+        cell.textContent = face.text;
+        centerBtn = cell;
+      } else if (reg.kind === 'corner') {
+        cell.className = 'vc-cell vc-cell-corner';
+      } else {
+        cell.className = 'vc-cell vc-cell-edge';
+      }
+      let list = vcRegionCells.get(regionId);
+      if (!list) {
+        list = [];
+        vcRegionCells.set(regionId, list);
+      }
+      list.push(cell);
+      faceEl.appendChild(cell);
+    });
+
+    vcCube.appendChild(faceEl);
+    if (centerBtn) {
+      vcFaceEls.set(face.id, {
+        el: faceEl,
+        centerBtn,
+        fullText: face.text,
+        shortText: face.shortText,
+        normal: [face.normal[0], face.normal[1], face.normal[2]],
+      });
+    }
+  }
+  initStaticTriadPool();
+}
+
+function syncViewCubeTransform(): void {
+  if (!vcCube || !viewcubeWidget || vcFaceEls.size === 0) return;
+  const { theta, phi } = renderer3d.getCameraAngles();
+  const basis = vcComputeCameraBasis(theta, phi);
+  vcCube.style.transform = vcComputeCssMatrix3d(basis);
+
+  const isLight =
+    document.documentElement.dataset.theme === 'light' ||
+    Boolean(document.body?.classList.contains('theme-light'));
+  for (const entry of vcFaceEls.values()) {
+    entry.el.style.setProperty('--vc-shade', vcComputeFaceShade(entry.normal, isLight).toFixed(3));
+  }
+
+  viewcubeWidget.classList.toggle('pole-active', vcIsPoleView(phi));
+  syncProjectionControls();
+
+  if (vcTriadAxes && vcTriadPool.size === 3) {
+    const projected = vcProjectTriadAxes(basis, 12, 74, 11);
+    const orderKey = `${projected[0].id}${projected[1].id}${projected[2].id}`;
+    for (const axis of projected) {
+      const nodes = vcTriadPool.get(axis.id);
+      if (!nodes) continue;
+      const op = axis.opacity.toFixed(2);
+      nodes.line.setAttribute('x2', axis.x2.toFixed(1));
+      nodes.line.setAttribute('y2', axis.y2.toFixed(1));
+      nodes.line.setAttribute('opacity', op);
+      nodes.text.setAttribute('x', axis.labelX.toFixed(1));
+      nodes.text.setAttribute('y', axis.labelY.toFixed(1));
+      nodes.text.setAttribute('opacity', op);
+    }
+    if (orderKey !== vcLastTriadOrderKey) {
+      vcLastTriadOrderKey = orderKey;
+      for (const axis of projected) {
+        const nodes = vcTriadPool.get(axis.id);
+        if (nodes) vcTriadAxes.appendChild(nodes.group);
+      }
+      if (vcTriadOriginDot) {
+        vcTriadAxes.appendChild(vcTriadOriginDot);
+      }
+    }
+    if (vcTriadOriginDot) {
+      vcTriadOriginDot.setAttribute('fill', isLight ? '#475569' : '#cbd5e1');
+    }
+  }
+}
+
+function snapCameraToRegion(regionId: ViewCubeRegionId, fit = false): void {
+  if (currentMode !== '3d') return;
+  const reg = VIEWCUBE_REGIONS[regionId];
+  if (!reg) return;
+  renderer3d.animateToAngles(reg.theta, reg.phi, { fit, durationMs: 180 });
+  showActionToast(`View: ${reg.label}${fit ? ' + Fit' : ''}`);
+}
+
+function snapCameraToPreset(preset: CameraPreset, fit = false): void {
+  snapCameraToRegion(VIEWCUBE_PRESET_TO_REGION[preset], fit);
+}
+
+function syncResponsiveViewportLayout(): void {
+  const appW = appEl ? appEl.clientWidth : window.innerWidth;
+  if (appEl && appW > 0) {
+    appEl.classList.toggle('narrow-pane', appW < 680);
+  }
+
+  const vpW = viewportContainer.clientWidth;
+  if (vpW > 0) {
+    const nextTier = vcComputeViewportTier(vpW);
+    viewportContainer.classList.toggle('vc-compact', nextTier === 'compact');
+    viewportContainer.classList.toggle('vc-micro', nextTier === 'micro');
+    viewportContainer.classList.toggle('vp-diff-left', vpW < 620);
+    viewportContainer.classList.toggle('vp-compact-bottom', vpW < 580);
+    viewportContainer.classList.toggle('vp-stack-bottom', vpW < 360);
+
+    if (nextTier !== vcCurrentTier) {
+      vcCurrentTier = nextTier;
+      const useShort = nextTier === 'micro';
+      for (const entry of vcFaceEls.values()) {
+        entry.centerBtn.textContent = useShort ? entry.shortText : entry.fullText;
+      }
+      setVcHoverRegion(null);
+    }
+  }
+  updateOverlayStackOffsets();
+}
+
+function setMeasureModeEnabled(enabled: boolean): void {
+  if (enabled && currentMode !== '3d') return;
+  measureMode = enabled;
+  if (measureMode && pinMode) {
+    setPinModeEnabled(false);
+  }
+  btnMeasure.classList.toggle('active', measureMode);
+  renderer3d.setMeasureMode(measureMode);
+  handleMeasurementUpdate({ p1: null, p2: null, distance: null });
+}
+
+function handleEscapeCascade(): void {
+  // 1. Cancel active in-flight render (if cancellable)
+  if (
+    !spinner.classList.contains('hidden') &&
+    btnCancelRender &&
+    !btnCancelRender.classList.contains('hidden') &&
+    !btnCancelRender.disabled
+  ) {
+    btnCancelRender.click();
+    return;
+  }
+  // 2. Close open modals & popovers
+  if (closeAllMenusAndModals()) {
+    return;
+  }
+  // 3. Exit Pin mode
+  if (pinMode) {
+    setPinModeEnabled(false);
+    showActionToast('Exited Pin mode');
+    return;
+  }
+  // 4. Exit Measure mode
+  if (measureMode) {
+    setMeasureModeEnabled(false);
+    showActionToast('Exited Measure mode');
+  }
+}
+
+function executeViewportShortcutAction(action: ViewportShortcutAction): void {
+  switch (action.type) {
+    case 'preset':
+      snapCameraToPreset(action.preset, false);
+      break;
+    case 'fit':
+      if (currentMode === '2d') {
+        viewer2d.fitToView();
+      } else {
+        renderer3d.fitToModel();
+      }
+      showActionToast('Fit to model');
+      break;
+    case 'toggleProjection':
+      toggleProjectionMode();
+      break;
+    case 'toggleGrid':
+      toggleGridDisplay();
+      break;
+    case 'toggleAxes':
+      toggleAxesDisplay();
+      break;
+    case 'toggleEdges':
+      toggleWireframeDisplay();
+      break;
+    case 'toggleXRay':
+      toggleXRayDisplay();
+      break;
+    case 'toggleMeasure':
+      setMeasureModeEnabled(!measureMode);
+      break;
+    case 'toggleSection':
+      showActionToast('Slice Plane (S) — coming in Wave 2A #7');
+      break;
+    case 'toggleHelp':
+      setShortcutsModalOpen(Boolean(shortcutsModal?.classList.contains('hidden')));
+      break;
+    case 'escape':
+      handleEscapeCascade();
+      break;
+  }
+}
+
+function renderShortcutsModalGrid(): void {
+  if (!shortcutsGrid) return;
+  shortcutsGrid.textContent = '';
+  const sections: Array<{ id: 'camera' | 'tools'; title: string }> = [
+    { id: 'camera', title: 'Camera Views (3D)' },
+    { id: 'tools', title: 'Display & Tools' },
+  ];
+
+  for (const sec of sections) {
+    const col = document.createElement('div');
+    const heading = document.createElement('h4');
+    heading.className = 'sc-section-title';
+    heading.textContent = sec.title;
+    col.appendChild(heading);
+
+    for (const item of VIEWPORT_SHORTCUT_CATALOG) {
+      if (item.section !== sec.id) continue;
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'sc-row-btn';
+      row.dataset.supports2d = String(item.supports2d);
+
+      const lbl = document.createElement('span');
+      lbl.textContent = item.label;
+      row.appendChild(lbl);
+
+      const keysWrap = document.createElement('span');
+      keysWrap.className = 'sc-keys';
+      for (const k of item.keys) {
+        const kbd = document.createElement('kbd');
+        kbd.className = 'display-kbd';
+        kbd.textContent = k;
+        keysWrap.appendChild(kbd);
+      }
+      row.appendChild(keysWrap);
+
+      row.addEventListener('click', () => {
+        if (item.action.type === 'toggleHelp' || item.action.type === 'escape') {
+          setShortcutsModalOpen(false);
+          return;
+        }
+        setShortcutsModalOpen(false);
+        executeViewportShortcutAction(item.action);
+        canvas3d.focus({ preventScroll: true });
+      });
+      col.appendChild(row);
+    }
+    shortcutsGrid.appendChild(col);
+  }
+  syncShortcutsModalState();
+}
+
+function syncShortcutsModalState(): void {
+  if (!shortcutsGrid) return;
+  const is2d = currentMode === '2d';
+  shortcutsGrid.querySelectorAll<HTMLButtonElement>('.sc-row-btn').forEach((row) => {
+    row.disabled = is2d && row.dataset.supports2d !== 'true';
+  });
+}
+
+mountFusionViewCube();
+renderShortcutsModalGrid();
+
+// ViewCube pointer interaction: hover sync + drag-to-orbit (>3px) + click-to-snap (<=3px)
+let vcDragState: {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  lastX: number;
+  lastY: number;
+  moved: boolean;
+  regionId: ViewCubeRegionId | null;
+  faceId: ViewCubeFaceId | null;
+} | null = null;
+
+if (vcStage) {
+  vcStage.addEventListener('pointermove', (e) => {
+    if (vcDragState) {
+      if (vcDragState.pointerId !== e.pointerId) return;
+      const dx = e.clientX - vcDragState.lastX;
+      const dy = e.clientY - vcDragState.lastY;
+      vcDragState.lastX = e.clientX;
+      vcDragState.lastY = e.clientY;
+      if (
+        !vcDragState.moved &&
+        Math.hypot(e.clientX - vcDragState.startX, e.clientY - vcDragState.startY) > 3
+      ) {
+        vcDragState.moved = true;
+        vcStage.classList.add('dragging');
+        setVcHoverRegion(null);
+      }
+      if (vcDragState.moved) {
+        renderer3d.orbitBy(dx * 0.011, dy * 0.011);
+      }
+      return;
+    }
+    const target = e.target as HTMLElement | null;
+    const cell = target?.closest<HTMLButtonElement>('.vc-cell');
+    if (!cell || !cell.dataset.region || !cell.dataset.face) {
+      setVcHoverRegion(null);
+      return;
+    }
+    const effective = vcResolveEffectiveRegion(
+      cell.dataset.region as ViewCubeRegionId,
+      cell.dataset.face as ViewCubeFaceId,
+      vcCurrentTier
+    );
+    setVcHoverRegion(effective);
+  });
+
+  vcStage.addEventListener('pointerleave', () => {
+    if (!vcDragState) setVcHoverRegion(null);
+  });
+
+  vcStage.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('.vc-home-btn, .vc-roll-btn')) return;
+    e.stopPropagation();
+    setVcContextMenuOpen(false);
+    const cell = target?.closest<HTMLButtonElement>('.vc-cell');
+    vcDragState = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      lastX: e.clientX,
+      lastY: e.clientY,
+      moved: false,
+      regionId: (cell?.dataset.region as ViewCubeRegionId | undefined) ?? null,
+      faceId: (cell?.dataset.face as ViewCubeFaceId | undefined) ?? null,
+    };
+    vcStage.setPointerCapture(e.pointerId);
+  });
+
+  vcStage.addEventListener('pointerup', (e) => {
+    if (!vcDragState || vcDragState.pointerId !== e.pointerId) return;
+    const drag = vcDragState;
+    vcDragState = null;
+    vcStage.classList.remove('dragging');
+    try {
+      vcStage.releasePointerCapture(drag.pointerId);
+    } catch {
+      // Ignore pointer capture release errors
+    }
+    if (!drag.moved && drag.regionId && drag.faceId) {
+      const effective = vcResolveEffectiveRegion(drag.regionId, drag.faceId, vcCurrentTier);
+      snapCameraToRegion(effective, false);
+      canvas3d.focus({ preventScroll: true });
+    }
+  });
+
+  vcStage.addEventListener('pointercancel', (e) => {
+    if (!vcDragState || vcDragState.pointerId !== e.pointerId) return;
+    vcDragState = null;
+    vcStage.classList.remove('dragging');
+  });
+}
+
+vcHomeBtn?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  snapCameraToPreset('iso', true);
+  canvas3d.focus({ preventScroll: true });
+});
+
+vcRollCcw?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (currentMode !== '3d') return;
+  const { theta, phi } = renderer3d.getCameraAngles();
+  renderer3d.animateToAngles(vcComputePoleRollTarget(theta, phi, 'ccw'), phi, {
+    fit: false,
+    durationMs: 180,
+  });
+  showActionToast('Roll 90° CCW');
+  canvas3d.focus({ preventScroll: true });
+});
+
+vcRollCw?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (currentMode !== '3d') return;
+  const { theta, phi } = renderer3d.getCameraAngles();
+  renderer3d.animateToAngles(vcComputePoleRollTarget(theta, phi, 'cw'), phi, {
+    fit: false,
+    durationMs: 180,
+  });
+  showActionToast('Roll 90° CW');
+  canvas3d.focus({ preventScroll: true });
+});
+
+vcCaretBtn?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  setVcContextMenuOpen(Boolean(vcContextMenu?.classList.contains('hidden')));
+});
+
+vcMenuProj?.addEventListener('click', () => {
+  setVcContextMenuOpen(false);
+  toggleProjectionMode();
+  canvas3d.focus({ preventScroll: true });
+});
+
+vcMenuFit?.addEventListener('click', () => {
+  setVcContextMenuOpen(false);
+  renderer3d.fitToModel();
+  showActionToast('Fit to model');
+  canvas3d.focus({ preventScroll: true });
+});
+
+vcMenuHome?.addEventListener('click', () => {
+  setVcContextMenuOpen(false);
+  snapCameraToPreset('iso', true);
+  canvas3d.focus({ preventScroll: true });
+});
+
+vcMenuShortcuts?.addEventListener('click', () => {
+  setVcContextMenuOpen(false);
+  setShortcutsModalOpen(true);
+});
+
+btnView?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  setViewPopoverOpen(Boolean(viewPopover?.classList.contains('hidden')));
+});
+
 document.querySelectorAll<HTMLButtonElement>('.preset').forEach((btn) => {
   btn.addEventListener('click', () => {
     const preset = btn.dataset.preset as CameraPreset | undefined;
-    if (preset && currentMode === '3d') renderer3d.setCameraPreset(preset);
+    setViewPopoverOpen(false);
+    if (preset && currentMode === '3d') {
+      snapCameraToPreset(preset, false);
+      canvas3d.focus({ preventScroll: true });
+    }
   });
 });
+
+btnViewOrtho?.addEventListener('click', () => {
+  setViewPopoverOpen(false);
+  toggleProjectionMode();
+  canvas3d.focus({ preventScroll: true });
+});
+
+btnViewShortcuts?.addEventListener('click', () => {
+  setViewPopoverOpen(false);
+  setShortcutsModalOpen(true);
+});
+
+btnShortcutsClose?.addEventListener('click', () => {
+  setShortcutsModalOpen(false);
+  canvas3d.focus({ preventScroll: true });
+});
+
+shortcutsModal?.addEventListener('pointerdown', (e) => {
+  if (e.target === shortcutsModal) {
+    setShortcutsModalOpen(false);
+  }
+});
+
 btnFit.addEventListener('click', () => {
   if (currentMode === '2d') viewer2d.fitToView();
   else renderer3d.fitToModel();
-});
-btnProj.addEventListener('click', () => {
-  const next = renderer3d.getProjection() === 'perspective' ? 'orthographic' : 'perspective';
-  renderer3d.setProjection(next);
-  btnProj.textContent = next === 'orthographic' ? 'Ortho' : 'Persp';
-  btnProj.classList.toggle('active', next === 'orthographic');
 });
 
 function toggleGridDisplay(): void {
@@ -3825,6 +4561,10 @@ function toggleXRayDisplay(): void {
 
 function setDisplayPopoverOpen(open: boolean): void {
   if (currentMode !== '3d') open = false;
+  if (open) {
+    setViewPopoverOpen(false);
+    setVcContextMenuOpen(false);
+  }
   displayPopover.classList.toggle('hidden', !open);
   btnDisplay.setAttribute('aria-expanded', String(open));
   updateDisplayPopoverUi();
@@ -3840,54 +4580,46 @@ btnWireframe.addEventListener('click', () => toggleWireframeDisplay());
 btnXRay.addEventListener('click', () => toggleXRayDisplay());
 
 document.addEventListener('pointerdown', (e) => {
-  if (
-    !displayPopover.classList.contains('hidden') &&
-    e.target instanceof Node &&
-    !displayMenuWrap.contains(e.target)
-  ) {
+  if (!(e.target instanceof Node)) return;
+  if (!displayPopover.classList.contains('hidden') && !displayMenuWrap.contains(e.target)) {
     setDisplayPopoverOpen(false);
+  }
+  if (viewPopover && !viewPopover.classList.contains('hidden') && viewMenuWrap && !viewMenuWrap.contains(e.target)) {
+    setViewPopoverOpen(false);
+  }
+  if (
+    vcContextMenu &&
+    !vcContextMenu.classList.contains('hidden') &&
+    viewcubeWidget &&
+    !viewcubeWidget.contains(e.target)
+  ) {
+    setVcContextMenuOpen(false);
   }
 });
 
 window.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && !displayPopover.classList.contains('hidden')) {
-    setDisplayPopoverOpen(false);
-    return;
-  }
-  if (e.ctrlKey || e.metaKey || e.altKey || currentMode !== '3d') return;
   const target = e.target as HTMLElement | null;
-  if (
-    target &&
-    (target.tagName === 'INPUT' ||
-      target.tagName === 'TEXTAREA' ||
-      target.tagName === 'SELECT' ||
-      target.isContentEditable)
-  ) {
-    return;
-  }
-  const key = e.key.toLowerCase();
-  if (key === 'g') {
-    e.preventDefault();
-    toggleGridDisplay();
-  } else if (key === 'a') {
-    e.preventDefault();
-    toggleAxesDisplay();
-  } else if (key === 'e') {
-    e.preventDefault();
-    toggleWireframeDisplay();
-  } else if (key === 'x') {
-    e.preventDefault();
-    toggleXRayDisplay();
-  }
+  const action = resolveViewportShortcut(
+    {
+      key: e.key,
+      code: e.code,
+      ctrlKey: e.ctrlKey,
+      metaKey: e.metaKey,
+      altKey: e.altKey,
+      shiftKey: e.shiftKey,
+      target: target
+        ? { tagName: target.tagName, isContentEditable: target.isContentEditable }
+        : null,
+    },
+    currentMode
+  );
+  if (!action) return;
+  e.preventDefault();
+  executeViewportShortcutAction(action);
 });
+
 btnMeasure.addEventListener('click', () => {
-  measureMode = !measureMode;
-  if (measureMode && pinMode) {
-    setPinModeEnabled(false);
-  }
-  btnMeasure.classList.toggle('active', measureMode);
-  renderer3d.setMeasureMode(measureMode);
-  handleMeasurementUpdate({ p1: null, p2: null, distance: null });
+  setMeasureModeEnabled(!measureMode);
 });
 btnMeasureClear.addEventListener('click', () => renderer3d.clearMeasurement());
 
@@ -4372,18 +5104,27 @@ window.addEventListener('message', (event: MessageEvent<JsonRpcMessage>) => {
 
 const resizeObserver = new ResizeObserver(() => {
   renderer3d.resize();
+  syncResponsiveViewportLayout();
   positionTimelineThumbsAndRange();
 });
+if (appEl) {
+  resizeObserver.observe(appEl);
+}
 resizeObserver.observe(viewportContainer);
 if (timelineTicksEl) {
   resizeObserver.observe(timelineTicksEl);
 }
+
+syncViewCubeModeUi();
+syncResponsiveViewportLayout();
+syncViewCubeTransform();
 
 window.addEventListener('unload', () => {
   if (pinRaycastTimer) clearTimeout(pinRaycastTimer);
   if (pinLimitTimer) clearTimeout(pinLimitTimer);
   if (pinsSaveTimer) clearTimeout(pinsSaveTimer);
   if (customizerDebounce) clearTimeout(customizerDebounce);
+  if (vcToastTimer) clearTimeout(vcToastTimer);
   resizeObserver.disconnect();
   renderer3d.dispose();
 });

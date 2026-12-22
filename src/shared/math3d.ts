@@ -224,8 +224,8 @@ export class OrbitCamera {
   target: Vec3 = [0, 0, 0];
   distance = 80;
   modelRadius = 50;
-  theta = Math.PI * 0.25; // 45 deg
-  phi = Math.PI * 0.32;   // ~58 deg from +Z
+  theta = -Math.PI * 0.25; // -45 deg (matches setPreset('iso'))
+  phi = Math.PI * 0.32;    // ~58 deg from +Z
   fovYRad = (40 * Math.PI) / 180;
   projection: ProjectionMode = 'perspective';
 

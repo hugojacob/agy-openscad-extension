@@ -267,15 +267,23 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
       </div>
       <div class="toolbar-sep"></div>
       <div class="toolbar-group">
-        <button class="btn preset" data-preset="iso">Iso</button>
-        <button class="btn preset" data-preset="top">Top</button>
-        <button class="btn preset" data-preset="front">Front</button>
-        <button class="btn preset" data-preset="right">Right</button>
-        <button class="btn preset" data-preset="left">Left</button>
-        <button class="btn preset" data-preset="back">Back</button>
-        <button class="btn preset" data-preset="bottom">Bot</button>
-        <button id="btn-fit" class="btn">Fit</button>
-        <button id="btn-proj" class="btn toggle">Persp</button>
+        <div id="view-menu-wrap" class="dropdown-wrap">
+          <button id="btn-view" type="button" class="btn toggle" aria-haspopup="true" aria-expanded="false" title="Camera presets (1–7), Projection (P), Shortcuts (?)">View &#9662;</button>
+          <div id="view-popover" class="display-popover hidden" role="menu">
+            <button type="button" class="display-item preset" data-preset="iso" role="menuitem"><span class="display-check">&#10003;</span><span class="display-label">Isometric</span><kbd class="display-kbd">1</kbd></button>
+            <button type="button" class="display-item preset" data-preset="top" role="menuitem"><span class="display-check">&#10003;</span><span class="display-label">Top (+Z)</span><kbd class="display-kbd">2</kbd></button>
+            <button type="button" class="display-item preset" data-preset="front" role="menuitem"><span class="display-check">&#10003;</span><span class="display-label">Front (-Y)</span><kbd class="display-kbd">3</kbd></button>
+            <button type="button" class="display-item preset" data-preset="right" role="menuitem"><span class="display-check">&#10003;</span><span class="display-label">Right (+X)</span><kbd class="display-kbd">4</kbd></button>
+            <button type="button" class="display-item preset" data-preset="left" role="menuitem"><span class="display-check">&#10003;</span><span class="display-label">Left (-X)</span><kbd class="display-kbd">5</kbd></button>
+            <button type="button" class="display-item preset" data-preset="back" role="menuitem"><span class="display-check">&#10003;</span><span class="display-label">Back (+Y)</span><kbd class="display-kbd">6</kbd></button>
+            <button type="button" class="display-item preset" data-preset="bottom" role="menuitem"><span class="display-check">&#10003;</span><span class="display-label">Bottom (-Z)</span><kbd class="display-kbd">7</kbd></button>
+            <div class="display-sep"></div>
+            <button id="btn-view-ortho" type="button" class="display-item" role="menuitemcheckbox" aria-checked="false"><span class="display-check">&#10003;</span><span class="display-label">Orthographic</span><kbd class="display-kbd">P</kbd></button>
+            <div class="display-sep"></div>
+            <button id="btn-view-shortcuts" type="button" class="display-item" role="menuitem"><span class="display-check"></span><span class="display-label">Keyboard Shortcuts</span><kbd class="display-kbd">?</kbd></button>
+          </div>
+        </div>
+        <button id="btn-fit" type="button" class="btn" title="Fit model to view (F / R)">Fit</button>
       </div>
       <div class="toolbar-sep"></div>
       <div class="toolbar-group">
@@ -305,9 +313,9 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
             </button>
           </div>
         </div>
-        <button id="btn-measure" class="btn toggle">&#128207; Measure</button>
-        <button id="btn-pin" class="btn toggle" title="Click 3D surface to drop numbered annotation pins (#1–#8)">&#128205; Pin <span id="pin-count-badge" class="badge hidden">0</span></button>
-        <button id="btn-diff" class="btn toggle hidden" title="Visual 3D diff against Git HEAD">&#9680; Diff HEAD</button>
+        <button id="btn-measure" type="button" class="btn toggle" title="2-Point Surface Measure (M)">&#128207; Measure</button>
+        <button id="btn-pin" type="button" class="btn toggle" title="Click 3D surface to drop numbered annotation pins (#1–#8)">&#128205; Pin <span id="pin-count-badge" class="badge hidden">0</span></button>
+        <button id="btn-diff" type="button" class="btn toggle hidden" title="Visual 3D diff against Git HEAD">&#9680; Diff HEAD</button>
       </div>
       <div class="toolbar-sep"></div>
       <div class="toolbar-group">
@@ -319,15 +327,15 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
           <option value="svg">Export SVG (2D)</option>
           <option value="png">Export PNG Snapshot</option>
         </select>
-        <button id="btn-customizer" class="btn toggle">Params</button>
-        <button id="btn-console" class="btn toggle">Console <span id="console-badge" class="badge hidden">0</span></button>
-        <button id="btn-history" class="btn toggle" title="Toggle Design History drawer">History <span id="history-count-badge" class="badge hidden">0</span></button>
+        <button id="btn-customizer" type="button" class="btn toggle">Params</button>
+        <button id="btn-console" type="button" class="btn toggle">Console <span id="console-badge" class="badge hidden">0</span></button>
+        <button id="btn-history" type="button" class="btn toggle" title="Toggle Design History drawer">History <span id="history-count-badge" class="badge hidden">0</span></button>
       </div>
     </header>
 
     <main id="workspace" class="workspace">
       <div id="viewport-container" class="viewport-container">
-        <canvas id="canvas3d"></canvas>
+        <canvas id="canvas3d" tabindex="0" aria-label="OpenSCAD 3D CAD Viewport"></canvas>
         <div id="viewer2d" class="viewer2d hidden"></div>
         <div id="split-curtain" class="split-curtain hidden" role="separator" aria-orientation="vertical" aria-label="Split wipe divider" tabindex="0">
           <div id="split-curtain-line" class="split-curtain-line" aria-hidden="true"></div>
@@ -364,19 +372,50 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
             </div>
           </div>
         </div>
-        <div id="hud-info" class="hud hud-top-left">
-          <span id="hud-file" class="hud-title">OpenSCAD</span>
-          <span id="hud-stats" class="hud-meta">Ready</span>
-          <span id="hud-change-desc" class="hud-change-desc hidden"></span>
+        <div id="hud-top-left-stack" class="hud-top-left-stack">
+          <div id="hud-info" class="hud hud-top-left">
+            <span id="hud-file" class="hud-title">OpenSCAD</span>
+            <span id="hud-stats" class="hud-meta">Ready</span>
+            <span id="hud-change-desc" class="hud-change-desc hidden"></span>
+          </div>
+          <div id="hud-measure" class="hud hud-measure hidden">
+            <span id="measure-text">Click first point on mesh...</span>
+            <button id="btn-measure-clear" type="button" class="btn-mini" title="Clear measurement">&times;</button>
+          </div>
         </div>
-        <div id="diff-mode-bar" class="hud hud-top-right diff-view-bar hidden" role="toolbar" aria-label="Diff view mode">
+        <div id="diff-mode-bar" class="hud diff-view-bar hidden" role="toolbar" aria-label="Diff view mode">
           <button id="btn-diff-view-split" type="button" class="btn-mini diff-view-btn active" data-diff-view="split" title="Live Split Wipe curtain: Before (A) on left vs Diff/After (B) on right">Split Wipe</button>
           <button id="btn-diff-view-csg" type="button" class="btn-mini diff-view-btn" data-diff-view="csg" title="Full 3-Way CSG / 2D Diff view">3-Way CSG</button>
           <button id="btn-diff-xray" type="button" class="btn-mini diff-xray-btn" title="Toggle X-Ray mode (X)">X-Ray: <span id="diff-xray-state">Off</span></button>
         </div>
-        <div id="hud-measure" class="hud hud-top-right hidden">
-          <span id="measure-text">Click first point on mesh...</span>
-          <button id="btn-measure-clear" class="btn-mini">&times;</button>
+        <div id="viewcube-widget" class="viewcube-widget" role="group" aria-label="3D Orientation ViewCube (26 regions)">
+          <div id="vc-stage" class="vc-stage" title="Click any face, edge, or corner to snap · Drag to orbit">
+            <svg id="vc-triad-svg" class="vc-triad-svg" viewBox="0 0 84 84" aria-hidden="true">
+              <circle cx="42" cy="42" r="37" fill="none" stroke="var(--vc-ring-stroke)" stroke-width="1" stroke-dasharray="2.5 2.5" />
+              <g id="vc-triad-axes"></g>
+            </svg>
+            <button id="vc-home-btn" type="button" class="vc-home-btn" title="Home Isometric + Fit (1 + F)" aria-label="Reset camera to Isometric Home and fit model">&#8962;</button>
+            <div id="vc-roll-bar" class="vc-roll-bar" aria-label="90 degree pole roll controls">
+              <button id="vc-roll-ccw" type="button" class="vc-roll-btn" title="Roll 90° Counter-Clockwise" aria-label="Roll 90 degrees counter-clockwise">&#8634;</button>
+              <button id="vc-roll-cw" type="button" class="vc-roll-btn" title="Roll 90° Clockwise" aria-label="Roll 90 degrees clockwise">&#8635;</button>
+            </div>
+            <div class="vc-scene">
+              <div id="vc-cube" class="vc-cube"></div>
+            </div>
+          </div>
+          <div class="vc-footer">
+            <button id="vc-caret-btn" type="button" class="vc-caret-btn" aria-haspopup="true" aria-expanded="false" title="ViewCube Menu: Projection (P), Fit (F), Reset Home, Shortcuts (?)">
+              <span id="vc-proj-label">PERSP</span> &#9662;
+            </button>
+            <div id="vc-hover-readout" class="vc-hover-readout" aria-hidden="true"></div>
+            <div id="vc-context-menu" class="vc-context-menu hidden" role="menu">
+              <button id="vc-menu-proj" type="button" class="display-item" role="menuitemcheckbox" aria-checked="false"><span class="display-check">&#10003;</span><span class="display-label">Orthographic</span><kbd class="display-kbd">P</kbd></button>
+              <button id="vc-menu-fit" type="button" class="display-item" role="menuitem"><span class="display-check"></span><span class="display-label">Fit to Model</span><kbd class="display-kbd">F</kbd></button>
+              <button id="vc-menu-home" type="button" class="display-item" role="menuitem"><span class="display-check"></span><span class="display-label">Reset Home (Iso)</span><kbd class="display-kbd">1</kbd></button>
+              <div class="display-sep"></div>
+              <button id="vc-menu-shortcuts" type="button" class="display-item" role="menuitem"><span class="display-check"></span><span class="display-label">Keyboard Shortcuts</span><kbd class="display-kbd">?</kbd></button>
+            </div>
+          </div>
         </div>
         <div id="hud-diff" class="hud hud-bottom-left diff-bar hidden">
           <div id="timeline-layer-chips" class="timeline-layer-chips" role="group" aria-label="Diff layers">
@@ -399,10 +438,24 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
           <span id="pins-status-text">0 pins</span>
           <button id="btn-pins-clear" class="btn-mini" title="Clear all pins">Clear</button>
         </div>
+        <div id="toast-pill" class="toast-pill" role="status" aria-live="polite"></div>
+        <div id="shortcuts-modal" class="shortcuts-backdrop hidden" role="dialog" aria-modal="true" aria-label="CAD Keyboard Shortcuts">
+          <div class="shortcuts-card">
+            <div class="shortcuts-head">
+              <span>CAD Viewport Keyboard Shortcuts</span>
+              <button id="btn-shortcuts-close" type="button" class="btn-mini" title="Close (Esc)">&times;</button>
+            </div>
+            <div id="shortcuts-grid" class="shortcuts-grid"></div>
+            <div class="sc-note">
+              <strong>ViewCube (26 Regions):</strong> Click any face, beveled edge (45&deg;), or corner (iso octant) to glide while preserving zoom. Drag cube to orbit. Click <strong>&#8962;</strong> to reset Home &amp; fit. At Top/Bottom poles, use <strong>&#8634; / &#8635;</strong> for 90&deg; plan roll. Click any row above to trigger its action directly.<br />
+              <strong>Esc Precedence:</strong> 1) Cancel Render &rarr; 2) Close Modals/Popovers &rarr; 3) Exit Pin Mode &rarr; 4) Exit Measure Mode.
+            </div>
+          </div>
+        </div>
         <div id="spinner" class="spinner-overlay hidden">
           <div class="spinner"></div>
           <span id="spinner-text">Rendering with OpenSCAD WASM...</span>
-          <button id="btn-cancel-render" class="btn hidden" title="Cancel active render">Cancel</button>
+          <button id="btn-cancel-render" class="btn hidden" title="Cancel active render (Esc)">Cancel</button>
         </div>
         <div id="empty-state" class="empty-state hidden">
           <div class="empty-card">
