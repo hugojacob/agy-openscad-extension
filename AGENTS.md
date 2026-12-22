@@ -184,7 +184,7 @@ agy plugin install ./antigravity-plugin
 - Keep `.agents/` untracked and never commit scratch or `.agents/` files.
 
 ### Versioning & Tag Convention (IMPORTANT)
-- **Current baseline version**: `1.4.0`.
+- **Current baseline version**: `1.4.1`.
 - **Plain SemVer tags ONLY — NO `v` prefix**: Use `1.0.0`, `1.0.1`, `1.1.0`, `2.0.0`, etc. (Do **not** tag `v1.0.0`.)
 - Keep the version synchronized in **all 4 places** before releasing:
   1. `package.json` (`"version"`)

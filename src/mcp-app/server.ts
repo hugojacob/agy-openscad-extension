@@ -72,7 +72,7 @@ import {
 import type { BundledFontData, WasmOutputSpec } from './wasmWorkerTypes.ts';
 
 const VIEWER_RESOURCE_URI = 'ui://openscad/viewer.html';
-const SERVER_INFO = { name: 'openscad-preview', version: '1.4.0' };
+const SERVER_INFO = { name: 'openscad-preview', version: '1.4.1' };
 const MAX_INLINE_MESH_BYTES = 750 * 1024; // Stay well under Antigravity's 1 MiB trajectory step limit
 const VALID_DEFINE_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SERVER_DEFERRED_CACHE_MAX_ENTRIES = 64;

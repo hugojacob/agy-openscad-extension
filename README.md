@@ -27,7 +27,7 @@ A **Google Antigravity Plugin + MCP App** (`openscad-preview`) for rendering, in
   - **WebGL2 X-Ray Fresnel Mode (`X`) & Theme-Adaptive Edges (`E`)**: inspect internal cavities, pockets, and wall thicknesses in both Dark and Light Antigravity themes.
 - **Right-Side Design History Drawer, Vertical Slider & Live 3D Split Wipe Diff**:
   - Automatically tracks up to **50 design iterations per model** (persisted across restarts under `${PLUGIN_DATA}/iterations` with a 100 MiB FIFO cache and transparent WASM re-render on eviction), including failed/syntax-error renders and an optional Git `HEAD` baseline entry — accessible from the toolbar **`History (N)`** toggle on both `preview_openscad` and direct `.scad` file opens (`view_scad_file`).
-  - **Vertical Non-Overlapping Dual-Thumb Slider**: newest-first version cards show trigger (`LLM` / `Manual` / `Saved` / `Git`), relative timestamps, triangle deltas, and pin counts. Click any card or use **`↑` / `↓`** to inspect a single version, or switch to **Compare A → B** to drag strictly separated **`A`** (red, older) and **`B`** (green, newer) handles along the left rail. Instant `0 ms` 2-mesh overlay while dragging upgrades on release to an exact parallel **3-way Manifold CSG diff** (`unchanged` neutral slate, `added` green, `removed` ghost red — plus 2D SVG boolean diff).
+  - **Vertical Non-Overlapping Dual-Thumb Slider & Revision Descriptions**: newest-first version cards show trigger (`LLM` / `Manual` / `Saved` / `Git`), relative timestamps, concise ≤200-char change descriptions (explicit `changeDescription`, Git commit subject, or automatic parameter/code delta fallback), triangle deltas, and pin counts — with a full **Revision Notes** card right below the `A → B` Diff readout and a viewport Diff HUD summary. Click any card or use **`↑` / `↓`** to inspect a single version, or switch to **Compare A → B** to drag strictly separated **`A`** (red, older) and **`B`** (green, newer) handles along the left rail. Instant `0 ms` 2-mesh overlay while dragging upgrades on release to an exact parallel **3-way Manifold CSG diff** (`unchanged` neutral slate, `added` green, `removed` ghost red — plus 2D SVG boolean diff and exact triangle-set surface diff fallback).
   - **Live 3D & 2D Split Wipe Curtain (`gl.SCISSOR_TEST`)**: drag the vertical **`↔`** wipe curtain right across the live rotatable 3D viewport (or 2D SVG canvas) to compare **Before (`A`)** on the left against either **3-Way CSG Diff** or **Clean After (`B`)** on the right, or switch to full **3-Way CSG** view with toggleable **Unchanged / Added / Removed** layer chips.
   - **Semantic X-Ray Diff (`X`)**: combine X-Ray Fresnel with Split Wipe or 3-Way CSG Diff to inspect glowing green additions and glowing red removals (such as internal cavities or drilled bores) inside a faint neutral glass core.
   - **Smart Follow & 1-Click Restore**: automatically follows new LLM iterations (or slides active diffs forward, or notifies with a clickable `New vN →` pill when browsing older history), offers 1-click `Restore vK` (with disk-drift protection on workspace models and direct write-back on opened `.scad` files), and marks historical Customizer panels read-only until you return to latest.
@@ -47,9 +47,9 @@ A **Google Antigravity Plugin + MCP App** (`openscad-preview`) for rendering, in
 Download and extract the `openscad-preview-antigravity-plugin-<version>.tar.gz` archive from [GitHub Releases](https://github.com/hugojacob/agy-openscad-extension/releases), then install it with the Antigravity CLI:
 
 ```bash
-tar -xzf openscad-preview-antigravity-plugin-1.4.0.tar.gz
-agy plugin validate --strict ./openscad-preview-antigravity-plugin-1.4.0
-agy plugin install ./openscad-preview-antigravity-plugin-1.4.0
+tar -xzf openscad-preview-antigravity-plugin-1.4.1.tar.gz
+agy plugin validate --strict ./openscad-preview-antigravity-plugin-1.4.1
+agy plugin install ./openscad-preview-antigravity-plugin-1.4.1
 agy plugin list
 ```
 
