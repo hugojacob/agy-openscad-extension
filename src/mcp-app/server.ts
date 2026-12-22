@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -16,7 +17,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import {
@@ -1367,7 +1368,8 @@ async function evaluateScad(params: {
             ...(standaloneTimeline ? { standaloneTimeline } : {}),
           },
           displayName,
-          params.outputHtmlPath
+          params.outputHtmlPath,
+          absEntry ? dirname(absEntry) : undefined
         );
         structuredContent.previewHtmlPath = previewHtmlPath;
         summary += `\nStandalone interactive preview HTML: ${previewHtmlPath}`;
@@ -1417,25 +1419,226 @@ function escapeJsonForScriptTag(json: string): string {
     .replace(/\u2029/g, '\\u2029');
 }
 
-function writeStandalonePreviewHtml(
-  payload: Record<string, unknown>,
+const SERVER_STANDALONE_HTML_MARKERS = [
+  '__OPENSCAD_PRELOADED_PAYLOAD__',
+  'OpenSCAD 3D Preview',
+] as const;
+const SERVER_STANDALONE_HTML_MAX_OVERWRITE_BYTES = 12 * 1024 * 1024;
+
+function serverAssertNoSymlinkBelowRoot(candidatePath: string, matchedRealRoot: string): void {
+  let cur = resolve(candidatePath);
+  for (;;) {
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        const parent = dirname(cur);
+        if (parent === cur) {
+          return;
+        }
+        cur = parent;
+        continue;
+      }
+      throw err;
+    }
+
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to write standalone HTML preview through symlink: "${cur}"`);
+    }
+
+    // Stop once we reach the authorized root itself so OS-level symlinks above the
+    // root (such as /var -> /private/var on macOS) are not treated as user symlinks.
+    if (realpathSync(cur) === matchedRealRoot) {
+      return;
+    }
+
+    const parent = dirname(cur);
+    if (parent === cur) {
+      return;
+    }
+    cur = parent;
+  }
+}
+
+function serverResolveSafeStandaloneHtmlPath(
   displayName: string,
-  requestedPath?: string
-): string {
-  let targetPath: string;
-  if (requestedPath && requestedPath.trim()) {
-    targetPath = resolve(requestedPath.trim());
+  requestedPath?: string,
+  workspaceRoot?: string
+): { targetPath: string; matchedRealRoot: string } {
+  const previewTmpRaw = join(tmpdir(), 'openscad-preview');
+  try {
+    const tmpSt = lstatSync(previewTmpRaw);
+    if (tmpSt.isSymbolicLink()) {
+      throw new Error(
+        `Refusing to write standalone HTML preview: temporary preview directory is a symlink ("${previewTmpRaw}")`
+      );
+    }
+    if (!tmpSt.isDirectory()) {
+      throw new Error(
+        `Refusing to write standalone HTML preview: temporary preview path is not a directory ("${previewTmpRaw}")`
+      );
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT') {
+      mkdirSync(previewTmpRaw, { recursive: true });
+    } else {
+      throw err;
+    }
+  }
+  const realPreviewTmpRoot = realpathSync(previewTmpRaw);
+
+  const allowedRealRoots: string[] = [realPreviewTmpRoot];
+  let realWorkspaceRoot: string | undefined;
+  if (workspaceRoot && workspaceRoot.trim()) {
+    realWorkspaceRoot = realpathSync(resolve(workspaceRoot));
+    if (!allowedRealRoots.includes(realWorkspaceRoot)) {
+      allowedRealRoots.unshift(realWorkspaceRoot);
+    }
+  }
+
+  let candidateRaw: string;
+  if (requestedPath !== undefined) {
+    const trimmed = requestedPath.trim();
+    if (!trimmed) {
+      throw new Error('outputHtmlPath must be a non-empty path.');
+    }
+    if (trimmed.includes('\0')) {
+      throw new Error('outputHtmlPath must not contain null bytes.');
+    }
+    if (/[\\/]$/.test(trimmed)) {
+      throw new Error('outputHtmlPath must point to an .html or .htm file, not a directory.');
+    }
+    candidateRaw = isAbsolute(trimmed)
+      ? resolve(trimmed)
+      : resolve(realWorkspaceRoot ?? realPreviewTmpRoot, trimmed);
+    const ext = extname(candidateRaw).toLowerCase();
+    if (ext !== '.html' && ext !== '.htm') {
+      throw new Error(
+        `outputHtmlPath must use a .html or .htm extension (got "${ext || '(none)'}").`
+      );
+    }
   } else {
     const safeStem =
       basename(displayName)
         .replace(/\.scad$/i, '')
         .replace(/[^A-Za-z0-9._-]+/g, '_')
         .replace(/^\.+/, '') || 'model';
-    const previewDir = join(tmpdir(), 'openscad-preview');
-    targetPath = join(previewDir, `${safeStem}.preview.html`);
+    candidateRaw = join(realPreviewTmpRoot, `${safeStem}.preview.html`);
   }
 
+  // Walk upward to the deepest existing ancestor via lstatSync to reject target/ancestor
+  // symlinks and resolve the canonical destination before creating directories.
+  const missingSegments: string[] = [];
+  let deepestExisting = candidateRaw;
+  let deepestSt: ReturnType<typeof lstatSync>;
+  for (;;) {
+    try {
+      deepestSt = lstatSync(deepestExisting);
+      if (deepestSt.isSymbolicLink()) {
+        throw new Error(
+          `Refusing to write standalone HTML preview through symlink: "${deepestExisting}"`
+        );
+      }
+      break;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        const parent = dirname(deepestExisting);
+        if (parent === deepestExisting) {
+          throw new Error(`No existing ancestor directory for outputHtmlPath: "${candidateRaw}"`);
+        }
+        missingSegments.unshift(basename(deepestExisting));
+        deepestExisting = parent;
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  if (missingSegments.length > 0 && !deepestSt.isDirectory()) {
+    throw new Error(
+      `Parent path for standalone HTML preview is not a directory: "${deepestExisting}"`
+    );
+  }
+
+  const realDeepest = realpathSync(deepestExisting);
+  const canonicalTarget =
+    missingSegments.length > 0 ? join(realDeepest, ...missingSegments) : realDeepest;
+
+  let matchedRealRoot: string | undefined;
+  for (const root of allowedRealRoots) {
+    const rel = relative(root, canonicalTarget);
+    if (rel && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
+      matchedRealRoot = root;
+      break;
+    }
+  }
+  if (!matchedRealRoot) {
+    throw new Error(
+      realWorkspaceRoot
+        ? `Refusing to write standalone HTML preview outside the active workspace or temporary preview directory: "${requestedPath ?? candidateRaw}"`
+        : `Refusing to write standalone HTML preview outside the temporary preview directory (${realPreviewTmpRoot}): "${requestedPath ?? candidateRaw}"`
+    );
+  }
+
+  serverAssertNoSymlinkBelowRoot(candidateRaw, matchedRealRoot);
+  serverAssertNoSymlinkBelowRoot(canonicalTarget, matchedRealRoot);
+
+  // Refuse to overwrite existing files that are not OpenSCAD preview HTML outputs.
+  try {
+    const existingSt = lstatSync(canonicalTarget);
+    if (existingSt.isSymbolicLink()) {
+      throw new Error(
+        `Refusing to overwrite symlink with standalone HTML preview: "${canonicalTarget}"`
+      );
+    }
+    if (!existingSt.isFile()) {
+      throw new Error(
+        `Refusing to overwrite non-file path with standalone HTML preview: "${canonicalTarget}"`
+      );
+    }
+    if (existingSt.size > SERVER_STANDALONE_HTML_MAX_OVERWRITE_BYTES) {
+      throw new Error(
+        `Refusing to overwrite existing file without OpenSCAD preview marker: "${canonicalTarget}"`
+      );
+    }
+    const existingText = readFileSync(canonicalTarget, 'utf8');
+    const hasMarker = SERVER_STANDALONE_HTML_MARKERS.some((marker) =>
+      existingText.includes(marker)
+    );
+    if (!hasMarker) {
+      throw new Error(
+        `Refusing to overwrite existing file without OpenSCAD preview marker: "${canonicalTarget}"`
+      );
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'ENOENT') {
+      throw err;
+    }
+  }
+
+  return { targetPath: canonicalTarget, matchedRealRoot };
+}
+
+function writeStandalonePreviewHtml(
+  payload: Record<string, unknown>,
+  displayName: string,
+  requestedPath?: string,
+  workspaceRoot?: string
+): string {
+  const { targetPath, matchedRealRoot } = serverResolveSafeStandaloneHtmlPath(
+    displayName,
+    requestedPath,
+    workspaceRoot
+  );
+
   mkdirSync(dirname(targetPath), { recursive: true });
+  serverAssertNoSymlinkBelowRoot(targetPath, matchedRealRoot);
+
   const template = getViewerHtml();
   const safeJson = escapeJsonForScriptTag(JSON.stringify(payload));
   const preloadTag = `<script>window.__OPENSCAD_PRELOADED_PAYLOAD__ = ${safeJson};</script>`;
@@ -2204,7 +2407,8 @@ async function evaluateScadDiff(params: {
             ...(standaloneTimeline ? { standaloneTimeline } : {}),
           },
           `${displayName}.diff`,
-          params.outputHtmlPath
+          params.outputHtmlPath,
+          absEntry ? dirname(absEntry) : undefined
         );
         structuredContent.previewHtmlPath = previewHtmlPath;
         summary += `\nStandalone interactive diff preview HTML: ${previewHtmlPath}`;
@@ -2575,6 +2779,12 @@ const TOOLS = [
         },
       },
     },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     _meta: {
       ui: {
         resourceUri: VIEWER_RESOURCE_URI,
@@ -2657,6 +2867,12 @@ const TOOLS = [
         },
       },
     },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     _meta: {
       ui: {
         resourceUri: VIEWER_RESOURCE_URI,
@@ -2665,7 +2881,7 @@ const TOOLS = [
         entrypoints: [
           {
             type: 'aux_pane',
-            title: 'OpenSCAD Preview',
+            title: 'OpenSCAD 3D Diff',
           },
         ],
       },
@@ -2673,7 +2889,8 @@ const TOOLS = [
   },
   {
     name: 'view_scad_file',
-    description: 'Custom Antigravity file viewer for .scad files.',
+    description:
+      '[Internal MCP App viewer helper — agents should call preview_openscad] Custom Antigravity file viewer for .scad files.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2686,6 +2903,12 @@ const TOOLS = [
           required: ['name', 'resourceUri'],
         },
       },
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
     },
     _meta: {
       ui: {
@@ -2706,7 +2929,7 @@ const TOOLS = [
   {
     name: 'render_scad',
     description:
-      'App-only consolidated helper tool for rendering, cancelling renders, saving annotated PNG snapshots, and managing persisted per-model iteration timelines, diffs, pins, and restore operations from the MCP App viewer.',
+      '[Internal MCP App viewer helper — agents should call preview_openscad] App-only consolidated helper tool for rendering, cancelling renders, saving annotated PNG snapshots, and managing persisted per-model iteration timelines, diffs, pins, and restore operations from the MCP App viewer.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2816,6 +3039,12 @@ const TOOLS = [
           description: 'Optional per-diff character budget for get_iteration_diff_context.',
         },
       },
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
     },
     _meta: {
       ui: {
