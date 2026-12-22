@@ -34,7 +34,11 @@ import {
   rewriteSvgRootViewBox,
   type WasmRenderRequest,
 } from '../src/mcp-app/wasmEngine.ts';
-import { deduplicateMultiPassRawOutput } from '../src/mcp-app/wasmWorkerTypes.ts';
+import {
+  MIN_SUPPORTED_NODE_MAJOR,
+  deduplicateMultiPassRawOutput,
+  detectNodeRuntimeInfo,
+} from '../src/mcp-app/wasmWorkerTypes.ts';
 import { parseOffMesh } from '../src/shared/offParser.ts';
 
 const ROOT = resolve(import.meta.dirname, '..');
@@ -1175,4 +1179,43 @@ test('WasmWorkerPool and ensureValidProcessCwd recover automatically when proces
       rmSync(d, { recursive: true, force: true });
     }
   }
+});
+
+test('detectNodeRuntimeInfo distinguishes Antigravity bundled Electron Node, system Node, and unsupported majors', () => {
+  assert.equal(MIN_SUPPORTED_NODE_MAJOR, 22);
+
+  // Antigravity Desktop bundled Electron Node v24.22.0
+  const bundled = detectNodeRuntimeInfo({ node: '24.22.0', electron: '37.1.0' });
+  assert.equal(bundled.nodeVersion, '24.22.0');
+  assert.equal(bundled.nodeMajor, 24);
+  assert.equal(bundled.electronVersion, '37.1.0');
+  assert.equal(bundled.isBundledRuntime, true);
+  assert.equal(bundled.isSupported, true);
+  assert.equal(bundled.label, 'Node v24.22.0 (Antigravity bundled)');
+  assert.equal(bundled.warning, undefined);
+
+  // System Node v26.13.1
+  const system = detectNodeRuntimeInfo({ node: 'v26.13.1' });
+  assert.equal(system.nodeVersion, '26.13.1');
+  assert.equal(system.nodeMajor, 26);
+  assert.equal(system.electronVersion, undefined);
+  assert.equal(system.isBundledRuntime, false);
+  assert.equal(system.isSupported, true);
+  assert.equal(system.label, 'Node v26.13.1 (system)');
+  assert.equal(system.warning, undefined);
+
+  // Unsupported older Node major (<22)
+  const oldNode = detectNodeRuntimeInfo({ node: '20.18.0' });
+  assert.equal(oldNode.nodeMajor, 20);
+  assert.equal(oldNode.isSupported, false);
+  assert.ok(oldNode.warning?.includes('>=22.0.0'));
+  assert.ok(oldNode.warning?.includes('Node v20.18.0 (system)'));
+
+  // Missing / unparseable version
+  const unknown = detectNodeRuntimeInfo({});
+  assert.equal(unknown.nodeVersion, 'unknown');
+  assert.equal(unknown.nodeMajor, 0);
+  assert.equal(unknown.isSupported, false);
+  assert.equal(unknown.label, 'Node unknown (system)');
+  assert.ok(unknown.warning);
 });

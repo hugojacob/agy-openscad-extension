@@ -12,16 +12,21 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-test-package:
+  test-matrix:
+    name: build-test-package (Node ${{ matrix.node-version }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [24, 26]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Setup Node.js 26
+      - name: Setup Node.js ${{ matrix.node-version }}
         uses: actions/setup-node@v7
         with:
-          node-version: 26
+          node-version: ${{ matrix.node-version }}
 
       - name: Install dependencies
         run: npm install
@@ -46,8 +51,22 @@ jobs:
           fi
 
       - name: Upload Antigravity Plugin artifact
+        if: matrix.node-version == 24
         uses: actions/upload-artifact@v7
         with:
           name: openscad-preview-antigravity-plugin
           path: antigravity-plugin/
           retention-days: 30
+
+  build-test-package:
+    name: build-test-package
+    needs: [test-matrix]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify Node 24 & 26 matrix succeeded
+        run: |
+          if [ "${{ needs.test-matrix.result }}" != "success" ]; then
+            echo "Matrix job result: ${{ needs.test-matrix.result }}"
+            exit 1
+          fi

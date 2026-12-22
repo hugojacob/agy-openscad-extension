@@ -1,9 +1,9 @@
 {
   "mcpServers": {
     "openscad": {
-      "command": "/bin/sh",
+      "command": "node",
       "args": [
-        "${PLUGIN_ROOT}/scripts/run-mcp-server.sh"
+        "${PLUGIN_ROOT}/scripts/mcp-server.mjs"
       ]
     }
   }

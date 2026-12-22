@@ -156,7 +156,7 @@ async function buildBundles() {
       bundle: true,
       format: 'esm',
       platform: 'node',
-      target: 'node26',
+      target: 'node22',
       banner: { js: `#!/usr/bin/env node\n${JS_LICENSE_BANNER}` },
     });
     await esbuild.build({
@@ -165,7 +165,7 @@ async function buildBundles() {
       bundle: true,
       format: 'esm',
       platform: 'node',
-      target: 'node26',
+      target: 'node22',
       banner: { js: JS_LICENSE_BANNER },
     });
     const viewerResult = await esbuild.build({
