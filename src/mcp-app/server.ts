@@ -77,7 +77,7 @@ import {
 } from './wasmWorkerTypes.ts';
 
 const VIEWER_RESOURCE_URI = 'ui://openscad/viewer.html';
-const SERVER_INFO = { name: 'openscad-preview', version: '1.4.1' };
+const SERVER_INFO = { name: 'openscad-preview', version: '1.5.0' };
 const NODE_RUNTIME_INFO = detectNodeRuntimeInfo();
 const MAX_INLINE_MESH_BYTES = 750 * 1024; // Stay well under Antigravity's 1 MiB trajectory step limit
 const VALID_DEFINE_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
