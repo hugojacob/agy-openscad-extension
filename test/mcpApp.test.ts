@@ -68,10 +68,10 @@ test('antigravity-plugin manifest, mcp_config, logo, and skill conform to Antigr
   assert.ok(existsSync(join(PLUGIN_DIR, manifest.logo)));
 
   const mcpCfg = JSON.parse(readFileSync(join(PLUGIN_DIR, 'mcp_config.json'), 'utf8'));
-  assert.equal(mcpCfg.mcpServers.openscad.command, '/bin/sh');
+  assert.equal(mcpCfg.mcpServers.openscad.command, 'node');
   assert.ok(
     mcpCfg.mcpServers.openscad.args.some((a: string) =>
-      a.includes('${PLUGIN_ROOT}/scripts/run-mcp-server.sh')
+      a.includes('${PLUGIN_ROOT}/scripts/mcp-server.mjs')
     )
   );
 

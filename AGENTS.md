@@ -146,7 +146,9 @@ Implements MCP stdio JSON-RPC 2.0 with `io.modelcontextprotocol/ui` and `com.goo
     1. Always return clear, informative plain-text `content[0].text`.
     2. Consolidate future app-only viewer actions onto `render_scad({ action })` instead of proliferating new `visibility: ['app']` tools.
     3. When `!clientSupportsUi`, `preview_openscad` and `diff_openscad` automatically write a self-contained standalone HTML preview file (`window.__OPENSCAD_PRELOADED_PAYLOAD__`).
-- **Plugin Manifest Constraint**: Never declare required `variables` in `antigravity-plugin/mcp_config.json` (unconfigured variables cause Antigravity to install the plugin disabled).
+- **Plugin Manifest & Runtime Constraints**:
+  - Never declare required `variables` in `antigravity-plugin/mcp_config.json` (unconfigured variables cause Antigravity to install the plugin disabled).
+  - Keep `"command": "node"` with `"args": ["${PLUGIN_ROOT}/scripts/mcp-server.mjs"]` in `antigravity-plugin/mcp_config.json`: per Google Antigravity docs, Antigravity Desktop falls back to its bundled Node.js runtime **only** when `"command": "node"`, enabling zero-Node installs on macOS, Linux, and Windows. (`run-mcp-server.sh` remains built as an optional POSIX helper.)
 
 ---
 
