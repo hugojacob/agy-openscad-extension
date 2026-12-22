@@ -16,7 +16,10 @@ import {
   formatIterationCardDelta,
   formatIterationTriggerBadge,
   formatRelativeTimestamp,
+  generateFallbackIterationDescription,
   isDiffableIteration,
+  MAX_ITERATION_DESCRIPTION_CHARS,
+  normalizeIterationDescription,
   resolveNextTimelineSelection,
   selectStandaloneTimelineEntries,
   shouldDeduplicateConsecutiveIteration,
@@ -976,5 +979,141 @@ test('vertical Compare slider helpers strictly enforce A != B non-overlap, error
   assert.equal(formatIterationCardDelta(v1), '100 tris');
 });
 
+test('normalizeIterationDescription enforces strict <= 200 char limit, whitespace collapsing, and word-boundary ellipsis', () => {
+  assert.equal(MAX_ITERATION_DESCRIPTION_CHARS, 200);
 
+  assert.equal(normalizeIterationDescription(undefined), undefined);
+  assert.equal(normalizeIterationDescription(null), undefined);
+  assert.equal(normalizeIterationDescription(42), undefined);
+  assert.equal(normalizeIterationDescription('   \n\t  '), undefined);
 
+  assert.equal(
+    normalizeIterationDescription('  Raised   center\n\tboss by 4 mm  '),
+    'Raised center boss by 4 mm'
+  );
+
+  const exact200 = 'a'.repeat(200);
+  assert.equal(normalizeIterationDescription(exact200), exact200);
+  assert.equal(normalizeIterationDescription(exact200)?.length, 200);
+
+  // Word-boundary truncation keeps output strictly <= 200 chars and ends with ellipsis
+  const longWords = Array.from({ length: 35 }, (_, i) => `feature${i}`).join(' ');
+  assert.ok(longWords.length > 200);
+  const clampedWords = normalizeIterationDescription(longWords);
+  assert.ok(clampedWords);
+  assert.ok(clampedWords.length <= 200, `Expected <= 200 chars, got ${clampedWords.length}`);
+  assert.ok(clampedWords.endsWith('…'));
+  assert.ok(!clampedWords.endsWith(' …'));
+
+  // Unbroken single token > 200 chars hard-clamps to 200 chars with ellipsis
+  const unbroken = 'x'.repeat(260);
+  const clampedUnbroken = normalizeIterationDescription(unbroken);
+  assert.ok(clampedUnbroken);
+  assert.equal(clampedUnbroken.length, 200);
+  assert.ok(clampedUnbroken.endsWith('…'));
+});
+
+test('generateFallbackIterationDescription derives concise <= 200 char summaries for parameter, module, error, and initial edits', () => {
+  assert.equal(
+    generateFallbackIterationDescription({
+      trigger: 'git_head',
+      status: 'ok',
+      currentSourceCode: 'cube(10);',
+    }),
+    'Git HEAD baseline'
+  );
+
+  const errDesc = generateFallbackIterationDescription({
+    trigger: 'llm',
+    status: 'error',
+    currentSourceCode: 'cube(10',
+    errorSummary: `Parser error: ${'unexpected token '.repeat(25)}`,
+  });
+  assert.ok(errDesc.startsWith('Render error: Parser error:'));
+  assert.ok(errDesc.length <= 200);
+
+  assert.equal(
+    generateFallbackIterationDescription({
+      trigger: 'llm',
+      status: 'ok',
+      currentSourceCode: 'cube(10);',
+      isInitial: true,
+    }),
+    'Initial revision'
+  );
+
+  assert.equal(
+    generateFallbackIterationDescription({
+      trigger: 'manual',
+      status: 'ok',
+      currentSourceCode: 'cube(10);',
+      isInitial: true,
+    }),
+    'Initial manual render'
+  );
+
+  // Parameter change detection
+  const paramDesc = generateFallbackIterationDescription({
+    trigger: 'llm',
+    status: 'ok',
+    displayName: 'lamp.scad',
+    previousSourceCode: 'screw_spacer_height = 10;\nwall = 2;\ncube([20, 20, screw_spacer_height]);\n',
+    currentSourceCode: 'screw_spacer_height = 15;\nwall = 2;\ncube([20, 20, screw_spacer_height]);\n',
+    isInitial: false,
+  });
+  assert.equal(paramDesc, 'Updated screw_spacer_height (10 → 15)');
+  assert.ok(paramDesc.length <= 200);
+
+  // Added module + added parameter
+  const modDesc = generateFallbackIterationDescription({
+    trigger: 'llm',
+    status: 'ok',
+    displayName: 'bracket.scad',
+    previousSourceCode: 'size = 10;\ncube(size);\n',
+    currentSourceCode: 'size = 10;\nhole_d = 3.2;\nmodule mount_hole() { cylinder(h=12, d=hole_d); }\ncube(size);\n',
+    isInitial: false,
+  });
+  assert.ok(modDesc.includes('+hole_d=3.2'), modDesc);
+  assert.ok(modDesc.includes('Added module mount_hole'), modDesc);
+  assert.ok(modDesc.length <= 200);
+
+  // Pure geometry line edit (no top-level variable changes)
+  const geomDesc = generateFallbackIterationDescription({
+    trigger: 'llm',
+    status: 'ok',
+    displayName: 'boss.scad',
+    previousSourceCode: 'cube([20, 20, 5]);\n',
+    currentSourceCode: 'cube([20, 20, 5]);\ncylinder(h=12, r=4);\n',
+    isInitial: false,
+  });
+  assert.ok(geomDesc.includes('cylinder(h=12, r=4);'), geomDesc);
+  assert.ok(geomDesc.includes('(+1/-0 lines)'), geomDesc);
+  assert.ok(geomDesc.length <= 200);
+
+  // Customizer save with identical source & overrides
+  const custDesc = generateFallbackIterationDescription({
+    trigger: 'customizer_save',
+    status: 'ok',
+    displayName: 'box.scad',
+    previousSourceCode: 'w = 10;\ncube(w);\n',
+    currentSourceCode: 'w = 10;\ncube(w);\n',
+    overrides: { w: 25, lid: true },
+    isInitial: false,
+  });
+  assert.equal(custDesc, 'Customizer: w=25, lid=true');
+
+  // Many long parameter updates stay strictly <= 200 chars
+  const manyPrev = Array.from({ length: 10 }, (_, i) => `very_long_parameter_name_${i} = ${i};`).join('\n');
+  const manyCurr = Array.from(
+    { length: 10 },
+    (_, i) => `very_long_parameter_name_${i} = "${'value'.repeat(10)}_${i}";`
+  ).join('\n');
+  const manyDesc = generateFallbackIterationDescription({
+    trigger: 'llm',
+    status: 'ok',
+    previousSourceCode: manyPrev,
+    currentSourceCode: manyCurr,
+    isInitial: false,
+  });
+  assert.ok(manyDesc.length <= 200, `Expected <= 200 chars, got ${manyDesc.length}`);
+});

@@ -111,6 +111,8 @@ export interface ThreeWayDiffOptions {
   bypassCache?: boolean;
   maxTriangles?: number;
   maxOffBytes?: number;
+  parsedA?: ParsedMesh;
+  parsedB?: ParsedMesh;
 }
 
 export interface ThreeWayMeshDiffResult {
@@ -1445,8 +1447,12 @@ export async function computeThreeWayMeshDiff(
   let meshA: ParsedMesh;
   let meshB: ParsedMesh;
   try {
-    meshA = aOffText.trim().length === 0 ? createSyntheticEmptyParsedMesh() : parseOffMesh(aOffText);
-    meshB = bOffText.trim().length === 0 ? createSyntheticEmptyParsedMesh() : parseOffMesh(bOffText);
+    meshA =
+      options?.parsedA ??
+      (aOffText.trim().length === 0 ? createSyntheticEmptyParsedMesh() : parseOffMesh(aOffText));
+    meshB =
+      options?.parsedB ??
+      (bOffText.trim().length === 0 ? createSyntheticEmptyParsedMesh() : parseOffMesh(bOffText));
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
     return {

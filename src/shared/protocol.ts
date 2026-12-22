@@ -91,6 +91,8 @@ export interface IterationSummary {
   bounds?: BoundingBox;
   /** Concise first error line when status === 'error' */
   errorSummary?: string;
+  /** Brief description (max 200 chars) of what changed in this revision */
+  description?: string;
   /** True when the rendered OFF/SVG artifact is cached on disk (false if evicted and needs re-render) */
   hasCachedMesh: boolean;
 }
@@ -154,6 +156,10 @@ export interface ThreeWayDiffPayload {
   toIterationId?: string;
   fromLabel?: string;
   toLabel?: string;
+  /** Brief revision description (max 200 chars) for the Before (A) operand */
+  fromDescription?: string;
+  /** Brief revision description (max 200 chars) for the After (B) operand */
+  toDescription?: string;
   parameters?: CustomizerParameter[];
   overrides?: Record<string, number | boolean | string | number[]>;
   bounds?: BoundingBox;

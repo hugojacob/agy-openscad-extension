@@ -23,6 +23,7 @@ import {
   formatIterationTriggerBadge,
   formatRelativeTimestamp,
   isDiffableIteration,
+  normalizeIterationDescription,
   resolveNextTimelineSelection,
   STANDALONE_MAX_ITERATIONS,
   toDisplayDescendingIterations,
@@ -96,6 +97,7 @@ interface RenderPayload {
   computationMode?: DiffComputationMode;
   fallbackReason?: string;
   displayName?: string;
+  description?: string;
   sourceCode?: string;
   projectId?: string;
   modelKey?: string;
@@ -104,6 +106,8 @@ interface RenderPayload {
   toIterationId?: string;
   fromLabel?: string;
   toLabel?: string;
+  fromDescription?: string;
+  toDescription?: string;
   parameters?: CustomizerParameter[];
   overrides?: Record<string, number | boolean | string | number[]>;
   bounds?: BoundingBox;
@@ -249,6 +253,7 @@ const historyCompareReadout = document.getElementById('history-compare-readout')
 const historyReadoutFrom = document.getElementById('history-readout-from') as HTMLSpanElement | null;
 const historyReadoutTo = document.getElementById('history-readout-to') as HTMLSpanElement | null;
 const historySingleReadout = document.getElementById('history-single-readout') as HTMLDivElement | null;
+const historyDiffNotes = document.getElementById('history-diff-notes') as HTMLDivElement | null;
 const timelineRangeBadge = document.getElementById('timeline-range-badge') as HTMLSpanElement | null;
 const timelineFollowPill = document.getElementById('timeline-follow-pill') as HTMLButtonElement | null;
 const btnTimelineCompareToggle = document.getElementById(
@@ -273,8 +278,10 @@ const consoleDrawer = document.getElementById('console-drawer') as HTMLElement;
 const consoleBody = document.getElementById('console-body') as HTMLDivElement;
 const btnConsoleClear = document.getElementById('btn-console-clear') as HTMLButtonElement;
 const btnConsoleClose = document.getElementById('btn-console-close') as HTMLButtonElement;
+const hudInfo = document.getElementById('hud-info') as HTMLDivElement | null;
 const hudFile = document.getElementById('hud-file') as HTMLSpanElement;
 const hudStats = document.getElementById('hud-stats') as HTMLSpanElement;
+const hudChangeDesc = document.getElementById('hud-change-desc') as HTMLSpanElement | null;
 const hudMeasure = document.getElementById('hud-measure') as HTMLDivElement;
 const measureText = document.getElementById('measure-text') as HTMLSpanElement;
 const spinner = document.getElementById('spinner') as HTMLDivElement;
@@ -297,6 +304,9 @@ let activeDiffStats: ThreeWayDiffStats | DiffStats | null = null;
 let activeDiffRef = 'HEAD';
 let activeDiffFromLabel = 'HEAD';
 let activeDiffToLabel = 'Working';
+let activeDiffFromDescription: string | null = null;
+let activeDiffToDescription: string | null = null;
+let activeSingleDescription: string | null = null;
 let activeDiffRangeLabel: string | null = null;
 let activeDiffMode: DiffDisplayMode = 'overlay';
 let activeDiffComputationMode: DiffComputationMode = 'overlay';
@@ -1422,9 +1432,56 @@ function setHistoryDrawerOpen(open: boolean, userAction = false): void {
   }
 }
 
+function updateHudChangeDescription(): void {
+  if (!hudChangeDesc) return;
+  const isDiff = renderer3d.isDiffMode() || viewer2d.isDiffMode();
+  let text = '';
+  let tooltip = '';
+  let accent: 'none' | 'to' | 'from' = 'none';
+
+  if (isDiff) {
+    const toDesc = activeDiffToDescription?.trim() || '';
+    const fromDesc = activeDiffFromDescription?.trim() || '';
+    if (activeDiffMode === 'head') {
+      if (fromDesc) {
+        text = `${activeDiffFromLabel}: ${fromDesc}`;
+        accent = 'from';
+      } else if (toDesc) {
+        text = `${activeDiffToLabel}: ${toDesc}`;
+        accent = 'to';
+      }
+    } else if (toDesc) {
+      text = `${activeDiffToLabel}: ${toDesc}`;
+      accent = 'to';
+    } else if (fromDesc) {
+      text = `${activeDiffFromLabel}: ${fromDesc}`;
+      accent = 'from';
+    }
+    const lines: string[] = [];
+    if (toDesc) lines.push(`${activeDiffToLabel}: ${toDesc}`);
+    if (fromDesc) lines.push(`${activeDiffFromLabel}: ${fromDesc}`);
+    tooltip = lines.join('\n');
+  } else {
+    const activeIter = getActiveIterationSummary();
+    const singleDesc = (activeIter?.description ?? activeSingleDescription ?? '').trim();
+    if (singleDesc) {
+      text = singleDesc;
+      tooltip = singleDesc;
+    }
+  }
+
+  hudChangeDesc.textContent = text;
+  hudChangeDesc.title = tooltip;
+  hudChangeDesc.classList.toggle('hidden', !text);
+  hudChangeDesc.classList.toggle('hud-change-desc-to', accent === 'to');
+  hudChangeDesc.classList.toggle('hud-change-desc-from', accent === 'from');
+  viewportContainer.classList.toggle('has-hud-desc', Boolean(text));
+}
+
 function syncSplitWipeUi(): void {
   const isDiff = renderer3d.isDiffMode() || viewer2d.isDiffMode();
   viewportContainer.classList.toggle('diff-active', isDiff);
+  updateHudChangeDescription();
 
   if (diffModeBar) {
     diffModeBar.classList.toggle('hidden', !isDiff);
@@ -1453,6 +1510,11 @@ function syncSplitWipeUi(): void {
   if (splitLabelLeft) {
     splitLabelLeft.classList.toggle('hidden', !splitEligible);
     splitLabelLeft.textContent = `BEFORE (${activeDiffFromLabel})`;
+    if (splitEligible && hudInfo && hudInfo.offsetHeight > 0) {
+      splitLabelLeft.style.top = `${Math.max(58, hudInfo.offsetTop + hudInfo.offsetHeight + 8)}px`;
+    } else {
+      splitLabelLeft.style.top = '';
+    }
   }
   if (splitLabelRight) {
     splitLabelRight.classList.toggle('hidden', !splitEligible);
@@ -1677,6 +1739,67 @@ function getRestorableIteration(
   return candidate;
 }
 
+function renderHistoryDiffNotes(
+  toIter: IterationSummary | undefined,
+  fromIter: IterationSummary | undefined,
+  isDiffSel: boolean
+): void {
+  if (!historyDiffNotes) return;
+  historyDiffNotes.innerHTML = '';
+
+  const rows: Array<{ badge: string; badgeClass: string; text: string }> = [];
+  if (isDiffSel) {
+    const toDesc = (toIter?.description ?? activeDiffToDescription ?? '').trim();
+    const fromDesc = (fromIter?.description ?? activeDiffFromDescription ?? '').trim();
+    if (toDesc) {
+      rows.push({
+        badge: `B · ${toIter?.label ?? activeDiffToLabel}`,
+        badgeClass: 'history-note-badge-to',
+        text: toDesc,
+      });
+    }
+    if (fromDesc) {
+      rows.push({
+        badge: `A · ${fromIter?.label ?? activeDiffFromLabel}`,
+        badgeClass: 'history-note-badge-from',
+        text: fromDesc,
+      });
+    }
+  } else {
+    const singleDesc = (toIter?.description ?? '').trim();
+    if (singleDesc && toIter) {
+      rows.push({
+        badge: toIter.label,
+        badgeClass: 'history-note-badge-single',
+        text: singleDesc,
+      });
+    }
+  }
+
+  if (rows.length === 0) {
+    historyDiffNotes.classList.add('hidden');
+    return;
+  }
+
+  for (const row of rows) {
+    const rowEl = document.createElement('div');
+    rowEl.className = 'history-note-row';
+
+    const badgeEl = document.createElement('span');
+    badgeEl.className = `history-note-badge ${row.badgeClass}`;
+    badgeEl.textContent = row.badge;
+    rowEl.appendChild(badgeEl);
+
+    const textEl = document.createElement('span');
+    textEl.className = 'history-note-text';
+    textEl.textContent = row.text;
+    rowEl.appendChild(textEl);
+
+    historyDiffNotes.appendChild(rowEl);
+  }
+  historyDiffNotes.classList.remove('hidden');
+}
+
 function updateHistoryReadouts(
   desc: readonly IterationSummary[],
   toDescIdx: number,
@@ -1721,6 +1844,7 @@ function updateHistoryReadouts(
         ? 'Click a version or Compare A → B'
         : 'Render or iterate to build history';
   }
+  renderHistoryDiffNotes(toIter, fromIter, isDiffSel);
 }
 
 function renderTimelineBar(scrollToActive = false): void {
@@ -1756,6 +1880,10 @@ function renderTimelineBar(scrollToActive = false): void {
     }
     if (historyCompareReadout) historyCompareReadout.classList.add('hidden');
     if (historySingleReadout) historySingleReadout.classList.remove('hidden');
+    if (historyDiffNotes) {
+      historyDiffNotes.innerHTML = '';
+      historyDiffNotes.classList.add('hidden');
+    }
     if (timelineRangeBadge) timelineRangeBadge.textContent = '—';
     if (historyFooterHint) historyFooterHint.textContent = 'No versions tracked yet';
     timelineTicksEl.innerHTML = '';
@@ -1827,10 +1955,11 @@ function renderTimelineBar(scrollToActive = false): void {
     btn.dataset.status = iter.status;
     btn.dataset.trigger = iter.trigger;
     btn.dataset.descIdx = String(descIdx);
+    const descSuffix = iter.description ? `\n${iter.description}` : '';
     btn.title =
       iter.status === 'error'
-        ? `${iter.label} — Failed render: ${iter.errorSummary || 'Syntax/geometry error'} (click to inspect logs)`
-        : `${iter.label} (${formatIterationTriggerBadge(iter.trigger)})${iter.triangleCount !== undefined ? ` · ${iter.triangleCount.toLocaleString()} tris` : ''}`;
+        ? `${iter.label} — Failed render: ${iter.errorSummary || 'Syntax/geometry error'} (click to inspect logs)${descSuffix}`
+        : `${iter.label} (${formatIterationTriggerBadge(iter.trigger)})${iter.triangleCount !== undefined ? ` · ${iter.triangleCount.toLocaleString()} tris` : ''}${descSuffix}`;
 
     const topRow = document.createElement('div');
     topRow.className = 'timeline-tick-top';
@@ -1856,6 +1985,13 @@ function renderTimelineBar(scrollToActive = false): void {
       iter.trigger === 'git_head' ? 'Git' : formatRelativeTimestamp(iter.timestamp, nowMs);
     topRow.appendChild(timeEl);
     btn.appendChild(topRow);
+
+    if (iter.description) {
+      const descEl = document.createElement('div');
+      descEl.className = 'timeline-tick-desc';
+      descEl.textContent = iter.description;
+      btn.appendChild(descEl);
+    }
 
     const bottomRow = document.createElement('div');
     bottomRow.className = 'timeline-tick-bottom';
@@ -1956,8 +2092,10 @@ function previewInstantDragOverlay(fromId: string, toId: string): void {
         currentBounds = mesh.bounds;
         currentTriangleCount = mesh.triangleCount;
         activeIterationId = iter.id;
+        activeSingleDescription = iter.description ?? null;
         renderer3d.setMesh(mesh, true);
         hudFile.textContent = `${currentDisplayName} (${iter.label})`;
+        updateHudChangeDescription();
       } catch {
         // Ignore parse issues during drag scrub
       }
@@ -1975,6 +2113,8 @@ function previewInstantDragOverlay(fromId: string, toId: string): void {
   const rangeLabel = `${fromIter.label}→${toIter.label}`;
   activeDiffFromLabel = fromIter.label;
   activeDiffToLabel = toIter.label;
+  activeDiffFromDescription = fromIter.description ?? null;
+  activeDiffToDescription = toIter.description ?? null;
   if (fromCached.mode === '3d') {
     try {
       const headMesh = parseOffMesh(fromCached.dataText);
@@ -2021,10 +2161,10 @@ function previewInstantDragOverlay(fromId: string, toId: string): void {
         renderer3d.setDiffMeshes(currentMesh, headMesh, true, activeDiffMode);
       }
       renderer3d.setDiffLayerVisibility(diffLayerVisibility);
-      syncSplitWipeUi();
       hudStats.textContent = activeDiffSurfaceCounts
         ? formatSurfaceDiffHudStats(stats, activeDiffSurfaceCounts, activeDiffMode, rangeLabel)
         : formatThreeWayDiffHudStats(stats, activeDiffMode, rangeLabel);
+      syncSplitWipeUi();
     } catch {
       // Ignore parse issues during drag scrub
     }
@@ -2050,8 +2190,8 @@ function previewInstantDragOverlay(fromId: string, toId: string): void {
         fromCached.dataText,
         toCached.dataText
       );
-      syncSplitWipeUi();
       hudStats.textContent = `2D Diff ${rangeLabel} (Overlay preview)`;
+      syncSplitWipeUi();
     } catch {
       // Ignore parse issues during drag scrub
     }
@@ -2093,9 +2233,11 @@ async function loadIterationById(iterId: string, preserveCamera: boolean): Promi
     activeDiffRangeLabel = null;
     if (entry.status === 'error') {
       exitDiffMode(false);
+      activeSingleDescription = entry.description ?? null;
       renderConsoleLogs(entry.logs ?? [], entry.errorSummary || 'Render failed');
       hudFile.textContent = `${currentDisplayName} (${entry.label} · Error)`;
       hudStats.textContent = `Error (${entry.label})`;
+      updateHudChangeDescription();
       showEmptyState(`Failed Iteration (${entry.label})`, entry.errorSummary || 'OpenSCAD render failed.');
       rebuildPinMarkers();
       updateHistoricalCustomizerGuard();
@@ -2108,6 +2250,7 @@ async function loadIterationById(iterId: string, preserveCamera: boolean): Promi
           mode: entry.mode,
           format: entry.mode === '2d' ? 'svg' : 'off',
           displayName: entry.displayName || currentDisplayName,
+          description: entry.description,
           sourceCode: entry.sourceCode,
           dataText: entry.dataText,
           logs: entry.logs ?? [],
@@ -2222,6 +2365,9 @@ async function handleRestoreSelectedIteration(): Promise<void> {
   const iter = getRestorableIteration(timelineSelection);
   if (!iter) return;
   const iterId = iter.id;
+  const restoreDesc = normalizeIterationDescription(
+    iter.description ? `Restored ${iter.label}: ${iter.description}` : `Restored from ${iter.label}`
+  );
 
   // Direct .scad file open (view_scad_file): fetch historical source & write via host resource write
   if (!currentProjectId && currentFileUri && canWriteFile) {
@@ -2253,7 +2399,7 @@ async function handleRestoreSelectedIteration(): Promise<void> {
       renderConsoleLogs([
         { severity: 'info', message: `Restored ${currentDisplayName} to ${iter.label}.` },
       ]);
-      await requestServerRender(true, 'manual');
+      await requestServerRender(true, 'manual', restoreDesc);
     } catch (err) {
       if (gen !== renderGeneration) return;
       setSpinner(false);
@@ -2318,7 +2464,7 @@ async function handleRestoreSelectedIteration(): Promise<void> {
       renderConsoleLogs([
         { severity: 'info', message: sc.message || `Restored ${currentDisplayName} to ${iter.label}.` },
       ]);
-      await requestServerRender(true, 'manual');
+      await requestServerRender(true, 'manual', restoreDesc);
     } else if (sc?.message) {
       renderConsoleLogs([], sc.message);
     }
@@ -2344,6 +2490,7 @@ async function handleClearInlineTimeline(): Promise<void> {
     pendingNewIterationId = null;
     activeIterationId = null;
     activeDiffRangeLabel = null;
+    activeSingleDescription = null;
     viewerMeshCache.clear();
     clearAllPins(false);
     exitDiffMode(true);
@@ -2677,11 +2824,13 @@ function applyRenderResult(
 
   if (payload.empty) {
     pendingExternalPinTransition = false;
+    activeSingleDescription = null;
     exitDiffMode(false);
     clearAllPins(false);
     setPinModeEnabled(false);
     hudFile.textContent = 'OpenSCAD Preview';
     hudStats.textContent = 'No file selected';
+    updateHudChangeDescription();
     showEmptyState(
       'No OpenSCAD Model Selected',
       'Open a .scad file in the workspace or ask the agent to preview a .scad file or code snippet.'
@@ -2699,12 +2848,14 @@ function applyRenderResult(
     pendingExternalPinTransition = false;
     exitDiffMode(false);
     const activeIter = getActiveIterationSummary();
+    activeSingleDescription = payload.description ?? activeIter?.description ?? null;
     hudFile.textContent = activeIter
       ? `${currentDisplayName} (${activeIter.label} · Error)`
       : currentDisplayName;
     hudStats.textContent = payload.timedOut
       ? `Timed out (${Math.round(payload.durationMs ?? 0)} ms)`
       : `Error (${Math.round(payload.durationMs ?? 0)} ms)`;
+    updateHudChangeDescription();
     showEmptyState(
       payload.timedOut
         ? 'Render Timed Out'
@@ -2740,12 +2891,31 @@ function applyRenderResult(
     const toLabel = payload.toLabel || 'Working';
     const rangeLabel =
       payload.fromLabel && payload.toLabel ? `${payload.fromLabel}→${payload.toLabel}` : `${fromLabel}→${toLabel}`;
+    const fromIterSummary = payload.fromIterationId
+      ? timelineIterations.find((it) => it.id === payload.fromIterationId)
+      : undefined;
+    const toIterSummary = payload.toIterationId
+      ? timelineIterations.find((it) => it.id === payload.toIterationId)
+      : undefined;
     activeDiffRef = fromLabel;
     activeDiffFromLabel = fromLabel;
     activeDiffToLabel = toLabel;
+    activeDiffFromDescription = payload.fromDescription ?? fromIterSummary?.description ?? null;
+    activeDiffToDescription = payload.toDescription ?? toIterSummary?.description ?? null;
     activeDiffRangeLabel = rangeLabel;
     activeDiffComputationMode = payload.computationMode ?? 'overlay';
     activeDiffMode = 'overlay';
+
+    if (timelineIterations.length > 0) {
+      const desc = getDisplayDescendingIterations();
+      const { toDescIdx, fromDescIdx } = getSelectionDescIndices(timelineSelection, desc);
+      const isDiffSel = toDescIdx < fromDescIdx;
+      renderHistoryDiffNotes(
+        isDiffSel ? desc[toDescIdx] : toIterSummary,
+        isDiffSel ? desc[fromDescIdx] : fromIterSummary,
+        true
+      );
+    }
 
     if (payload.fromIterationId) {
       cacheViewerMesh(
@@ -2792,9 +2962,9 @@ function applyRenderResult(
         hudDiff.classList.remove('hidden');
         btnDiff.classList.add('active');
         applyDiffLayerVisibilityUi();
-        syncSplitWipeUi();
         const fallbackNote = payload.fallbackReason ? ` (Overlay: ${payload.fallbackReason})` : '';
         hudStats.textContent = `2D Diff ${rangeLabel}${fallbackNote} · ${Math.round(payload.durationMs ?? 0)} ms`;
+        syncSplitWipeUi();
         syncPinsAfterRender(wasExternal, '2d', timelineSync.switchedModel);
         updateHistoricalCustomizerGuard();
       } catch (err) {
@@ -2895,6 +3065,7 @@ function applyRenderResult(
 
   exitDiffMode(false);
   const activeIter = getActiveIterationSummary();
+  activeSingleDescription = payload.description ?? activeIter?.description ?? null;
   if (activeIter) {
     hudFile.textContent = `${currentDisplayName} (${activeIter.label})`;
     if (payload.dataText) {
@@ -2906,6 +3077,7 @@ function applyRenderResult(
       );
     }
   }
+  updateHudChangeDescription();
   const cachedSuffix = payload.cacheHit ? ' (cached)' : '';
   if (payload.mode === '2d' && payload.dataText) {
     currentMode = '2d';
@@ -2952,7 +3124,6 @@ function setDiffUiMode(mode: DiffDisplayMode): void {
     btn.classList.toggle('active', btn.dataset.diffMode === mode);
   });
   renderer3d.setDiffDisplayMode(mode);
-  syncSplitWipeUi();
   if (activeDiffStats) {
     if ('computationMode' in activeDiffStats) {
       if (activeDiffStats.computationMode !== 'csg3' && activeDiffSurfaceCounts) {
@@ -2973,11 +3144,14 @@ function setDiffUiMode(mode: DiffDisplayMode): void {
       hudStats.textContent = formatDiffHudStats(activeDiffStats, mode, activeDiffRef);
     }
   }
+  syncSplitWipeUi();
 }
 
 function exitDiffMode(restoreNormal = true): void {
   activeDiffStats = null;
   activeDiffRangeLabel = null;
+  activeDiffFromDescription = null;
+  activeDiffToDescription = null;
   activeDiffComputationMode = 'overlay';
   activeDiffSurfaceCounts = null;
   hudDiff.classList.add('hidden');
@@ -2989,6 +3163,10 @@ function exitDiffMode(restoreNormal = true): void {
     if (timelineSelection && timelineSelection.fromId !== timelineSelection.toId) {
       timelineSelection = { fromId: timelineSelection.toId, toId: timelineSelection.toId };
       renderTimelineBar(false);
+    } else if (timelineIterations.length > 0) {
+      const desc = getDisplayDescendingIterations();
+      const { toDescIdx, fromDescIdx } = getSelectionDescIndices(timelineSelection, desc);
+      renderHistoryDiffNotes(desc[toDescIdx], desc[fromDescIdx], false);
     }
     const activeIter = getActiveIterationSummary();
     hudFile.textContent = activeIter ? `${currentDisplayName} (${activeIter.label})` : currentDisplayName;
@@ -3130,7 +3308,8 @@ async function fetchDeferredMesh(
 
 function buildRenderArgs(
   exportFormat?: 'off' | 'stl' | '3mf' | 'svg',
-  recordTrigger?: 'manual' | 'customizer_save'
+  recordTrigger?: 'manual' | 'customizer_save',
+  changeDescription?: string
 ): Record<string, unknown> {
   const args: Record<string, unknown> = {
     displayName: currentDisplayName,
@@ -3147,12 +3326,17 @@ function buildRenderArgs(
   if (recordTrigger) {
     args.recordTrigger = recordTrigger;
   }
+  const normalizedDesc = normalizeIterationDescription(changeDescription);
+  if (normalizedDesc) {
+    args.changeDescription = normalizedDesc;
+  }
   return args;
 }
 
 async function requestServerRender(
   preserveCamera: boolean,
-  recordTrigger?: 'manual' | 'customizer_save'
+  recordTrigger?: 'manual' | 'customizer_save',
+  changeDescription?: string
 ): Promise<void> {
   if (!currentProjectId && !currentSourceCode) return;
   const gen = ++renderGeneration;
@@ -3163,7 +3347,7 @@ async function requestServerRender(
     const res = await rpcRequest('tools/call', {
       name: 'render_scad',
       arguments: {
-        ...buildRenderArgs(undefined, recordTrigger),
+        ...buildRenderArgs(undefined, recordTrigger, changeDescription),
         requestKey: reqKey,
         supersedeKey: getSupersedeKey('render'),
       },
@@ -3523,6 +3707,9 @@ async function loadAntigravityFile(name: string, resourceUri: string): Promise<v
   pendingNewIterationId = null;
   activeIterationId = null;
   activeDiffRangeLabel = null;
+  activeDiffFromDescription = null;
+  activeDiffToDescription = null;
+  activeSingleDescription = null;
   restoreDriftPendingIterId = null;
   historyLoadedViaFileOpen = false;
   historyDrawerUserToggled = false;
@@ -3531,6 +3718,7 @@ async function loadAntigravityFile(name: string, resourceUri: string): Promise<v
   renderTimelineBar(false);
   lastModelIdentity = resourceUri;
   hudFile.textContent = name;
+  updateHudChangeDescription();
   setSpinner(true, `Loading ${name}...`);
   try {
     const res = await rpcRequest('resources/read', { uri: resourceUri });
@@ -4110,9 +4298,16 @@ btnCustomizerSave.addEventListener('click', async () => {
     clearTimeout(customizerDebounce);
     customizerDebounce = undefined;
   }
-  if (!canWriteFile || !currentFileUri || Object.keys(customizerOverrides).length === 0) return;
+  const overrideEntries = Object.entries(customizerOverrides);
+  if (!canWriteFile || !currentFileUri || overrideEntries.length === 0) return;
   try {
     const updated = applyCustomizerValuesToSource(currentSourceCode, customizerOverrides);
+    const customizerDesc = normalizeIterationDescription(
+      `Customizer: ${overrideEntries
+        .slice(0, 4)
+        .map(([k, v]) => `${k}=${JSON.stringify(v)}`)
+        .join(', ')}${overrideEntries.length > 4 ? ` +${overrideEntries.length - 4} more` : ''}`
+    );
     await rpcRequest('com.google.antigravity/resources/write', {
       uri: currentFileUri,
       text: updated,
@@ -4120,7 +4315,7 @@ btnCustomizerSave.addEventListener('click', async () => {
     currentSourceCode = updated;
     customizerOverrides = {};
     customizerSchemaKey = '';
-    await requestServerRender(true, 'customizer_save');
+    await requestServerRender(true, 'customizer_save', customizerDesc);
   } catch (err) {
     renderConsoleLogs([], `Save failed: ${err instanceof Error ? err.message : String(err)}`);
   }

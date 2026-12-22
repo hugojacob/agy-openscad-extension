@@ -21,6 +21,8 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { gunzipSync, gzipSync } from 'node:zlib';
 import {
   computeCompactUnifiedDiff,
+  generateFallbackIterationDescription,
+  normalizeIterationDescription,
   selectStandaloneTimelineEntries,
   shouldDeduplicateConsecutiveIteration,
 } from '../shared/iterationHistory.ts';
@@ -96,6 +98,7 @@ export interface RecordIterationInput {
   triangleCount?: number;
   bounds?: BoundingBox;
   errorSummary?: string;
+  description?: string;
   dataText?: string;
   timestamp?: number;
 }
@@ -148,6 +151,7 @@ interface StoredIterationMeta {
   triangleCount?: number;
   bounds?: BoundingBox;
   errorSummary?: string;
+  description?: string;
   hasCachedMesh: boolean;
   meshFileName?: string;
   meshBytesDisk?: number;
@@ -178,6 +182,7 @@ interface StoredIterationBundle {
   parameters?: CustomizerParameter[];
   logs: LogEntry[];
   errorSummary?: string;
+  description?: string;
 }
 
 interface StoredPinsFile {
@@ -746,6 +751,7 @@ function iterStoreSanitizeMetaEntry(raw: unknown): StoredIterationMeta | null {
     typeof obj.errorSummary === 'string' && obj.errorSummary.trim().length > 0
       ? obj.errorSummary.trim().slice(0, 500)
       : undefined;
+  const description = normalizeIterationDescription(obj.description);
   const meshBytesDisk =
     typeof obj.meshBytesDisk === 'number' && Number.isFinite(obj.meshBytesDisk)
       ? Math.max(0, Math.floor(obj.meshBytesDisk))
@@ -771,6 +777,7 @@ function iterStoreSanitizeMetaEntry(raw: unknown): StoredIterationMeta | null {
     ...(triangleCount !== undefined ? { triangleCount } : {}),
     ...(bounds ? { bounds } : {}),
     ...(errorSummary ? { errorSummary } : {}),
+    ...(description ? { description } : {}),
     hasCachedMesh,
     ...(hasCachedMesh && meshFileName ? { meshFileName } : {}),
     meshBytesDisk: hasCachedMesh ? meshBytesDisk : 0,
@@ -967,7 +974,29 @@ export class IterationStore {
     if (meta.errorSummary) {
       summary.errorSummary = meta.errorSummary;
     }
+    if (meta.description) {
+      summary.description = meta.description;
+    }
     return summary;
+  }
+
+  private readBundleSourceCode(itemsDir: string, meta: StoredIterationMeta): string | undefined {
+    if (!meta.bundleFileName || !ITERATION_SAFE_FILENAME_RE.test(meta.bundleFileName)) {
+      return undefined;
+    }
+    const bundlePath = join(itemsDir, meta.bundleFileName);
+    if (!iterStoreIsRegularFile(this.realRoot, bundlePath)) {
+      return undefined;
+    }
+    try {
+      const parsed = JSON.parse(gunzipSync(readFileSync(bundlePath)).toString('utf8')) as Record<
+        string,
+        unknown
+      >;
+      return typeof parsed?.sourceCode === 'string' ? parsed.sourceCode : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   private buildSummaries(modelDir: string, manifest: StoredModelManifest): IterationSummary[] {
@@ -1015,6 +1044,7 @@ export class IterationStore {
       typeof input.errorSummary === 'string' && input.errorSummary.trim().length > 0
         ? input.errorSummary.trim().slice(0, 500)
         : undefined;
+    const explicitDescription = normalizeIterationDescription(input.description);
 
     const latest =
       manifest.iterations.length > 0
@@ -1035,11 +1065,18 @@ export class IterationStore {
       let evictedIterations = 0;
 
       // Skip disk writes on dedup unless an evicted 'ok' entry is being re-cached with fresh dataText
+      // or an explicit description was provided for a legacy entry that lacked one.
       const latestHasMeshOnDisk =
         latest.status === 'ok' &&
         latest.hasCachedMesh &&
         Boolean(latest.meshFileName) &&
         iterStoreIsRegularFile(this.realRoot, join(itemsDir, latest.meshFileName!));
+
+      let manifestDirty = false;
+      if (explicitDescription && !latest.description) {
+        latest.description = explicitDescription;
+        manifestDirty = true;
+      }
 
       if (latest.status === 'ok' && !latestHasMeshOnDisk && typeof input.dataText === 'string') {
         const format: 'off' | 'svg' = input.format === 'svg' || input.mode === '2d' ? 'svg' : 'off';
@@ -1058,6 +1095,10 @@ export class IterationStore {
         if (safeBounds) {
           latest.bounds = safeBounds;
         }
+        manifestDirty = true;
+      }
+
+      if (manifestDirty) {
         manifest.updatedAt = this.allocateTimestamp(input.timestamp);
         this.writeManifest(modelDir, manifest);
         const quota = this.enforceDiskQuota({
@@ -1090,9 +1131,34 @@ export class IterationStore {
     const mode: '3d' | '2d' = input.mode === '2d' ? '2d' : '3d';
     const format: 'off' | 'svg' = input.format === 'svg' || mode === '2d' ? 'svg' : 'off';
     const backend: RenderBackend = input.backend === 'cgal' ? 'cgal' : 'manifold';
+    const cleanTrigger = iterStoreSanitizeTrigger(input.trigger);
     const cleanOverrides = iterStoreSanitizeOverrides(input.overrides);
     const cleanLogs = iterStoreSanitizeLogs(input.logs);
     const cleanFiles = iterStoreSanitizeWorkspaceFiles(input.files);
+
+    let resolvedDescription = explicitDescription;
+    if (!resolvedDescription) {
+      let prevSourceCode: string | undefined;
+      for (let i = manifest.iterations.length - 1; i >= 0; i--) {
+        if (manifest.iterations[i].status === 'ok') {
+          prevSourceCode = this.readBundleSourceCode(itemsDir, manifest.iterations[i]);
+          if (prevSourceCode !== undefined) break;
+        }
+      }
+      if (prevSourceCode === undefined && latest) {
+        prevSourceCode = this.readBundleSourceCode(itemsDir, latest);
+      }
+      resolvedDescription = generateFallbackIterationDescription({
+        trigger: cleanTrigger,
+        status: input.status,
+        isInitial: manifest.iterations.length === 0,
+        previousSourceCode: prevSourceCode,
+        currentSourceCode: input.sourceCode ?? '',
+        overrides: cleanOverrides,
+        errorSummary: normalizedErrorSummary,
+        displayName: identity.displayName,
+      });
+    }
 
     const bundle: StoredIterationBundle = {
       schemaVersion: 1,
@@ -1105,6 +1171,7 @@ export class IterationStore {
       ...(Array.isArray(input.parameters) ? { parameters: input.parameters } : {}),
       logs: cleanLogs,
       ...(normalizedErrorSummary ? { errorSummary: normalizedErrorSummary } : {}),
+      ...(resolvedDescription ? { description: resolvedDescription } : {}),
     };
 
     const bundleFileName = `${id}.bundle.json.gz`;
@@ -1134,7 +1201,7 @@ export class IterationStore {
       index,
       label,
       timestamp,
-      trigger: iterStoreSanitizeTrigger(input.trigger),
+      trigger: cleanTrigger,
       status: input.status,
       mode,
       format,
@@ -1145,6 +1212,7 @@ export class IterationStore {
       ...(triangleCount !== undefined ? { triangleCount } : {}),
       ...(safeBounds ? { bounds: safeBounds } : {}),
       ...(normalizedErrorSummary ? { errorSummary: normalizedErrorSummary } : {}),
+      ...(resolvedDescription ? { description: resolvedDescription } : {}),
       hasCachedMesh,
       ...(meshFileName ? { meshFileName } : {}),
       meshBytesDisk,
