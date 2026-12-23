@@ -205,7 +205,7 @@ agy plugin install ./antigravity-plugin
 - **Asset Hosting (`docs-assets` orphan branch)**: Store PR screenshots and issue mockup PNGs on the dedicated orphan branch `docs-assets` (under `prs/pr-<N>/` and `issues/issue-<N>/`) via a temporary `git worktree` and reference them using immutable commit-SHA `https://raw.githubusercontent.com/hugojacob/agy-openscad-extension/<SHA>/...` URLs so binary assets never bloat `master` or pollute PR code diffs.
 
 ### Versioning & Tag Convention (IMPORTANT)
-- **Current baseline version**: `1.6.0`.
+- **Current baseline version**: `1.7.0`.
 - **Plain SemVer tags ONLY — NO `v` prefix**: Use `1.0.0`, `1.0.1`, `1.1.0`, `2.0.0`, etc. (Do **not** tag `v1.0.0`.)
 - Keep the version synchronized in **all 4 places** before releasing:
   1. `package.json` (`"version"`)
