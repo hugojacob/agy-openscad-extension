@@ -1543,14 +1543,15 @@ function canKeepMeasurement(state: MeasurementState): boolean {
 
 function keepActiveMeasurement(): void {
   const id = nextKeptMeasurementId(keptMeasurements);
-  if (!id || !canKeepMeasurement(currentMeasurement) || !currentMeasurement.p1) {
+  const p1 = currentMeasurement.p1;
+  if (!id || !canKeepMeasurement(currentMeasurement) || !p1) {
     showActionToast(`Saved limit (${MAX_KEPT_MEASUREMENTS}/${MAX_KEPT_MEASUREMENTS}) reached`);
     return;
   }
   const s = currentMeasurement;
   const mode: MeasureSubMode = s.mode ?? '2pt';
   let label = '';
-  let anchor: [number, number, number] = [s.p1[0], s.p1[1], s.p1[2]];
+  let anchor: [number, number, number] = [p1[0], p1[1], p1[2]];
   if (mode === 'angle' && s.apex && s.p2 && typeof s.angleDeg === 'number') {
     label = `∠${s.angleDeg.toFixed(1)}°`;
     anchor = [s.apex[0], s.apex[1], s.apex[2]];
@@ -1565,9 +1566,9 @@ function keepActiveMeasurement(): void {
     const val = getDisplayedMeasurementValueMm(s) ?? s.distance;
     label = formatMeasureLength(val, measureUnit);
     anchor = [
-      (s.p1[0] + s.p2[0]) * 0.5,
-      (s.p1[1] + s.p2[1]) * 0.5,
-      (s.p1[2] + s.p2[2]) * 0.5,
+      (p1[0] + s.p2[0]) * 0.5,
+      (p1[1] + s.p2[1]) * 0.5,
+      (p1[2] + s.p2[2]) * 0.5,
     ];
   } else if (s.circle1) {
     label = `Ø${formatMeasureLength(s.circle1.diameter, measureUnit)}`;
@@ -1576,7 +1577,7 @@ function keepActiveMeasurement(): void {
   keptMeasurements.push({
     id,
     mode,
-    p1: s.p1,
+    p1,
     p2: s.p2,
     apex: s.apex ?? null,
     distance: s.distance,

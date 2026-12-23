@@ -1402,6 +1402,12 @@ export class Renderer3D {
     this.render();
   }
 
+  public setKeptMeasurements(items: KeptMeasurement[]): void {
+    this.keptMeasurements = items.filter((item) => !item.is2d);
+    this.rebuildKeptMeasurementBuffers();
+    this.render();
+  }
+
   public getViewProjectionMatrix(): Float32Array {
     return mat4Multiply(
       this.camera.getProjectionMatrix(this.getAspect()),
@@ -2551,6 +2557,41 @@ export class Renderer3D {
 
     if (linePos.length >= 6) {
       this.measureLineRes = this.createColoredLineVao(
+        new Float32Array(linePos),
+        new Float32Array(lineCol)
+      );
+    }
+  }
+
+  private rebuildKeptMeasurementBuffers(): void {
+    this.keptMeasureLineRes = this.deleteVaoResource(this.keptMeasureLineRes);
+    if (this.keptMeasurements.length === 0) return;
+
+    const linePos: number[] = [];
+    const lineCol: number[] = [];
+    const light = this.isLightTheme;
+    const colDist: [number, number, number, number] = light
+      ? [0.02, 0.52, 0.78, 0.9]
+      : [0.22, 0.74, 0.97, 0.9];
+    const colWall: [number, number, number, number] = light
+      ? [0.78, 0.12, 0.45, 0.9]
+      : [1.0, 0.35, 0.75, 0.9];
+    const colAngle: [number, number, number, number] = light
+      ? [0.72, 0.44, 0.02, 0.9]
+      : [0.98, 0.75, 0.14, 0.9];
+
+    for (const km of this.keptMeasurements) {
+      if (km.mode === 'angle' && km.apex && km.p2) {
+        this.pushLineSeg(linePos, lineCol, km.p1, km.apex, colAngle);
+        this.pushLineSeg(linePos, lineCol, km.apex, km.p2, colAngle);
+      } else if (km.p2) {
+        const col = km.mode === 'wall' ? colWall : colDist;
+        this.pushLineSeg(linePos, lineCol, km.p1, km.p2, col);
+      }
+    }
+
+    if (linePos.length >= 6) {
+      this.keptMeasureLineRes = this.createColoredLineVao(
         new Float32Array(linePos),
         new Float32Array(lineCol)
       );
