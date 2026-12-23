@@ -54,9 +54,14 @@ describe('CAD Viewport Keyboard Shortcut Resolver', () => {
     assert.equal(resolveViewportShortcut({ key: '.', code: 'NumpadDecimal' }, '3d'), null);
   });
 
-  it('filters 3D-only shortcuts in 2D SVG mode while keeping F, R, ?, and Esc active', () => {
+  it('filters 3D-only shortcuts in 2D SVG mode while keeping F, R, M, Tab-on-canvas, ?, and Esc active', () => {
     assert.deepEqual(resolveViewportShortcut({ key: 'f', code: 'KeyF' }, '2d'), { type: 'fit' });
     assert.deepEqual(resolveViewportShortcut({ key: 'r', code: 'KeyR' }, '2d'), { type: 'fit' });
+    assert.deepEqual(resolveViewportShortcut({ key: 'm', code: 'KeyM' }, '2d'), { type: 'toggleMeasure' });
+    assert.deepEqual(
+      resolveViewportShortcut({ key: 'Tab', code: 'Tab' }, '2d', { measureActive: true, isCanvasFocused: true }),
+      { type: 'cycleMeasureAxis', reverse: false }
+    );
     assert.deepEqual(resolveViewportShortcut({ key: '?', code: 'Slash', shiftKey: true }, '2d'), { type: 'toggleHelp' });
     assert.deepEqual(resolveViewportShortcut({ key: 'Escape', code: 'Escape' }, '2d'), { type: 'escape' });
 
@@ -69,7 +74,6 @@ describe('CAD Viewport Keyboard Shortcut Resolver', () => {
       { key: 'a', code: 'KeyA' },
       { key: 'e', code: 'KeyE' },
       { key: 'x', code: 'KeyX' },
-      { key: 'm', code: 'KeyM' },
       { key: 's', code: 'KeyS' },
     ]) {
       assert.equal(
@@ -111,7 +115,10 @@ describe('CAD Viewport Keyboard Shortcut Resolver', () => {
     const supports2dTypes = new Set(
       VIEWPORT_SHORTCUT_CATALOG.filter((item) => item.supports2d).map((item) => item.action.type)
     );
-    assert.deepEqual(supports2dTypes, new Set(['fit', 'toggleHelp', 'escape']));
+    assert.deepEqual(
+      supports2dTypes,
+      new Set(['fit', 'toggleMeasure', 'cycleMeasureAxis', 'toggleHelp', 'escape'])
+    );
   });
 
   it('activates contextual W and canvas-focused Tab/Shift+Tab only when Measure mode is active without trapping non-canvas focus', () => {

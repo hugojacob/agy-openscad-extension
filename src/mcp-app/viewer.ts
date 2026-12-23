@@ -60,6 +60,7 @@ import {
   summarizePinCountsByIteration,
   type HistoricalCodeDiffEntry,
   type SpatialPin,
+  type VisibleMeasurementCallout,
   type VisiblePinCallout,
 } from '../shared/spatialPins.ts';
 import { resolveHostThemeCssVars } from '../shared/viewerTheme.ts';
@@ -81,8 +82,12 @@ import {
 } from '../shared/viewCube.ts';
 import {
   cycleAxisLock,
+  cycleMeasureSubMode,
   formatMeasureLength,
+  MAX_KEPT_MEASUREMENTS,
+  nextKeptMeasurementId,
   type CircleSpacingMode,
+  type KeptMeasurement,
   type MeasureAxisLock,
   type MeasureSubMode,
   type MeasureUnit,
@@ -420,19 +425,28 @@ let measureUnit: MeasureUnit = (() => {
   }
 })();
 let circleSpacingMode: CircleSpacingMode = 'center';
+let keptMeasurements: KeptMeasurement[] = [];
+let savedListExpanded = false;
 const measureOverlay = document.getElementById('measure-overlay') as HTMLDivElement | null;
+const measureKeptOverlay = document.getElementById('measure-kept-overlay') as HTMLDivElement | null;
 const measureReticleSvg = document.getElementById('measure-reticle-svg') as SVGSVGElement | null;
 const measureHoverPill = document.getElementById('measure-hover-pill') as HTMLDivElement | null;
 const btnMeasMode2pt = document.getElementById('btn-meas-mode-2pt') as HTMLButtonElement | null;
 const btnMeasModeWall = document.getElementById('btn-meas-mode-wall') as HTMLButtonElement | null;
+const btnMeasModeAngle = document.getElementById('btn-meas-mode-angle') as HTMLButtonElement | null;
 const btnMeasSnap = document.getElementById('btn-meas-snap') as HTMLButtonElement | null;
 const btnMeasUnit = document.getElementById('btn-meas-unit') as HTMLButtonElement | null;
 const btnMeasCopy = document.getElementById('btn-meas-copy') as HTMLButtonElement | null;
+const btnMeasKeep = document.getElementById('btn-meas-keep') as HTMLButtonElement | null;
 const measAxisRow = document.getElementById('meas-axis-row') as HTMLDivElement | null;
 const measAxisBar = document.getElementById('meas-axis-bar') as HTMLDivElement | null;
 const btnMeasDelta = document.getElementById('btn-meas-delta') as HTMLButtonElement | null;
 const measureDetails = document.getElementById('measure-details') as HTMLDivElement | null;
 const measCircleSpacing = document.getElementById('meas-circle-spacing') as HTMLDivElement | null;
+const measSavedWrap = document.getElementById('meas-saved-wrap') as HTMLDivElement | null;
+const measSavedToggle = document.getElementById('meas-saved-toggle') as HTMLButtonElement | null;
+const btnMeasSavedClear = document.getElementById('btn-meas-saved-clear') as HTMLButtonElement | null;
+const measSavedList = document.getElementById('meas-saved-list') as HTMLDivElement | null;
 let pinMode = false;
 let spatialPins: SpatialPin[] = [];
 let selectedPinUid: string | null = null;
@@ -471,6 +485,8 @@ const viewer2d = new Viewer2D(viewer2dEl);
 renderer3d.setOnSurfacePick(handleSurfacePick);
 renderer3d.setOnCameraChange(handleCameraChanged);
 renderer3d.setOnMeasureHover(handleMeasureHover);
+viewer2d.setOnMeasureChange(handleMeasurementUpdate);
+viewer2d.setOnMeasureHover(handleMeasureHover);
 
 function updatePinCardSendButton(): void {
   const hideDispatch = isStandaloneMode || isGlobalHostView;
@@ -1197,7 +1213,7 @@ function formatSnapBadge(kind: string | null | undefined): string {
 
 function renderMeasureReticleSvg(hover: MeasureHoverState | null): void {
   if (!measureOverlay || !measureReticleSvg || !measureHoverPill) return;
-  if (!hover || !measureMode || currentMode !== '3d') {
+  if (!hover || !measureMode) {
     measureOverlay.classList.add('hidden');
     measureReticleSvg.textContent = '';
     measureHoverPill.classList.add('hidden');
@@ -1357,6 +1373,8 @@ function buildSpatialMeasurementVector(state: MeasurementState) {
     p2: state.p2,
     distance: state.distance,
     mode: state.mode,
+    apex: state.apex ?? null,
+    angleDeg: state.angleDeg ?? null,
     snap1: state.snap1 ?? undefined,
     snap2: state.snap2 ?? undefined,
     axisLock: state.axisLock,
@@ -1424,16 +1442,176 @@ function copyMeasurementText(text: string): void {
   }
 }
 
+function renderKeptMeasurementPills(): void {
+  if (!measureKeptOverlay) return;
+  measureKeptOverlay.textContent = '';
+  if (currentMode !== '3d' || keptMeasurements.length === 0) return;
+
+  const { width, height } = renderer3d.getViewportCssSize();
+  if (width <= 0 || height <= 0) return;
+  const vp = renderer3d.getViewProjectionMatrix();
+
+  for (const km of keptMeasurements) {
+    if (km.is2d) continue;
+    const proj = projectWorldToScreen(km.anchor, vp, width, height);
+    if (!proj || !proj.inView) continue;
+    const pill = document.createElement('div');
+    pill.className = 'meas-kept-pill';
+    pill.textContent = `${km.id}: ${km.label}`;
+    pill.style.left = `${Math.max(36, Math.min(width - 36, proj.x)).toFixed(1)}px`;
+    pill.style.top = `${Math.max(16, Math.min(height - 16, proj.y)).toFixed(1)}px`;
+    measureKeptOverlay.appendChild(pill);
+  }
+}
+
+function collectVisibleMeasurementCallouts(): VisibleMeasurementCallout[] {
+  if (currentMode !== '3d' || keptMeasurements.length === 0) return [];
+  const { width, height } = renderer3d.getViewportCssSize();
+  if (width <= 0 || height <= 0) return [];
+  const vp = renderer3d.getViewProjectionMatrix();
+  const out: VisibleMeasurementCallout[] = [];
+  for (const km of keptMeasurements) {
+    if (km.is2d) continue;
+    const proj = projectWorldToScreen(km.anchor, vp, width, height);
+    if (!proj || !proj.inView) continue;
+    out.push({
+      id: km.id,
+      label: km.label,
+      normX: proj.x / width,
+      normY: proj.y / height,
+    });
+  }
+  return out;
+}
+
+function renderSavedMeasurementsList(): void {
+  if (!measSavedWrap || !measSavedToggle || !measSavedList) return;
+  const count = keptMeasurements.length;
+  measSavedWrap.classList.toggle('hidden', count === 0);
+  measSavedToggle.textContent = `Saved (${count}) ${savedListExpanded ? '▴' : '▾'}`;
+  measSavedToggle.setAttribute('aria-expanded', String(savedListExpanded));
+  measSavedList.classList.toggle('hidden', !savedListExpanded || count === 0);
+  measSavedList.textContent = '';
+
+  for (const km of keptMeasurements) {
+    const row = document.createElement('div');
+    row.className = 'meas-saved-row';
+    const left = document.createElement('span');
+    const idSpan = document.createElement('span');
+    idSpan.className = 'meas-saved-id';
+    idSpan.textContent = `${km.id} `;
+    left.append(idSpan, document.createTextNode(km.label));
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'meas-saved-del';
+    del.title = `Delete ${km.id}`;
+    del.textContent = '×';
+    del.addEventListener('click', () => {
+      keptMeasurements = keptMeasurements.filter((x) => x.id !== km.id);
+      syncKeptMeasurementsToRenderers();
+    });
+    row.append(left, del);
+    measSavedList.appendChild(row);
+  }
+  updateOverlayStackOffsets();
+}
+
+function syncKeptMeasurementsToRenderers(): void {
+  renderer3d.setKeptMeasurements(keptMeasurements);
+  viewer2d.setKeptMeasurements(keptMeasurements);
+  renderKeptMeasurementPills();
+  renderSavedMeasurementsList();
+  handleMeasurementUpdate(currentMeasurement);
+}
+
+function clearAllKeptMeasurements(): void {
+  if (keptMeasurements.length === 0) return;
+  keptMeasurements = [];
+  savedListExpanded = false;
+  renderer3d.setKeptMeasurements([]);
+  viewer2d.setKeptMeasurements([]);
+  renderKeptMeasurementPills();
+  renderSavedMeasurementsList();
+}
+
+function canKeepMeasurement(state: MeasurementState): boolean {
+  if (keptMeasurements.length >= MAX_KEPT_MEASUREMENTS) return false;
+  if (state.mode === 'angle') return Boolean(state.p1 && state.apex && state.p2 && typeof state.angleDeg === 'number');
+  if (state.mode === 'wall') return Boolean(state.wallResult);
+  return Boolean((state.p1 && state.p2 && state.distance !== null) || (state.p1 && state.circle1));
+}
+
+function keepActiveMeasurement(): void {
+  const id = nextKeptMeasurementId(keptMeasurements);
+  if (!id || !canKeepMeasurement(currentMeasurement) || !currentMeasurement.p1) {
+    showActionToast(`Saved limit (${MAX_KEPT_MEASUREMENTS}/${MAX_KEPT_MEASUREMENTS}) reached`);
+    return;
+  }
+  const s = currentMeasurement;
+  const mode: MeasureSubMode = s.mode ?? '2pt';
+  let label = '';
+  let anchor: [number, number, number] = [s.p1[0], s.p1[1], s.p1[2]];
+  if (mode === 'angle' && s.apex && s.p2 && typeof s.angleDeg === 'number') {
+    label = `∠${s.angleDeg.toFixed(1)}°`;
+    anchor = [s.apex[0], s.apex[1], s.apex[2]];
+  } else if (mode === 'wall' && s.wallResult) {
+    label = `Wall ${formatMeasureLength(s.wallResult.thickness, measureUnit)}`;
+    anchor = [
+      (s.wallResult.entryPoint[0] + s.wallResult.exitPoint[0]) * 0.5,
+      (s.wallResult.entryPoint[1] + s.wallResult.exitPoint[1]) * 0.5,
+      (s.wallResult.entryPoint[2] + s.wallResult.exitPoint[2]) * 0.5,
+    ];
+  } else if (s.p2 && s.distance !== null) {
+    const val = getDisplayedMeasurementValueMm(s) ?? s.distance;
+    label = formatMeasureLength(val, measureUnit);
+    anchor = [
+      (s.p1[0] + s.p2[0]) * 0.5,
+      (s.p1[1] + s.p2[1]) * 0.5,
+      (s.p1[2] + s.p2[2]) * 0.5,
+    ];
+  } else if (s.circle1) {
+    label = `Ø${formatMeasureLength(s.circle1.diameter, measureUnit)}`;
+  }
+
+  keptMeasurements.push({
+    id,
+    mode,
+    p1: s.p1,
+    p2: s.p2,
+    apex: s.apex ?? null,
+    distance: s.distance,
+    angleDeg: s.angleDeg ?? null,
+    circleDiameter: s.circle1?.diameter ?? null,
+    label,
+    anchor,
+    is2d: currentMode === '2d',
+  });
+  syncKeptMeasurementsToRenderers();
+  showActionToast(`Saved ${id}: ${label}`);
+}
+
 function handleMeasurementUpdate(state: MeasurementState): void {
   currentMeasurement = state;
-  const subMode: MeasureSubMode = state.mode ?? renderer3d.getMeasureSubMode();
-  const axisLock: MeasureAxisLock = state.axisLock ?? renderer3d.getMeasureAxisLock();
-  const snapOn = state.snapEnabled ?? renderer3d.getMeasureSnapEnabled();
+  const is2d = currentMode === '2d';
+  const subMode: MeasureSubMode = is2d ? '2pt' : (state.mode ?? renderer3d.getMeasureSubMode());
+  const axisLock: MeasureAxisLock = is2d
+    ? viewer2d.getMeasureAxisLock()
+    : (state.axisLock ?? renderer3d.getMeasureAxisLock());
+  const snapOn = is2d
+    ? viewer2d.getMeasureSnapEnabled()
+    : (state.snapEnabled ?? renderer3d.getMeasureSnapEnabled());
 
   if (btnMeasMode2pt) btnMeasMode2pt.classList.toggle('active', subMode === '2pt');
-  if (btnMeasModeWall) btnMeasModeWall.classList.toggle('active', subMode === 'wall');
+  if (btnMeasModeWall) {
+    btnMeasModeWall.classList.toggle('hidden', is2d);
+    btnMeasModeWall.classList.toggle('active', !is2d && subMode === 'wall');
+  }
+  if (btnMeasModeAngle) {
+    btnMeasModeAngle.classList.toggle('hidden', is2d);
+    btnMeasModeAngle.classList.toggle('active', !is2d && subMode === 'angle');
+  }
   if (btnMeasSnap) {
-    const effectiveSnap = subMode === '2pt' && snapOn;
+    const effectiveSnap = subMode !== 'wall' && snapOn;
     btnMeasSnap.disabled = subMode === 'wall';
     btnMeasSnap.classList.toggle('active', effectiveSnap);
     btnMeasSnap.setAttribute('aria-pressed', String(effectiveSnap));
@@ -1443,25 +1621,29 @@ function handleMeasurementUpdate(state: MeasurementState): void {
     btnMeasUnit.textContent = measureUnit;
   }
   if (measAxisRow) {
-    measAxisRow.classList.toggle('hidden', subMode === 'wall');
+    measAxisRow.classList.toggle('hidden', subMode !== '2pt');
   }
   if (measAxisBar) {
     measAxisBar.querySelectorAll<HTMLButtonElement>('[data-axis]').forEach((btn) => {
+      if (btn.dataset.axis === 'z') {
+        btn.classList.toggle('hidden', is2d);
+      }
       btn.classList.toggle('active', btn.dataset.axis === axisLock);
     });
   }
   if (btnMeasDelta) {
+    btnMeasDelta.classList.toggle('hidden', is2d);
     const showDelta = renderer3d.getShowDeltaGuides();
     btnMeasDelta.classList.toggle('active', showDelta);
     btnMeasDelta.setAttribute('aria-pressed', String(showDelta));
   }
 
-  if (!measureMode && !state.p1) {
+  if (!measureMode && !state.p1 && keptMeasurements.length === 0) {
     hudMeasure.classList.add('hidden');
     updateOverlayStackOffsets();
     return;
   }
-  if (!measureMode && state.p1 && !state.p2 && !state.circle1) {
+  if (!measureMode && state.p1 && !state.p2 && !state.circle1 && keptMeasurements.length === 0) {
     hudMeasure.classList.add('hidden');
     updateOverlayStackOffsets();
     return;
@@ -1477,8 +1659,16 @@ function handleMeasurementUpdate(state: MeasurementState): void {
   }
 
   const copyValMm = getDisplayedMeasurementValueMm(state);
+  const hasCopyable = copyValMm !== null || (subMode === 'angle' && typeof state.angleDeg === 'number');
   if (btnMeasCopy) {
-    btnMeasCopy.classList.toggle('hidden', copyValMm === null);
+    btnMeasCopy.classList.toggle('hidden', !hasCopyable);
+  }
+  if (btnMeasKeep) {
+    const showKeep = hasCopyable;
+    btnMeasKeep.classList.toggle('hidden', !showKeep);
+    btnMeasKeep.disabled = keptMeasurements.length >= MAX_KEPT_MEASUREMENTS;
+    btnMeasKeep.textContent =
+      keptMeasurements.length >= MAX_KEPT_MEASUREMENTS ? `Keep (${MAX_KEPT_MEASUREMENTS}/${MAX_KEPT_MEASUREMENTS})` : 'Keep';
   }
 
   const appendDetail = (text: string, className?: string): void => {
@@ -1490,7 +1680,22 @@ function handleMeasurementUpdate(state: MeasurementState): void {
     measureDetails.classList.remove('hidden');
   };
 
-  if (subMode === 'wall') {
+  if (subMode === 'angle') {
+    if (!state.p1) {
+      measureText.textContent = 'Protractor: click 1st arm point...';
+    } else if (!state.apex) {
+      measureText.textContent = 'Protractor: click apex (vertex)...';
+    } else if (!state.p2) {
+      measureText.textContent = 'Protractor: click 2nd arm point...';
+    } else if (typeof state.angleDeg === 'number') {
+      measureText.textContent = `∠ ${state.angleDeg.toFixed(1)}°`;
+      if (typeof state.reflexAngleDeg === 'number') {
+        appendDetail(`reflex ${state.reflexAngleDeg.toFixed(1)}°`, 'meas-tag');
+      }
+    } else {
+      measureText.textContent = state.angleMessage || 'Degenerate angle';
+    }
+  } else if (subMode === 'wall') {
     const srcTag = state.wallSourceLabel ? ` (${state.wallSourceLabel})` : '';
     if (state.wallResult) {
       measureText.textContent = `Wall${srcTag}: ${formatMeasureLength(state.wallResult.thickness, measureUnit)}`;
@@ -1506,7 +1711,9 @@ function handleMeasurementUpdate(state: MeasurementState): void {
   } else if (!state.p1) {
     measureText.textContent = state.highPolyHoverDisabled
       ? 'Click to measure (high-poly)...'
-      : 'Click first point on mesh...';
+      : is2d
+        ? 'Click first point on 2D drawing...'
+        : 'Click first point on mesh...';
   } else if (!state.p2 || state.distance === null) {
     if (state.circle1) {
       measureText.textContent = `Ø ${formatMeasureLength(state.circle1.diameter, measureUnit)}  (R ${formatMeasureLength(state.circle1.radius, measureUnit)})`;
@@ -1518,7 +1725,9 @@ function handleMeasurementUpdate(state: MeasurementState): void {
     } else {
       const [x, y, z] = state.p1;
       const snapLabel = formatSnapBadge(state.snap1);
-      measureText.textContent = `P1 (${x.toFixed(2)}, ${y.toFixed(2)}, ${z.toFixed(2)}) — click 2nd point...`;
+      measureText.textContent = is2d
+        ? `P1 (${x.toFixed(2)}, ${y.toFixed(2)}) — click 2nd point...`
+        : `P1 (${x.toFixed(2)}, ${y.toFixed(2)}, ${z.toFixed(2)}) — click 2nd point...`;
       if (snapLabel) appendDetail(snapLabel, 'meas-tag');
     }
   } else {
@@ -1552,14 +1761,16 @@ function handleMeasurementUpdate(state: MeasurementState): void {
 
     appendDetail(`ΔX ${formatMeasureLength(dx, measureUnit, false)}`, 'meas-dx');
     appendDetail(`ΔY ${formatMeasureLength(dy, measureUnit, false)}`, 'meas-dy');
-    appendDetail(`ΔZ ${formatMeasureLength(dz, measureUnit, false)}`, 'meas-dz');
+    if (!is2d) {
+      appendDetail(`ΔZ ${formatMeasureLength(dz, measureUnit, false)}`, 'meas-dz');
+    }
 
     const s1 = formatSnapBadge(state.snap1);
     const s2 = formatSnapBadge(state.snap2);
     if (s1 || s2) {
       appendDetail(`${s1 || 'Surf'}→${s2 || 'Surf'}`, 'meas-tag');
     }
-    if (state.faceAngle) {
+    if (!is2d && state.faceAngle) {
       if (state.faceAngle.isParallel && state.faceAngle.perpDistance !== null) {
         appendDetail(`⊥ ${formatMeasureLength(state.faceAngle.perpDistance, measureUnit)}`, 'meas-tag');
       } else {
@@ -3847,7 +4058,11 @@ async function triggerExport(format: ExportFormat): Promise<void> {
         currentMode === '2d'
           ? await viewer2d.capturePngBase64(SNAPSHOT_MAX_WIDTH)
           : getVisibleViewPins().length > 0
-            ? renderer3d.captureAnnotatedPngBase64(collectVisiblePinCallouts(), SNAPSHOT_MAX_WIDTH)
+            ? renderer3d.captureAnnotatedPngBase64(
+                collectVisiblePinCallouts(),
+                SNAPSHOT_MAX_WIDTH,
+                collectVisibleMeasurementCallouts()
+              )
             : renderer3d.capturePngBase64(SNAPSHOT_MAX_WIDTH);
       triggerBrowserDownload(
         new Blob([base64ToArrayBuffer(b64)], { type: 'image/png' }),
@@ -3904,7 +4119,11 @@ async function captureAndSaveSnapshot(): Promise<CapturedSnapshot> {
     const captured =
       currentMode === '2d'
         ? await viewer2d.capturePngBase64(SNAPSHOT_MAX_WIDTH)
-        : renderer3d.captureAnnotatedPngBase64(collectVisiblePinCallouts(), SNAPSHOT_MAX_WIDTH);
+        : renderer3d.captureAnnotatedPngBase64(
+            collectVisiblePinCallouts(),
+            SNAPSHOT_MAX_WIDTH,
+            collectVisibleMeasurementCallouts()
+          );
     pngBase64 = captured || null;
   } catch {
     // Gracefully fall back to text-only dispatch (e.g. when 2D sandbox CSP blocks blob rasterization)
@@ -4076,6 +4295,7 @@ async function dispatchToAgent(
       pins: spatialPins,
       overrides: customizerOverrides,
       measurement: spatialMeasurement,
+      keptMeasurements: keptMeasurements.length > 0 ? keptMeasurements : undefined,
       xrayMode: currentMode === '3d' && renderer3d.isXRayActive(),
       snapshotPath,
       activeIterationLabel: activeIter?.label,
@@ -4371,14 +4591,11 @@ function syncViewCubeModeUi(): void {
   if (is2d) {
     setVcContextMenuOpen(false);
     setVcHoverRegion(null);
-    if (measureMode) {
-      setMeasureModeEnabled(false);
-    }
   }
-  btnMeasure.disabled = is2d;
+  btnMeasure.disabled = false;
   btnMeasure.title = is2d
-    ? 'Measurement tool (3D mode — 2D SVG support tracked in #67)'
-    : 'Measure 3D distance / wall thickness (M, W)';
+    ? 'Measure 2D distance & circles (M, Tab for X/Y lock)'
+    : 'Measure 3D distance, wall thickness & angles (M, W, Tab)';
   document.querySelectorAll<HTMLButtonElement>('#view-popover .preset').forEach((btn) => {
     btn.disabled = is2d;
   });
@@ -4587,14 +4804,22 @@ function syncResponsiveViewportLayout(): void {
 }
 
 function setMeasureModeEnabled(enabled: boolean): void {
-  if (enabled && currentMode !== '3d') return;
   measureMode = enabled;
   if (measureMode && pinMode) {
     setPinModeEnabled(false);
   }
   btnMeasure.classList.toggle('active', measureMode);
-  renderer3d.setMeasureMode(measureMode);
-  handleMeasurementUpdate({ p1: null, p2: null, distance: null });
+  if (currentMode === '2d') {
+    renderer3d.setMeasureMode(false, false);
+    viewer2d.setMeasureMode(measureMode);
+    if (!measureMode) renderMeasureReticleSvg(null);
+    handleMeasurementUpdate(viewer2d.getMeasurementState());
+  } else {
+    viewer2d.setMeasureMode(false, false);
+    renderer3d.setMeasureMode(measureMode);
+    if (!measureMode) renderMeasureReticleSvg(null);
+    handleMeasurementUpdate(renderer3d.getMeasurementState());
+  }
 }
 
 function handleEscapeCascade(): void {
@@ -4618,10 +4843,16 @@ function handleEscapeCascade(): void {
     showActionToast('Exited Pin mode');
     return;
   }
-  // 4. Exit Measure mode
+  // 4. Clear active measurement pick first, then exit Measure mode
   if (measureMode) {
-    setMeasureModeEnabled(false);
-    showActionToast('Exited Measure mode');
+    if (currentMeasurement.p1) {
+      if (currentMode === '2d') viewer2d.clearMeasurement();
+      else renderer3d.clearMeasurement();
+      showActionToast('Cleared measurement');
+    } else {
+      setMeasureModeEnabled(false);
+      showActionToast('Exited Measure mode');
+    }
   }
 }
 
@@ -4656,6 +4887,28 @@ function executeViewportShortcutAction(action: ViewportShortcutAction): void {
     case 'toggleMeasure':
       setMeasureModeEnabled(!measureMode);
       break;
+    case 'cycleMeasureSubMode': {
+      if (!measureMode || currentMode !== '3d') break;
+      const nextMode = cycleMeasureSubMode(renderer3d.getMeasureSubMode());
+      renderer3d.setMeasureSubMode(nextMode);
+      const label =
+        nextMode === 'wall' ? 'Wall Thickness' : nextMode === 'angle' ? '3-Pt Protractor' : '2-Point';
+      showActionToast(`Measure: ${label}`);
+      break;
+    }
+    case 'cycleMeasureAxis': {
+      if (!measureMode) break;
+      if (currentMode === '2d') {
+        const nextAxis = cycleAxisLock(viewer2d.getMeasureAxisLock(), action.reverse, true);
+        viewer2d.setMeasureAxisLock(nextAxis);
+        showActionToast(`2D Axis Lock: ${nextAxis.toUpperCase()}`);
+      } else if (renderer3d.getMeasureSubMode() === '2pt') {
+        const nextAxis = cycleAxisLock(renderer3d.getMeasureAxisLock(), action.reverse, false);
+        renderer3d.setMeasureAxisLock(nextAxis);
+        showActionToast(`Axis Lock: ${nextAxis.toUpperCase()}`);
+      }
+      break;
+    }
     case 'toggleSection':
       showActionToast('Slice Plane (S) — coming in Wave 2A #7');
       break;
@@ -5025,7 +5278,10 @@ window.addEventListener('keydown', (e) => {
 btnMeasure.addEventListener('click', () => {
   setMeasureModeEnabled(!measureMode);
 });
-btnMeasureClear.addEventListener('click', () => renderer3d.clearMeasurement());
+btnMeasureClear.addEventListener('click', () => {
+  if (currentMode === '2d') viewer2d.clearMeasurement();
+  else renderer3d.clearMeasurement();
+});
 
 btnMeasMode2pt?.addEventListener('click', () => {
   renderer3d.setMeasureSubMode('2pt');
@@ -5035,9 +5291,17 @@ btnMeasModeWall?.addEventListener('click', () => {
   renderer3d.setMeasureSubMode('wall');
   canvas3d.focus({ preventScroll: true });
 });
-btnMeasSnap?.addEventListener('click', () => {
-  renderer3d.setMeasureSnapEnabled(!renderer3d.getMeasureSnapEnabled());
+btnMeasModeAngle?.addEventListener('click', () => {
+  renderer3d.setMeasureSubMode('angle');
   canvas3d.focus({ preventScroll: true });
+});
+btnMeasSnap?.addEventListener('click', () => {
+  if (currentMode === '2d') {
+    viewer2d.setMeasureSnapEnabled(!viewer2d.getMeasureSnapEnabled());
+  } else {
+    renderer3d.setMeasureSnapEnabled(!renderer3d.getMeasureSnapEnabled());
+    canvas3d.focus({ preventScroll: true });
+  }
 });
 btnMeasUnit?.addEventListener('click', () => {
   measureUnit = measureUnit === 'mm' ? 'in' : 'mm';
@@ -5050,17 +5314,37 @@ btnMeasUnit?.addEventListener('click', () => {
   canvas3d.focus({ preventScroll: true });
 });
 btnMeasCopy?.addEventListener('click', () => {
+  if (currentMeasurement.mode === 'angle' && typeof currentMeasurement.angleDeg === 'number') {
+    copyMeasurementText(`${currentMeasurement.angleDeg.toFixed(1)}°`);
+    return;
+  }
   const valMm = getDisplayedMeasurementValueMm(currentMeasurement);
   if (valMm !== null) {
     copyMeasurementText(formatMeasureLength(valMm, measureUnit));
   }
 });
+btnMeasKeep?.addEventListener('click', () => {
+  keepActiveMeasurement();
+  canvas3d.focus({ preventScroll: true });
+});
+measSavedToggle?.addEventListener('click', () => {
+  savedListExpanded = !savedListExpanded;
+  renderSavedMeasurementsList();
+});
+btnMeasSavedClear?.addEventListener('click', () => {
+  clearAllKeptMeasurements();
+  handleMeasurementUpdate(currentMeasurement);
+});
 measAxisBar?.addEventListener('click', (e) => {
   const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-axis]');
   const axis = btn?.dataset.axis as MeasureAxisLock | undefined;
   if (!axis) return;
-  renderer3d.setMeasureAxisLock(axis);
-  canvas3d.focus({ preventScroll: true });
+  if (currentMode === '2d') {
+    viewer2d.setMeasureAxisLock(axis);
+  } else {
+    renderer3d.setMeasureAxisLock(axis);
+    canvas3d.focus({ preventScroll: true });
+  }
 });
 btnMeasDelta?.addEventListener('click', () => {
   renderer3d.setShowDeltaGuides(!renderer3d.getShowDeltaGuides());
