@@ -4,6 +4,21 @@
 
 import { DEFAULT_DIFF_LAYER_VISIBILITY } from '../shared/iterationHistory.ts';
 import type { DiffChannelRole, DiffLayerVisibility, SplitWipeRightMode } from '../shared/protocol.ts';
+import type {
+  DetectedCircleFeature,
+  KeptMeasurement,
+  MeasureAxisLock,
+  MeasureSnapKind,
+} from '../shared/cadMeasure.ts';
+import {
+  svgMeasApplyAxisLock,
+  svgMeasExtractFeatures,
+  svgMeasSnapPoint,
+  type SvgCircleFeature,
+  type SvgMeasureFeatures,
+  type Vec2,
+} from '../shared/svgMeasure.ts';
+import type { MeasureHoverState, MeasurementState } from './renderer3d.ts';
 
 const FORBIDDEN_SVG_TAGS = new Set([
   'script',
@@ -471,6 +486,9 @@ export class Viewer2D {
   private offsetX = 0;
   private offsetY = 0;
   private dragging = false;
+  private dragMoved = false;
+  private downX = 0;
+  private downY = 0;
   private lastX = 0;
   private lastY = 0;
   private isDiffModeActive = false;
@@ -482,6 +500,31 @@ export class Viewer2D {
   private hasSplitAfterSvg = false;
   private isLightTheme = false;
   private themeOverride: boolean | null = null;
+
+  // 2D SVG measurement parity (Issue #67 / F8)
+  private measureMode = false;
+  private measureAxisLock: MeasureAxisLock = 'free';
+  private measureSnapEnabled = true;
+  private measureFeatures: SvgMeasureFeatures = {
+    vertices: [],
+    midpoints: [],
+    circles: [],
+    unitToMm: 1,
+  };
+  private measureP1Svg: Vec2 | null = null;
+  private measureP2SvgRaw: Vec2 | null = null;
+  private measureP2SvgEff: Vec2 | null = null;
+  private measureState: MeasurementState = {
+    p1: null,
+    p2: null,
+    distance: null,
+    mode: '2pt',
+    axisLock: 'free',
+    snapEnabled: true,
+  };
+  private keptMeasurements: KeptMeasurement[] = [];
+  private onMeasureChange?: (state: MeasurementState) => void;
+  private onMeasureHover?: (hover: MeasureHoverState | null) => void;
 
   constructor(container: HTMLElement) {
     this.container = container;
@@ -661,6 +704,7 @@ export class Viewer2D {
     this.svgHost.replaceChildren(imported);
     this.splitBeforeHost.replaceChildren();
     this.splitAfterHost.replaceChildren();
+    this.updateMeasureFeaturesFromSvg(svgText);
     this.applySplitWipeLayout();
 
     if (!preserveView) {
@@ -908,6 +952,300 @@ export class Viewer2D {
     }
   }
 
+  public setOnMeasureChange(cb: ((state: MeasurementState) => void) | undefined): void {
+    this.onMeasureChange = cb;
+  }
+
+  public setOnMeasureHover(cb: ((hover: MeasureHoverState | null) => void) | undefined): void {
+    this.onMeasureHover = cb;
+  }
+
+  public setMeasureMode(enabled: boolean, clearExisting = true): void {
+    this.measureMode = enabled;
+    this.container.style.cursor = enabled ? 'crosshair' : 'grab';
+    if (!enabled) {
+      this.onMeasureHover?.(null);
+      if (clearExisting) {
+        this.clearMeasurement();
+      }
+    } else {
+      this.measureState = {
+        ...this.measureState,
+        mode: '2pt',
+        axisLock: this.measureAxisLock,
+        snapEnabled: this.measureSnapEnabled,
+      };
+      this.onMeasureChange?.(this.measureState);
+    }
+  }
+
+  public setMeasureAxisLock(axis: MeasureAxisLock): void {
+    const safeAxis: MeasureAxisLock = axis === 'z' ? 'free' : axis;
+    this.measureAxisLock = safeAxis;
+    if (this.measureP1Svg && this.measureP2SvgRaw) {
+      const locked = svgMeasApplyAxisLock(
+        this.measureP1Svg,
+        this.measureP2SvgRaw,
+        safeAxis,
+        this.measureFeatures.unitToMm
+      );
+      this.measureP2SvgEff = locked.p2SvgEffective;
+      this.measureState = {
+        ...this.measureState,
+        axisLock: safeAxis,
+        p2: [locked.p2ScadEffective[0], locked.p2ScadEffective[1], 0],
+        distance: locked.distanceMm,
+      };
+      this.renderMeasureSvgOverlay();
+      this.onMeasureChange?.(this.measureState);
+    } else {
+      this.measureState = { ...this.measureState, axisLock: safeAxis };
+      this.onMeasureChange?.(this.measureState);
+    }
+  }
+
+  public getMeasureAxisLock(): MeasureAxisLock {
+    return this.measureAxisLock;
+  }
+
+  public setMeasureSnapEnabled(enabled: boolean): void {
+    this.measureSnapEnabled = enabled;
+    this.measureState = { ...this.measureState, snapEnabled: enabled };
+    this.onMeasureChange?.(this.measureState);
+  }
+
+  public getMeasureSnapEnabled(): boolean {
+    return this.measureSnapEnabled;
+  }
+
+  public getMeasurementState(): MeasurementState {
+    return this.measureState;
+  }
+
+  public setKeptMeasurements(kept: readonly KeptMeasurement[]): void {
+    this.keptMeasurements = kept.filter((m) => Boolean(m.is2d));
+    this.renderMeasureSvgOverlay();
+  }
+
+  public clearMeasurement(): void {
+    this.measureP1Svg = null;
+    this.measureP2SvgRaw = null;
+    this.measureP2SvgEff = null;
+    this.measureState = {
+      p1: null,
+      p2: null,
+      distance: null,
+      mode: '2pt',
+      axisLock: this.measureAxisLock,
+      snapEnabled: this.measureSnapEnabled,
+    };
+    this.renderMeasureSvgOverlay();
+    this.onMeasureChange?.(this.measureState);
+  }
+
+  public updateMeasureFeaturesFromSvg(svgText: string): void {
+    this.measureFeatures = svgMeasExtractFeatures(svgText);
+    this.measureP1Svg = null;
+    this.measureP2SvgRaw = null;
+    this.measureP2SvgEff = null;
+    this.measureState = {
+      p1: null,
+      p2: null,
+      distance: null,
+      mode: '2pt',
+      axisLock: this.measureAxisLock,
+      snapEnabled: this.measureSnapEnabled,
+    };
+  }
+
+  private toDetectedCircle3d(c: SvgCircleFeature | undefined): DetectedCircleFeature | null {
+    if (!c) return null;
+    return {
+      id: c.id,
+      center: [c.scadCenter[0], c.scadCenter[1], 0],
+      normal: [0, 0, 1],
+      radius: c.radiusMm,
+      diameter: c.diameterMm,
+      segments: c.segments,
+      lowResolution: c.lowResolution,
+      flatToFlatErrorPct: (1 - Math.cos(Math.PI / c.segments)) * 100,
+      rimPoints: [],
+    };
+  }
+
+  private clientToSvgCoords(clientX: number, clientY: number): { svgX: number; svgY: number; unitsPerPx: number } | null {
+    const svg = this.svgHost.querySelector('svg');
+    if (!svg || typeof svg.getBoundingClientRect !== 'function') return null;
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const vb = parseSvgViewBox(
+      svg.getAttribute('viewBox'),
+      svg.getAttribute('width'),
+      svg.getAttribute('height')
+    );
+    if (!vb || vb.width <= 0 || vb.height <= 0) return null;
+    const svgX = vb.minX + ((clientX - rect.left) / rect.width) * vb.width;
+    const svgY = vb.minY + ((clientY - rect.top) / rect.height) * vb.height;
+    const unitsPerPx = Math.max(vb.width / rect.width, vb.height / rect.height);
+    return { svgX, svgY, unitsPerPx };
+  }
+
+  private renderMeasureSvgOverlay(): void {
+    const svg = this.svgHost.querySelector('svg');
+    if (!svg || typeof document === 'undefined' || typeof document.createElementNS !== 'function') {
+      return;
+    }
+    const existing = svg.querySelector('g[data-measure-overlay="true"]');
+    if (existing && existing.parentNode) {
+      existing.parentNode.removeChild(existing);
+    }
+    if (!this.measureP1Svg && this.keptMeasurements.length === 0) {
+      return;
+    }
+
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const g = document.createElementNS(svgNS, 'g');
+    g.setAttribute('data-measure-overlay', 'true');
+    g.setAttribute('pointer-events', 'none');
+
+    const mkLine = (x1: number, y1: number, x2: number, y2: number, stroke: string, dash?: string) => {
+      const l = document.createElementNS(svgNS, 'line');
+      l.setAttribute('x1', x1.toFixed(3));
+      l.setAttribute('y1', y1.toFixed(3));
+      l.setAttribute('x2', x2.toFixed(3));
+      l.setAttribute('y2', y2.toFixed(3));
+      l.setAttribute('stroke', stroke);
+      l.setAttribute('stroke-width', '1.8');
+      l.setAttribute('vector-effect', 'non-scaling-stroke');
+      if (dash) l.setAttribute('stroke-dasharray', dash);
+      return l;
+    };
+
+    const u = Math.max(1e-6, this.measureFeatures.unitToMm);
+    // Kept M1..M5 2D measurements (burned into SVG snapshots!)
+    for (const km of this.keptMeasurements) {
+      if (!km.p2) continue;
+      const x1 = km.p1[0] / u;
+      const y1 = -km.p1[1] / u;
+      const x2 = km.p2[0] / u;
+      const y2 = -km.p2[1] / u;
+      g.appendChild(mkLine(x1, y1, x2, y2, this.isLightTheme ? '#0284c7' : '#38bdf8', '4 3'));
+      const txt = document.createElementNS(svgNS, 'text');
+      txt.setAttribute('x', ((x1 + x2) * 0.5).toFixed(3));
+      txt.setAttribute('y', ((y1 + y2) * 0.5).toFixed(3));
+      txt.setAttribute('fill', this.isLightTheme ? '#0f172a' : '#f8fafc');
+      txt.setAttribute('font-size', '3');
+      txt.setAttribute('font-family', 'monospace');
+      txt.textContent = `${km.id}: ${km.label}`;
+      g.appendChild(txt);
+    }
+
+    // Active 2D measurement + Red ΔX / Green ΔY orthogonal guides
+    if (this.measureP1Svg && this.measureP2SvgEff) {
+      const [x1, y1] = this.measureP1Svg;
+      const [x2, y2] = this.measureP2SvgEff;
+      if (Math.abs(x2 - x1) > 1e-4) {
+        g.appendChild(mkLine(x1, y1, x2, y1, this.isLightTheme ? '#dc2626' : '#f87171', '3 2'));
+      }
+      if (Math.abs(y2 - y1) > 1e-4) {
+        g.appendChild(mkLine(x2, y1, x2, y2, this.isLightTheme ? '#16a34a' : '#4ade80', '3 2'));
+      }
+      g.appendChild(mkLine(x1, y1, x2, y2, this.isLightTheme ? '#0284c7' : '#00e5ff'));
+    }
+
+    svg.appendChild(g);
+  }
+
+  private handleMeasureClick(clientX: number, clientY: number): void {
+    const mapped = this.clientToSvgCoords(clientX, clientY);
+    if (!mapped) return;
+    const snapped = svgMeasSnapPoint(
+      mapped.svgX,
+      mapped.svgY,
+      this.measureFeatures,
+      mapped.unitsPerPx,
+      this.measureSnapEnabled
+    );
+
+    if (!this.measureP1Svg || this.measureP2SvgEff) {
+      this.measureP1Svg = snapped.svgPoint;
+      this.measureP2SvgRaw = null;
+      this.measureP2SvgEff = null;
+      this.measureState = {
+        p1: [snapped.scadPoint[0], snapped.scadPoint[1], 0],
+        p2: null,
+        distance: null,
+        mode: '2pt',
+        axisLock: this.measureAxisLock,
+        snapEnabled: this.measureSnapEnabled,
+        snap1: snapped.snapKind as MeasureSnapKind,
+        snap2: null,
+        circle1: this.toDetectedCircle3d(snapped.circle),
+        circle2: null,
+      };
+    } else {
+      const locked = svgMeasApplyAxisLock(
+        this.measureP1Svg,
+        snapped.svgPoint,
+        this.measureAxisLock,
+        this.measureFeatures.unitToMm
+      );
+      this.measureP2SvgRaw = snapped.svgPoint;
+      this.measureP2SvgEff = locked.p2SvgEffective;
+      this.measureState = {
+        p1: [locked.p1Scad[0], locked.p1Scad[1], 0],
+        p2: [locked.p2ScadEffective[0], locked.p2ScadEffective[1], 0],
+        p2Raw: [snapped.scadPoint[0], snapped.scadPoint[1], 0],
+        distance: locked.distanceMm,
+        mode: '2pt',
+        axisLock: this.measureAxisLock,
+        snapEnabled: this.measureSnapEnabled,
+        snap1: this.measureState.snap1 ?? 'surface',
+        snap2: snapped.snapKind as MeasureSnapKind,
+        circle1: this.measureState.circle1 ?? null,
+        circle2: this.toDetectedCircle3d(snapped.circle),
+      };
+      this.onMeasureHover?.(null);
+    }
+
+    this.renderMeasureSvgOverlay();
+    this.onMeasureChange?.(this.measureState);
+  }
+
+  private handleMeasureHover(clientX: number, clientY: number): void {
+    const mapped = this.clientToSvgCoords(clientX, clientY);
+    if (!mapped) {
+      this.onMeasureHover?.(null);
+      return;
+    }
+    const snapped = svgMeasSnapPoint(
+      mapped.svgX,
+      mapped.svgY,
+      this.measureFeatures,
+      mapped.unitsPerPx,
+      this.measureSnapEnabled
+    );
+    const cRect = this.container.getBoundingClientRect();
+    let liveDistance: number | null = null;
+    if (this.measureP1Svg && !this.measureP2SvgEff) {
+      liveDistance = svgMeasApplyAxisLock(
+        this.measureP1Svg,
+        snapped.svgPoint,
+        this.measureAxisLock,
+        this.measureFeatures.unitToMm
+      ).distanceMm;
+    }
+    this.onMeasureHover?.({
+      point: [snapped.scadPoint[0], snapped.scadPoint[1], 0],
+      screenX: clientX - cRect.left,
+      screenY: clientY - cRect.top,
+      snapKind: snapped.snapKind,
+      mode: '2pt',
+      liveDistance,
+      circle: this.toDetectedCircle3d(snapped.circle),
+    });
+  }
+
   private applyTransform(): void {
     const transform = `translate(${this.offsetX}px, ${this.offsetY}px) scale(${this.scale})`;
     this.svgHost.style.transform = transform;
@@ -925,6 +1263,9 @@ export class Viewer2D {
   private bindEvents(): void {
     this.container.addEventListener('pointerdown', (e) => {
       this.dragging = true;
+      this.dragMoved = false;
+      this.downX = e.clientX;
+      this.downY = e.clientY;
       this.lastX = e.clientX;
       this.lastY = e.clientY;
       this.container.setPointerCapture(e.pointerId);
@@ -932,17 +1273,35 @@ export class Viewer2D {
 
     this.container.addEventListener('pointermove', (e) => {
       if (!this.dragging) {
+        if (this.measureMode) {
+          this.handleMeasureHover(e.clientX, e.clientY);
+        }
         return;
       }
-      this.offsetX += e.clientX - this.lastX;
-      this.offsetY += e.clientY - this.lastY;
+      if (!this.dragMoved && Math.hypot(e.clientX - this.downX, e.clientY - this.downY) > 4) {
+        this.dragMoved = true;
+      }
+      if (!this.measureMode || this.dragMoved) {
+        this.offsetX += e.clientX - this.lastX;
+        this.offsetY += e.clientY - this.lastY;
+        this.applyTransform();
+      }
       this.lastX = e.clientX;
       this.lastY = e.clientY;
-      this.applyTransform();
+    });
+
+    this.container.addEventListener('pointerleave', () => {
+      if (this.measureMode) {
+        this.onMeasureHover?.(null);
+      }
     });
 
     this.container.addEventListener('pointerup', (e) => {
+      const wasClick = !this.dragMoved && e.button === 0;
       this.endDrag(e.pointerId);
+      if (wasClick && this.measureMode) {
+        this.handleMeasureClick(e.clientX, e.clientY);
+      }
     });
 
     this.container.addEventListener('pointercancel', (e) => {

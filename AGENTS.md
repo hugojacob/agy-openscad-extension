@@ -71,6 +71,7 @@ agy-openscad-extension/
 │       ├── geometryDiff.ts          # 3-way CSG & overlay diff tinting, union bounds, Git ref validation, HUD stats
 │       ├── iterationHistory.ts      # Smart-follow state machine, vertical non-overlapping A/B slider, dedup & compact unified .scad diffs
 │       ├── spatialPins.ts           # 3D spatial pin math, X-Ray occlusion bypass, downscaling & prompt formatter
+│       ├── svgMeasure.ts            # 2D SVG measurement parity (compound paths, inverted Y, unit scale, circle fit & X/Y lock)
 │       ├── viewCube.ts              # Fusion-Exact 26-region ViewCube topology, CSS matrix3d, ray-AABB & RGB triad math
 │       ├── viewerTheme.ts           # 13-token Light/Dark host theme bridge, edge contrast & 3-channel Fresnel math
 │       └── viewportShortcuts.ts     # Pure CAD viewport keyboard shortcut resolver (1-7, isolated Numpad, 2D filter, input guards)
@@ -79,7 +80,7 @@ agy-openscad-extension/
 │   └── build-plugin.mjs             # Bundles mcp-server.mjs, wasm-worker.mjs & viewer.html (esbuild or Node strip fallback)
 ├── test/                            # Node 26 LTS native test runner (node --test test/*.test.ts && node --test --test-concurrency=2 test/e2e/*.test.ts)
 │   ├── bvh.test.ts                  # Flat BVH parity, maxDepth=32 degenerate mesh, clipPlane & exit-face filter tests
-│   ├── cadMeasure.test.ts           # Dihedral snap, circle fit, Ctr/Min/Max spacing, axis lock, wall thickness & 2-face angle tests
+│   ├── cadMeasure.test.ts           # Dihedral snap, circle fit, Ctr/Min/Max spacing, axis lock, wall thickness, 2-face angle & protractor tests
 │   ├── geometryDiff.test.ts
 │   ├── iterationHistory.test.ts     # Smart-follow, dedup, unified .scad diffs & <=10 standalone slice tests
 │   ├── iterationStore.test.ts       # Disk persistence, 50/model cap, 100 MiB FIFO eviction, pins & containment tests
@@ -89,6 +90,7 @@ agy-openscad-extension/
 │   ├── openscadParser.test.ts
 │   ├── rendererDiffContract.test.ts # WebGL2 3-channel X-Ray diff, multi-mesh pick, Viewer2D sanitizer & CSS contracts
 │   ├── spatialPins.test.ts          # Spatial pin projection, occlusion, prompt formatting & FIFO-20 store tests
+│   ├── svgMeasure.test.ts           # 2D SVG compound-path parsing, OpenSCAD Y-inversion, circle fit & X/Y axis lock tests
 │   ├── viewCube.test.ts             # 26-region ViewCube topology, orthonormal CSS matrix3d, 0% dead-zone ray-AABB & triad tests
 │   ├── viewerTheme.test.ts          # 13-token Light/Dark bridge, edge contrast & 3-channel clamped Fresnel tests
 │   ├── viewportShortcuts.test.ts    # CAD keyboard shortcuts, strict Numpad isolation, 2D filter & input target guard tests
@@ -194,6 +196,13 @@ agy plugin install ./antigravity-plugin
 - **Never push directly to `master`** (direct pushes are blocked by repository/proxy policy).
 - Always create a feature/fix/release branch, commit cleanly, open a PR against `master` via `gh pr create`, wait for `.github/workflows/ci.yml` to pass green (typecheck + live WASM tests + plugin build), and merge via `gh pr merge --merge --delete-branch`.
 - Keep `.agents/` untracked and never commit scratch or `.agents/` files.
+
+### Visual Documentation Policy (Screenshots & Mockups)
+- **PR Screenshots (Starting with PR #68)**: Whenever a PR introduces or modifies UI/viewer behavior, capture real screenshots of the rendered changes (e.g., via headless Chrome/Playwright against the built standalone viewer HTML), verify every screenshot visually before attaching, and embed them in a `## Screenshots` section of the PR description.
+- **User Review**: Always present the captured screenshots to the user and explicitly ask them to review the screenshots.
+- **Release Notes**: When cutting a release, include the relevant PR screenshots in the GitHub Release notes so users can visually inspect the new features.
+- **Design Mockups on Issues**: Whenever designing a new feature, attach the design mockups or screenshots of them to the corresponding GitHub Issue in a `## Design Mockups` section.
+- **Asset Hosting (`docs-assets` orphan branch)**: Store PR screenshots and issue mockup PNGs on the dedicated orphan branch `docs-assets` (under `prs/pr-<N>/` and `issues/issue-<N>/`) via a temporary `git worktree` and reference them using immutable commit-SHA `https://raw.githubusercontent.com/hugojacob/agy-openscad-extension/<SHA>/...` URLs so binary assets never bloat `master` or pollute PR code diffs.
 
 ### Versioning & Tag Convention (IMPORTANT)
 - **Current baseline version**: `1.6.0`.

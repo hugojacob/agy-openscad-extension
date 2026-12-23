@@ -24,11 +24,39 @@ import {
 } from './bvh.ts';
 import type { ParsedMesh } from './offParser.ts';
 
-export type MeasureSubMode = '2pt' | 'wall';
+export type MeasureSubMode = '2pt' | 'wall' | 'angle';
 export type MeasureAxisLock = 'free' | 'x' | 'y' | 'z';
 export type MeasureUnit = 'mm' | 'in';
 export type MeasureSnapKind = 'vertex' | 'midpoint' | 'center' | 'surface';
 export type CircleSpacingMode = 'center' | 'min' | 'max';
+
+export const MAX_KEPT_MEASUREMENTS = 5;
+
+export interface ThreePointAngleResult {
+  readonly p1: Vec3;
+  readonly apex: Vec3;
+  readonly p2: Vec3;
+  /** Interior angle in [0, 180] degrees */
+  readonly angleDeg: number;
+  /** Reflex angle (360 - angleDeg) in [180, 360] degrees */
+  readonly reflexAngleDeg: number;
+  readonly arm1Length: number;
+  readonly arm2Length: number;
+}
+
+export interface KeptMeasurement {
+  readonly id: string;
+  readonly mode: MeasureSubMode;
+  readonly p1: Vec3;
+  readonly p2: Vec3 | null;
+  readonly apex?: Vec3 | null;
+  readonly distance: number | null;
+  readonly angleDeg?: number | null;
+  readonly circleDiameter?: number | null;
+  readonly label: string;
+  readonly anchor: Vec3;
+  readonly is2d?: boolean;
+}
 
 export interface DetectedCircleFeature {
   readonly id: number;
@@ -1032,11 +1060,115 @@ export function formatMeasureLength(mm: number, unit: MeasureUnit, withUnit = tr
   return withUnit ? `${val} mm` : val;
 }
 
-export function cycleAxisLock(current: MeasureAxisLock, reverse = false): MeasureAxisLock {
-  const order: readonly MeasureAxisLock[] = ['free', 'x', 'y', 'z'];
-  const idx = order.indexOf(current);
+export function cycleAxisLock(
+  current: MeasureAxisLock,
+  reverse = false,
+  is2d = false
+): MeasureAxisLock {
+  const order: readonly MeasureAxisLock[] = is2d ? ['free', 'x', 'y'] : ['free', 'x', 'y', 'z'];
+  const idx = Math.max(0, order.indexOf(current));
   const next = reverse
     ? (idx - 1 + order.length) % order.length
     : (idx + 1) % order.length;
   return order[next];
+}
+
+export function cycleMeasureSubMode(current: MeasureSubMode): MeasureSubMode {
+  if (current === '2pt') return 'wall';
+  if (current === 'wall') return 'angle';
+  return '2pt';
+}
+
+/**
+ * Computes the exact 3-point protractor angle at `apex` between arms `apex -> p1` and `apex -> p2`.
+ * Returns `null` cleanly if either arm is degenerate (p1 === apex or p2 === apex).
+ */
+export function computeThreePointAngle(
+  p1: Vec3,
+  apex: Vec3,
+  p2: Vec3
+): ThreePointAngleResult | null {
+  const v1 = vec3Sub(p1, apex);
+  const v2 = vec3Sub(p2, apex);
+  const len1 = vec3Length(v1);
+  const len2 = vec3Length(v2);
+  if (len1 < 1e-6 || len2 < 1e-6) {
+    return null;
+  }
+  const u1: Vec3 = [v1[0] / len1, v1[1] / len1, v1[2] / len1];
+  const u2: Vec3 = [v2[0] / len2, v2[1] / len2, v2[2] / len2];
+  const dot = Math.max(-1, Math.min(1, vec3Dot(u1, u2)));
+  const angleDeg = Math.acos(dot) * MEAS_RAD_TO_DEG;
+  return {
+    p1,
+    apex,
+    p2,
+    angleDeg,
+    reflexAngleDeg: 360 - angleDeg,
+    arm1Length: len1,
+    arm2Length: len2,
+  };
+}
+
+/**
+ * Tessellates a smooth 3D circular arc in the plane of `(p1, apex, p2)` for WebGL2 line rendering.
+ * Returns `segments + 1` points along the arc, or `[]` if degenerate.
+ */
+export function tessellateAngleArc(
+  p1: Vec3,
+  apex: Vec3,
+  p2: Vec3,
+  segments = 16
+): Vec3[] {
+  const v1 = vec3Sub(p1, apex);
+  const v2 = vec3Sub(p2, apex);
+  const len1 = vec3Length(v1);
+  const len2 = vec3Length(v2);
+  if (len1 < 1e-6 || len2 < 1e-6) return [];
+
+  const u1: Vec3 = [v1[0] / len1, v1[1] / len1, v1[2] / len1];
+  const u2: Vec3 = [v2[0] / len2, v2[1] / len2, v2[2] / len2];
+  const dot = Math.max(-1, Math.min(1, vec3Dot(u1, u2)));
+  const theta = Math.acos(dot);
+  if (theta < 1e-4) return [];
+
+  // Orthonormal second basis vector in the (u1, u2) plane
+  const proj: Vec3 = [u2[0] - dot * u1[0], u2[1] - dot * u1[1], u2[2] - dot * u1[2]];
+  const projLen = vec3Length(proj);
+  let perp: Vec3;
+  if (projLen > 1e-6) {
+    perp = [proj[0] / projLen, proj[1] / projLen, proj[2] / projLen];
+  } else {
+    // 180-degree straight angle: pick arbitrary perpendicular axis
+    const ref: Vec3 = Math.abs(u1[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0];
+    perp = vec3Normalize(vec3Cross(u1, ref));
+  }
+
+  const radius = Math.min(len1, len2) * 0.35;
+  const safeSegs = Math.max(4, Math.min(64, Math.floor(segments)));
+  const pts: Vec3[] = [];
+  for (let i = 0; i <= safeSegs; i++) {
+    const a = (i / safeSegs) * theta;
+    const ca = Math.cos(a) * radius;
+    const sa = Math.sin(a) * radius;
+    pts.push([
+      apex[0] + u1[0] * ca + perp[0] * sa,
+      apex[1] + u1[1] * ca + perp[1] * sa,
+      apex[2] + u1[2] * ca + perp[2] * sa,
+    ]);
+  }
+  return pts;
+}
+
+/**
+ * Allocates the next available `M1`..`M5` kept-measurement badge ID (never collides with `#1`..`#N` Spatial Pins).
+ */
+export function nextKeptMeasurementId(existing: readonly KeptMeasurement[]): string | null {
+  if (existing.length >= MAX_KEPT_MEASUREMENTS) return null;
+  const used = new Set(existing.map((m) => m.id));
+  for (let i = 1; i <= MAX_KEPT_MEASUREMENTS; i++) {
+    const id = `M${i}`;
+    if (!used.has(id)) return id;
+  }
+  return null;
 }

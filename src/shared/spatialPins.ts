@@ -90,11 +90,31 @@ export interface VisiblePinCallout {
   priorTurn?: boolean;
 }
 
+export interface VisibleMeasurementCallout {
+  /** Badge ID `M1`..`M5` (never collides with `#1`..`#N` Spatial Pins) */
+  id: string;
+  label: string;
+  normX: number;
+  normY: number;
+}
+
+export interface KeptMeasurementSummary {
+  id: string;
+  label: string;
+  p1: Vec3;
+  p2?: Vec3 | null;
+  apex?: Vec3 | null;
+  distance?: number | null;
+  angleDeg?: number | null;
+}
+
 export interface SpatialMeasurementVector {
   p1: Vec3 | null;
   p2: Vec3 | null;
   distance: number | null;
   mode?: '2pt' | 'wall' | 'angle';
+  apex?: Vec3 | null;
+  angleDeg?: number | null;
   snap1?: string;
   snap2?: string;
   axisLock?: 'free' | 'x' | 'y' | 'z';
@@ -120,6 +140,8 @@ export interface PinPromptContext {
   pins: SpatialPin[];
   overrides: Record<string, number | boolean | string | number[]>;
   measurement: SpatialMeasurementVector | null;
+  /** Optional persistent kept measurements (M1–M5) */
+  keptMeasurements?: readonly KeptMeasurementSummary[];
   xrayMode?: boolean;
   snapshotPath?: string | null;
   userPrompt?: string;
@@ -483,7 +505,17 @@ export function formatSpatialPromptPayload(ctx: PinPromptContext): string {
     );
   }
 
-  if (ctx.measurement?.p1 && ctx.measurement?.p2 && ctx.measurement.distance !== null) {
+  if (
+    ctx.measurement?.mode === 'angle' &&
+    ctx.measurement.p1 &&
+    ctx.measurement.apex &&
+    ctx.measurement.p2 &&
+    typeof ctx.measurement.angleDeg === 'number'
+  ) {
+    lines.push(
+      `Protractor Angle: P1=${formatVec3Mm(ctx.measurement.p1)} mm → Apex=${formatVec3Mm(ctx.measurement.apex)} mm → P2=${formatVec3Mm(ctx.measurement.p2)} mm | ∠=${ctx.measurement.angleDeg.toFixed(1)}°`
+    );
+  } else if (ctx.measurement?.p1 && ctx.measurement?.p2 && ctx.measurement.distance !== null) {
     const m = ctx.measurement;
     const p1 = ctx.measurement.p1;
     const p2 = ctx.measurement.p2;
@@ -527,6 +559,14 @@ export function formatSpatialPromptPayload(ctx: PinPromptContext): string {
       ? ` | Circle Ø${m.circle1.diameter.toFixed(2)} mm (R=${m.circle1.radius.toFixed(2)} mm, inferred ${m.circle1.segments}-gon)`
       : '';
     lines.push(`Measurement P1: ${formatVec3Mm(p1)} mm${c1}`);
+  }
+
+  if (ctx.keptMeasurements && ctx.keptMeasurements.length > 0) {
+    lines.push(`Saved Measurements (${ctx.keptMeasurements.length}):`);
+    for (const km of ctx.keptMeasurements) {
+      const safeLabel = sanitizePinTagText(km.label) || km.id;
+      lines.push(`  - ${km.id}: ${safeLabel} @ ${formatVec3Mm(km.p1)} mm`);
+    }
   }
 
   if (ctx.pins.length > 0) {

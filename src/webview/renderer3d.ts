@@ -35,6 +35,7 @@ import {
   isPinOccludedByMesh,
   SNAPSHOT_MAX_WIDTH,
   type CameraPoseSummary,
+  type VisibleMeasurementCallout,
   type VisiblePinCallout,
 } from '../shared/spatialPins.ts';
 import {
@@ -58,11 +59,14 @@ import {
   computeCirclePairSpacing,
   computeFaceAngleAndClearance,
   computeMmPerPixelAtPoint,
+  computeThreePointAngle,
   measureWallThickness,
   snapMeasurementHit,
+  tessellateAngleArc,
   type CirclePairSpacing,
   type DetectedCircleFeature,
   type FaceAngleResult,
+  type KeptMeasurement,
   type MeasureAxisLock,
   type MeasureSnapKind,
   type MeasureSubMode,
@@ -78,7 +82,9 @@ export interface MeasurementState {
   axisLock?: MeasureAxisLock;
   snapEnabled?: boolean;
   p2Raw?: Vec3 | null;
+  apex?: Vec3 | null;
   snap1?: MeasureSnapKind | null;
+  snapApex?: MeasureSnapKind | null;
   snap2?: MeasureSnapKind | null;
   normal1?: Vec3 | null;
   normal2?: Vec3 | null;
@@ -86,6 +92,9 @@ export interface MeasurementState {
   circle2?: DetectedCircleFeature | null;
   circlePairSpacing?: CirclePairSpacing | null;
   faceAngle?: FaceAngleResult | null;
+  angleDeg?: number | null;
+  reflexAngleDeg?: number | null;
+  angleMessage?: string | null;
   wallResult?: WallThicknessResult | null;
   wallMessage?: string | null;
   wallSourceLabel?: string | null;
@@ -525,6 +534,8 @@ export class Renderer3D {
   private measureLineRes: VaoResource | null = null;
   private measurePointRes: VaoResource | null = null;
   private measureHoverLineRes: VaoResource | null = null;
+  private keptMeasureLineRes: VaoResource | null = null;
+  private keptMeasurements: KeptMeasurement[] = [];
   private meshMeasureCache = new WeakMap<ParsedMesh, MeshMeasureCache>();
 
   private currentMesh: ParsedMesh | null = null;
@@ -1391,6 +1402,12 @@ export class Renderer3D {
     this.render();
   }
 
+  public setKeptMeasurements(items: KeptMeasurement[]): void {
+    this.keptMeasurements = items.filter((item) => !item.is2d);
+    this.rebuildKeptMeasurementBuffers();
+    this.render();
+  }
+
   public getViewProjectionMatrix(): Float32Array {
     return mat4Multiply(
       this.camera.getProjectionMatrix(this.getAspect()),
@@ -1533,7 +1550,8 @@ export class Renderer3D {
    */
   public captureAnnotatedPngBase64(
     callouts: VisiblePinCallout[],
-    maxWidth = SNAPSHOT_MAX_WIDTH
+    maxWidth = SNAPSHOT_MAX_WIDTH,
+    measureCallouts: readonly VisibleMeasurementCallout[] = []
   ): string {
     this.render();
     const srcW = Math.max(1, this.canvas.width);
@@ -1552,6 +1570,7 @@ export class Renderer3D {
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(this.canvas, 0, 0, width, height);
 
+    const placedPinCenters: Array<{ x: number; y: number }> = [];
     if (callouts.length > 0) {
       const ringRadius = Math.max(7, Math.min(10, Math.round(width * 0.008)));
       const badgeRadius = Math.max(11, Math.min(16, Math.round(width * 0.013)));
@@ -1573,6 +1592,7 @@ export class Renderer3D {
           stemLen,
           badgeRadius + 4
         );
+        placedPinCenters.push({ x: tag.x, y: tag.y });
         const accent = pin.priorTurn ? '#64748b' : '#f97316';
 
         ctx.save();
@@ -1640,6 +1660,40 @@ export class Renderer3D {
 
         ctx.fillStyle = '#ffffff';
         ctx.fillText(String(pin.number), tag.x, tag.y + 0.5);
+        ctx.restore();
+      }
+    }
+
+    // Composite kept measurement pills (M1..M5) with collision avoidance against #1..#N Spatial Pins
+    if (measureCallouts.length > 0) {
+      const fontPx = Math.max(11, Math.min(14, Math.round(width * 0.012)));
+      ctx.font = `700 ${fontPx}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const pillH = Math.round(fontPx * 1.7);
+
+      for (const mc of measureCallouts) {
+        const text = `${mc.id}: ${mc.label}`;
+        const pillW = Math.max(54, Math.round(ctx.measureText(text).width + 14));
+        let mx = Math.max(pillW / 2 + 6, Math.min(width - pillW / 2 - 6, mc.normX * width));
+        let my = Math.max(pillH / 2 + 6, Math.min(height - pillH / 2 - 6, mc.normY * height));
+
+        // Offset downward if colliding with any Spatial Pin badge
+        for (const pc of placedPinCenters) {
+          if (Math.hypot(mx - pc.x, my - pc.y) < pillH + 14) {
+            my = Math.min(height - pillH / 2 - 6, my + pillH + 12);
+          }
+        }
+        placedPinCenters.push({ x: mx, y: my });
+
+        ctx.save();
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1.5;
+        ctx.fillRect(mx - pillW / 2, my - pillH / 2, pillW, pillH);
+        ctx.strokeRect(mx - pillW / 2, my - pillH / 2, pillW, pillH);
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillText(text, mx, my + 0.5);
         ctx.restore();
       }
     }
@@ -2144,11 +2198,16 @@ export class Renderer3D {
     }
 
     // 4. Measurement overlay (rendered on top of depth buffer with per-vertex colors)
-    if (this.measurement.p1 || this.measureHoverLineRes) {
+    if (this.measurement.p1 || this.measureHoverLineRes || this.keptMeasureLineRes) {
       gl.disable(gl.DEPTH_TEST);
       gl.useProgram(this.lineProgram);
       gl.uniformMatrix4fv(this.lineUniforms.uViewProj, false, viewProj);
       gl.uniform4f(this.lineUniforms.uColorOverride, 0.0, 0.0, 0.0, 0.0);
+      if (this.keptMeasureLineRes) {
+        gl.uniform1f(this.lineUniforms.uPointSize, 1.0);
+        gl.bindVertexArray(this.keptMeasureLineRes.vao);
+        gl.drawArrays(gl.LINES, 0, this.keptMeasureLineRes.vertexCount);
+      }
       if (this.measureHoverLineRes) {
         gl.uniform1f(this.lineUniforms.uPointSize, 1.0);
         gl.bindVertexArray(this.measureHoverLineRes.vao);
@@ -2184,6 +2243,7 @@ export class Renderer3D {
     this.measureLineRes = this.deleteVaoResource(this.measureLineRes);
     this.measurePointRes = this.deleteVaoResource(this.measurePointRes);
     this.measureHoverLineRes = this.deleteVaoResource(this.measureHoverLineRes);
+    this.keptMeasureLineRes = this.deleteVaoResource(this.keptMeasureLineRes);
     gl.deleteProgram(this.meshProgram);
     gl.deleteProgram(this.lineProgram);
   }
@@ -2503,6 +2563,41 @@ export class Renderer3D {
     }
   }
 
+  private rebuildKeptMeasurementBuffers(): void {
+    this.keptMeasureLineRes = this.deleteVaoResource(this.keptMeasureLineRes);
+    if (this.keptMeasurements.length === 0) return;
+
+    const linePos: number[] = [];
+    const lineCol: number[] = [];
+    const light = this.isLightTheme;
+    const colDist: [number, number, number, number] = light
+      ? [0.02, 0.52, 0.78, 0.9]
+      : [0.22, 0.74, 0.97, 0.9];
+    const colWall: [number, number, number, number] = light
+      ? [0.78, 0.12, 0.45, 0.9]
+      : [1.0, 0.35, 0.75, 0.9];
+    const colAngle: [number, number, number, number] = light
+      ? [0.72, 0.44, 0.02, 0.9]
+      : [0.98, 0.75, 0.14, 0.9];
+
+    for (const km of this.keptMeasurements) {
+      if (km.mode === 'angle' && km.apex && km.p2) {
+        this.pushLineSeg(linePos, lineCol, km.p1, km.apex, colAngle);
+        this.pushLineSeg(linePos, lineCol, km.apex, km.p2, colAngle);
+      } else if (km.p2) {
+        const col = km.mode === 'wall' ? colWall : colDist;
+        this.pushLineSeg(linePos, lineCol, km.p1, km.p2, col);
+      }
+    }
+
+    if (linePos.length >= 6) {
+      this.keptMeasureLineRes = this.createColoredLineVao(
+        new Float32Array(linePos),
+        new Float32Array(lineCol)
+      );
+    }
+  }
+
   private rebuildMeasureHoverBuffers(hover: MeasureHoverState | null): void {
     this.measureHoverLineRes = this.deleteVaoResource(this.measureHoverLineRes);
     if (!hover) return;
@@ -2638,7 +2733,7 @@ export class Renderer3D {
     const screen = this.projectWorldPointToCss(snapped.point);
     const p1Screen = this.measurement.p1 ? this.projectWorldPointToCss(this.measurement.p1) : null;
     let liveDistance: number | null = null;
-    if (this.measurement.p1 && !this.measurement.p2) {
+    if (this.measureSubMode === '2pt' && this.measurement.p1 && !this.measurement.p2) {
       liveDistance = applyAxisLock(this.measurement.p1, snapped.point, this.measureAxisLock).distance;
     }
     const hover: MeasureHoverState = {
@@ -2646,7 +2741,7 @@ export class Renderer3D {
       screenX: screen ? screen.x : clientX - rect.left,
       screenY: screen ? screen.y : clientY - rect.top,
       snapKind: snapped.snapKind,
-      mode: '2pt',
+      mode: this.measureSubMode,
       liveDistance,
       circle: snapped.circle ?? null,
       p1Screen,
@@ -2735,6 +2830,49 @@ export class Renderer3D {
       return;
     }
     const snapped = this.snapPickFor2Pt(hit, Math.max(1, rect.height));
+
+    if (this.measureSubMode === 'angle') {
+      if (!this.measurement.p1 || this.measurement.p2) {
+        this.measurement = {
+          p1: snapped.point,
+          apex: null,
+          p2: null,
+          distance: null,
+          mode: 'angle',
+          axisLock: this.measureAxisLock,
+          snapEnabled: this.measureSnapEnabled,
+          snap1: snapped.snapKind,
+          snapApex: null,
+          snap2: null,
+          angleDeg: null,
+          reflexAngleDeg: null,
+          angleMessage: null,
+          highPolyHoverDisabled: highPoly,
+        };
+      } else if (!this.measurement.apex) {
+        this.measurement = {
+          ...this.measurement,
+          apex: snapped.point,
+          snapApex: snapped.snapKind,
+          angleMessage: null,
+        };
+      } else {
+        const res = computeThreePointAngle(this.measurement.p1, this.measurement.apex, snapped.point);
+        this.measurement = {
+          ...this.measurement,
+          p2: snapped.point,
+          snap2: snapped.snapKind,
+          angleDeg: res ? res.angleDeg : null,
+          reflexAngleDeg: res ? res.reflexAngleDeg : null,
+          angleMessage: res ? null : 'Degenerate points (coincident with apex)',
+        };
+        this.clearMeasureHover(false);
+      }
+      this.rebuildMeasurementBuffers();
+      this.onMeasurementChange?.(this.measurement);
+      this.render();
+      return;
+    }
 
     if (!this.measurement.p1 || this.measurement.p2) {
       this.measurement = {

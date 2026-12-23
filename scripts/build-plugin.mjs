@@ -376,6 +376,7 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
           <svg id="measure-reticle-svg" class="measure-reticle-svg" width="100%" height="100%"></svg>
           <div id="measure-hover-pill" class="measure-hover-pill hidden"></div>
         </div>
+        <div id="measure-kept-overlay" class="measure-kept-overlay" aria-hidden="true"></div>
         <div id="hud-top-left-stack" class="hud-top-left-stack">
           <div id="hud-info" class="hud hud-top-left">
             <span id="hud-file" class="hud-title">OpenSCAD</span>
@@ -387,15 +388,17 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
               <div class="meas-seg" role="group" aria-label="Measure mode">
                 <button id="btn-meas-mode-2pt" type="button" class="meas-chip active" data-meas-mode="2pt" title="2-Point Caliper (W)">2-Pt</button>
                 <button id="btn-meas-mode-wall" type="button" class="meas-chip" data-meas-mode="wall" title="1-Click Wall Thickness Probe (W)">Wall</button>
+                <button id="btn-meas-mode-angle" type="button" class="meas-chip" data-meas-mode="angle" title="3-Point Vertex-Snapped Protractor (W)">Ang</button>
               </div>
               <button id="btn-meas-snap" type="button" class="meas-chip active" aria-pressed="true" title="Toggle Vertex / Midpoint / Circle-Center Snapping">Snap &#10003;</button>
               <button id="btn-meas-unit" type="button" class="meas-chip" title="Toggle display unit (mm / in)">mm</button>
               <button id="btn-meas-copy" type="button" class="meas-chip hidden" title="Copy measurement readout">Copy</button>
+              <button id="btn-meas-keep" type="button" class="meas-chip hidden" title="Keep active measurement (M1–M5, max 5)">Keep</button>
               <button id="btn-measure-clear" type="button" class="btn-mini meas-close-btn" title="Clear measurement">&times;</button>
             </div>
             <div id="meas-axis-row" class="meas-axis-row">
               <div id="meas-axis-bar" class="meas-seg" role="group" aria-label="Axis lock (Tab on canvas)">
-                <button type="button" class="meas-chip active" data-axis="free" title="Free 3D distance (Tab on canvas)">Free</button>
+                <button type="button" class="meas-chip active" data-axis="free" title="Free distance (Tab on canvas)">Free</button>
                 <button type="button" class="meas-chip meas-axis-x" data-axis="x" title="Lock to X axis">X</button>
                 <button type="button" class="meas-chip meas-axis-y" data-axis="y" title="Lock to Y axis">Y</button>
                 <button type="button" class="meas-chip meas-axis-z" data-axis="z" title="Lock to Z axis">Z</button>
@@ -410,6 +413,13 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
               <button type="button" class="meas-chip active" data-cspace="center" title="Center-to-center distance">Ctr</button>
               <button type="button" class="meas-chip" data-cspace="min" title="Minimum edge-to-edge clearance">Min</button>
               <button type="button" class="meas-chip" data-cspace="max" title="Maximum outer span">Max</button>
+            </div>
+            <div id="meas-saved-wrap" class="meas-saved-wrap hidden">
+              <div class="meas-saved-head">
+                <button id="meas-saved-toggle" type="button" class="meas-saved-toggle" aria-expanded="false">Saved (0) &#9662;</button>
+                <button id="btn-meas-saved-clear" type="button" class="meas-chip" title="Clear all saved measurements">Clear all</button>
+              </div>
+              <div id="meas-saved-list" class="meas-saved-list hidden"></div>
             </div>
           </div>
         </div>

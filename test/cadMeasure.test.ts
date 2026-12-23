@@ -11,12 +11,18 @@ import {
   computeCirclePairSpacing,
   computeFaceAngleAndClearance,
   computeMmPerPixelAtPoint,
+  computeThreePointAngle,
   cycleAxisLock,
+  cycleMeasureSubMode,
   fitCircle2d,
   formatMeasureLength,
+  MAX_KEPT_MEASUREMENTS,
   measureWallThickness,
+  nextKeptMeasurementId,
   snapMeasurementHit,
+  tessellateAngleArc,
   type DetectedCircleFeature,
+  type KeptMeasurement,
 } from '../src/shared/cadMeasure.ts';
 import { raycastMesh, type Vec3 } from '../src/shared/math3d.ts';
 import { parseOffMesh, type ParsedMesh } from '../src/shared/offParser.ts';
@@ -319,5 +325,75 @@ describe('Precision 3D CAD Measurement Engine (Phase 1)', () => {
     });
     assert.ok(wallPayload.includes('Wall thickness at [10.00, 5.00, 5.00] mm'));
     assert.ok(wallPayload.includes('2.00 mm'));
+  });
+
+  it('computes 3-point Protractor angles, tessellates 16-segment arcs, allocates M1-M5 IDs with 5/5 cap, and formats Phase 2 Agent telemetry', () => {
+    const rightAng = computeThreePointAngle([10, 0, 0], [0, 0, 0], [0, 10, 0]);
+    assert.ok(rightAng);
+    assert.ok(Math.abs(rightAng.angleDeg - 90) < 1e-6);
+    assert.ok(Math.abs(rightAng.reflexAngleDeg - 270) < 1e-6);
+
+    const ang45 = computeThreePointAngle([10, 0, 0], [0, 0, 0], [10, 10, 0]);
+    assert.ok(ang45);
+    assert.ok(Math.abs(ang45.angleDeg - 45) < 1e-5);
+
+    // Degenerate p1 === apex returns null cleanly
+    assert.equal(computeThreePointAngle([0, 0, 0], [0, 0, 0], [10, 0, 0]), null);
+
+    const arcPts = tessellateAngleArc([10, 0, 0], [0, 0, 0], [0, 10, 0], 16);
+    assert.equal(arcPts.length, 17);
+    for (const pt of arcPts) {
+      assert.ok(Math.abs(Math.hypot(pt[0], pt[1], pt[2]) - 3.5) < 1e-5);
+    }
+    assert.equal(tessellateAngleArc([0, 0, 0], [0, 0, 0], [10, 0, 0]).length, 0);
+
+    // W cycle: 2pt -> wall -> angle -> 2pt
+    assert.equal(cycleMeasureSubMode('2pt'), 'wall');
+    assert.equal(cycleMeasureSubMode('wall'), 'angle');
+    assert.equal(cycleMeasureSubMode('angle'), '2pt');
+
+    // M1-M5 ID allocation and 5/5 cap
+    const kept: KeptMeasurement[] = [];
+    for (let i = 1; i <= MAX_KEPT_MEASUREMENTS; i++) {
+      const id = nextKeptMeasurementId(kept);
+      assert.equal(id, `M${i}`);
+      kept.push({
+        id: id!,
+        mode: '2pt',
+        p1: [0, 0, 0],
+        p2: [i * 5, 0, 0],
+        distance: i * 5,
+        label: `${(i * 5).toFixed(2)} mm`,
+        anchor: [i * 2.5, 0, 0],
+      });
+    }
+    assert.equal(nextKeptMeasurementId(kept), null);
+    // Deleting M2 allows M2 to be cleanly reused
+    const withoutM2 = kept.filter((k) => k.id !== 'M2');
+    assert.equal(nextKeptMeasurementId(withoutM2), 'M2');
+
+    // Phase 2 Protractor + M1..M5 Agent telemetry
+    const payload = formatSpatialPromptPayload({
+      displayName: 'bracket.scad',
+      mode: '3d',
+      bounds: null,
+      triangleCount: 12,
+      cameraPose: null,
+      pins: [],
+      overrides: {},
+      measurement: {
+        p1: [10, 0, 0],
+        apex: [0, 0, 0],
+        p2: [0, 10, 0],
+        distance: null,
+        mode: 'angle',
+        angleDeg: 90,
+      },
+      keptMeasurements: kept.slice(0, 2),
+    });
+    assert.ok(payload.includes('Protractor Angle:'));
+    assert.ok(payload.includes('∠=90.0°'));
+    assert.ok(payload.includes('Saved Measurements (2):'));
+    assert.ok(payload.includes('- M1: 5.00 mm'));
   });
 });
