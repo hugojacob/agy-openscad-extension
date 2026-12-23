@@ -38,6 +38,7 @@ export type ViewportShortcutAction =
   | { readonly type: 'toggleMeasure' }
   | { readonly type: 'cycleMeasureSubMode' }
   | { readonly type: 'cycleMeasureAxis'; readonly reverse: boolean }
+  | { readonly type: 'toggleMeasureLoupe' }
   | { readonly type: 'toggleSection' }
   | { readonly type: 'toggleHelp' }
   | { readonly type: 'escape' };
@@ -125,9 +126,12 @@ export function resolveViewportShortcut(
     return null;
   }
 
-  // Contextual 3D Measure sub-mode shortcut (only when Measure mode is active)
+  // Contextual 3D Measure shortcuts (only when Measure mode is active)
   if (context?.measureActive && low === 'w') {
     return { type: 'cycleMeasureSubMode' };
+  }
+  if (context?.measureActive && low === 'l') {
+    return { type: 'toggleMeasureLoupe' };
   }
 
   // Check Blender/CAD Numpad aliases before top-row digits and block unassigned Numpad keys

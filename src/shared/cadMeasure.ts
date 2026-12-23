@@ -27,8 +27,56 @@ import type { ParsedMesh } from './offParser.ts';
 export type MeasureSubMode = '2pt' | 'wall' | 'angle';
 export type MeasureAxisLock = 'free' | 'x' | 'y' | 'z';
 export type MeasureUnit = 'mm' | 'in';
-export type MeasureSnapKind = 'vertex' | 'midpoint' | 'center' | 'surface';
+export type MeasureSnapKind = 'vertex' | 'midpoint' | 'center' | 'rim' | 'face_center' | 'surface';
 export type CircleSpacingMode = 'center' | 'min' | 'max';
+
+export interface MeasureSnapFilters {
+  readonly vertex: boolean;
+  readonly midpoint: boolean;
+  readonly center: boolean;
+  readonly rim: boolean;
+  readonly faceCenter: boolean;
+}
+
+export interface MeasureVisualSettings {
+  readonly filters: MeasureSnapFilters;
+  /** Measurement line stroke width in CSS pixels (1.0 - 5.0, step 0.5) */
+  readonly lineWidth: number;
+  /** Precision Loupe enabled toggle (L shortcut) */
+  readonly loupeEnabled: boolean;
+  /** Precision Loupe zoom factor (1.5 - 5.0, step 0.5) */
+  readonly loupeZoom: number;
+  /** Invisible cursor proximity boost radius in CSS pixels (60 - 180) */
+  readonly proximityRadiusPx: number;
+  /** Baseline idle snap dot opacity (0.0 - 0.85) */
+  readonly baselineDotOpacity: number;
+  /** Outline hovered coplanar face cluster and elevate its snap points */
+  readonly faceAutoReveal: boolean;
+  /** Draw subtle dashed tether from cursor to locked snap target */
+  readonly showTether: boolean;
+  /** Draw depth-tested 3D Angle Plane surface & intersection seams in Ang mode */
+  readonly showAnglePlane: boolean;
+}
+
+export const DEFAULT_MEASURE_SNAP_FILTERS: MeasureSnapFilters = {
+  vertex: true,
+  midpoint: true,
+  center: true,
+  rim: true,
+  faceCenter: true,
+};
+
+export const DEFAULT_MEASURE_VISUAL_SETTINGS: MeasureVisualSettings = {
+  filters: DEFAULT_MEASURE_SNAP_FILTERS,
+  lineWidth: 2.5,
+  loupeEnabled: false,
+  loupeZoom: 2.5,
+  proximityRadiusPx: 110,
+  baselineDotOpacity: 0.5,
+  faceAutoReveal: true,
+  showTether: true,
+  showAnglePlane: true,
+};
 
 export const MAX_KEPT_MEASUREMENTS = 5;
 
@@ -42,6 +90,7 @@ export interface ThreePointAngleResult {
   readonly reflexAngleDeg: number;
   readonly arm1Length: number;
   readonly arm2Length: number;
+  readonly planeLabel?: string;
 }
 
 export interface KeptMeasurement {
@@ -53,6 +102,7 @@ export interface KeptMeasurement {
   readonly distance: number | null;
   readonly angleDeg?: number | null;
   readonly circleDiameter?: number | null;
+  readonly radiusMm?: number | null;
   readonly label: string;
   readonly anchor: Vec3;
   readonly is2d?: boolean;
@@ -77,11 +127,41 @@ export interface FeatureEdgeMidpoint {
   readonly dihedralDeg: number;
 }
 
+export interface PlanarFaceCluster {
+  readonly id: number;
+  readonly centroid: Vec3;
+  readonly normal: Vec3;
+  readonly area: number;
+  readonly triangleIndices: readonly number[];
+  readonly boundaryEdges: readonly (readonly [Vec3, Vec3])[];
+}
+
+export interface CircleRadiusResult {
+  readonly circle: DetectedCircleFeature;
+  readonly radius: number;
+  readonly diameter: number;
+  readonly relation: 'center_to_rim' | 'rim_to_center';
+}
+
+export interface AnglePlaneGeometry {
+  readonly planeLabel: string;
+  readonly normal: Vec3 | null;
+  readonly planeTriangles: Float32Array;
+  readonly planeGridLines: Float32Array;
+  readonly arcSectorTriangles: Float32Array;
+  readonly arcCurvePoints: readonly Vec3[];
+  readonly seamLines: Float32Array;
+  readonly badgeAnchor: Vec3;
+}
+
 export interface MeshMeasureCache {
   readonly bvh: FlatBvh | null;
   readonly uniqueVertices: Float32Array;
+  readonly sharpVertices: Float32Array;
   readonly featureMidpoints: readonly FeatureEdgeMidpoint[];
   readonly circles: readonly DetectedCircleFeature[];
+  readonly faceClusters: readonly PlanarFaceCluster[];
+  readonly triToFaceCluster: Int32Array;
 }
 
 export interface SnappedMeasurePoint {
@@ -91,7 +171,14 @@ export interface SnappedMeasurePoint {
   readonly geometricNormal: Vec3;
   readonly triangleIndex: number;
   readonly circle?: DetectedCircleFeature;
+  readonly faceClusterId?: number;
   readonly edgeEndpoints?: readonly [Vec3, Vec3];
+}
+
+export interface SnapHitOptions {
+  readonly filters?: Partial<MeasureSnapFilters>;
+  /** When P1 is already a circle center, bias rim snapping on that circle so Cen->Rim measures Radius cleanly */
+  readonly preferRimForCircleId?: number | null;
 }
 
 export interface CirclePairSpacing {
@@ -141,7 +228,9 @@ export const MEAS_PARALLEL_DOT_THRESHOLD = 0.99999; // ~0.256 deg
 export const MEAS_NEAR_PARALLEL_DEG = 1.8;
 export const MEAS_SNAP_VERTEX_PX = 12;
 export const MEAS_SNAP_CENTER_PX = 11;
+export const MEAS_SNAP_RIM_PX = 10;
 export const MEAS_SNAP_MIDPOINT_PX = 10;
+export const MEAS_SNAP_FACE_CENTER_PX = 11;
 
 const MEAS_RAD_TO_DEG = 180 / Math.PI;
 const MEAS_MM_PER_INCH = 25.4;
@@ -559,11 +648,121 @@ function measDetectCircleFeatures(
   return circles;
 }
 
+function measExtractPlanarFaceClusters(
+  positions: Float32Array,
+  uniqueVertices: Float32Array,
+  triCount: number,
+  edgeByKey: Map<string, MeasEdgeRecord>
+): { faceClusters: PlanarFaceCluster[]; triToFaceCluster: Int32Array } {
+  const triToFaceCluster = new Int32Array(triCount);
+  triToFaceCluster.fill(-1);
+  if (triCount === 0) {
+    return { faceClusters: [], triToFaceCluster };
+  }
+
+  // Build coplanar triangle adjacency (dihedral <= 2 deg)
+  const coplanarAdj: number[][] = Array.from({ length: triCount }, () => []);
+  const boundaryByTri: Array<Array<[number, number]>> = Array.from({ length: triCount }, () => []);
+
+  for (const rec of edgeByKey.values()) {
+    if (rec.triB >= 0 && rec.dihedralDeg <= 2.0) {
+      coplanarAdj[rec.triA].push(rec.triB);
+      coplanarAdj[rec.triB].push(rec.triA);
+    } else {
+      boundaryByTri[rec.triA].push([rec.lo, rec.hi]);
+      if (rec.triB >= 0) {
+        boundaryByTri[rec.triB].push([rec.lo, rec.hi]);
+      }
+    }
+  }
+
+  const faceClusters: PlanarFaceCluster[] = [];
+  const queue: number[] = [];
+
+  for (let start = 0; start < triCount; start++) {
+    if (triToFaceCluster[start] >= 0) continue;
+    const clusterId = faceClusters.length;
+    triToFaceCluster[start] = clusterId;
+    queue.length = 0;
+    queue.push(start);
+
+    const triIndices: number[] = [];
+    let areaSum = 0;
+    let cx = 0;
+    let cy = 0;
+    let cz = 0;
+    let nx = 0;
+    let ny = 0;
+    let nz = 0;
+    const boundaryEdges: Array<readonly [Vec3, Vec3]> = [];
+
+    for (let qi = 0; qi < queue.length; qi++) {
+      const t = queue[qi];
+      triIndices.push(t);
+      const base = t * 9;
+      const ax = positions[base], ay = positions[base + 1], az = positions[base + 2];
+      const bx = positions[base + 3], by = positions[base + 4], bz = positions[base + 5];
+      const cx0 = positions[base + 6], cy0 = positions[base + 7], cz0 = positions[base + 8];
+      const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+      const e2x = cx0 - ax, e2y = cy0 - ay, e2z = cz0 - az;
+      const crx = e1y * e2z - e1z * e2y;
+      const cry = e1z * e2x - e1x * e2z;
+      const crz = e1x * e2y - e1y * e2x;
+      const triArea = 0.5 * Math.hypot(crx, cry, crz);
+      if (triArea > 1e-9) {
+        areaSum += triArea;
+        cx += ((ax + bx + cx0) / 3) * triArea;
+        cy += ((ay + by + cy0) / 3) * triArea;
+        cz += ((az + bz + cz0) / 3) * triArea;
+        nx += crx;
+        ny += cry;
+        nz += crz;
+      }
+
+      const bEdges = boundaryByTri[t];
+      for (let bi = 0; bi < bEdges.length; bi++) {
+        const [lo, hi] = bEdges[bi];
+        boundaryEdges.push([measGetVertex(uniqueVertices, lo), measGetVertex(uniqueVertices, hi)]);
+      }
+
+      const neighbors = coplanarAdj[t];
+      for (let ni = 0; ni < neighbors.length; ni++) {
+        const nb = neighbors[ni];
+        if (triToFaceCluster[nb] < 0) {
+          triToFaceCluster[nb] = clusterId;
+          queue.push(nb);
+        }
+      }
+    }
+
+    if (areaSum > 1e-6) {
+      const nLen = Math.hypot(nx, ny, nz);
+      const normal: Vec3 = nLen > 1e-9 ? [nx / nLen, ny / nLen, nz / nLen] : [0, 0, 1];
+      faceClusters.push({
+        id: clusterId,
+        centroid: [cx / areaSum, cy / areaSum, cz / areaSum],
+        normal,
+        area: areaSum,
+        triangleIndices: triIndices,
+        boundaryEdges,
+      });
+    } else {
+      for (let ti = 0; ti < triIndices.length; ti++) {
+        triToFaceCluster[triIndices[ti]] = -1;
+      }
+    }
+  }
+
+  return { faceClusters, triToFaceCluster };
+}
+
 /**
  * Lazily builds the per-mesh measurement acceleration & feature cache:
  * - Flat binary midpoint BVH (when triangleCount > 2_000)
  * - Dihedral-filtered sharp edges (> 15 deg) for midpoint snapping (skips 50% flat CSG diagonals)
+ * - Sharp corner vertices for clean baseline snap dots
  * - Plane-constrained crease-loop circles/holes (N >= 8)
+ * - Coplanar face clusters for Surface Geometric Centers (`Fac`) & Face Auto-Reveal
  */
 export function buildMeshMeasureCache(mesh: ParsedMesh): MeshMeasureCache {
   const { uniqueVertices, triIndices } = measExtractIndexedGeometry(mesh);
@@ -608,6 +807,7 @@ export function buildMeshMeasureCache(mesh: ParsedMesh): MeshMeasureCache {
 
   const featureMidpoints: FeatureEdgeMidpoint[] = [];
   const creaseEdges: MeasEdgeRecord[] = [];
+  const sharpVtxCounts = new Map<number, number>();
 
   for (const rec of edgeByKey.values()) {
     if (rec.dihedralDeg > MEAS_SHARP_EDGE_MIN_DEG) {
@@ -619,6 +819,8 @@ export function buildMeshMeasureCache(mesh: ParsedMesh): MeshMeasureCache {
         b,
         dihedralDeg: rec.dihedralDeg,
       });
+      sharpVtxCounts.set(rec.lo, (sharpVtxCounts.get(rec.lo) ?? 0) + 1);
+      sharpVtxCounts.set(rec.hi, (sharpVtxCounts.get(rec.hi) ?? 0) + 1);
     }
     if (rec.dihedralDeg > MEAS_CREASE_LOOP_MIN_DEG) {
       creaseEdges.push(rec);
@@ -632,11 +834,37 @@ export function buildMeshMeasureCache(mesh: ParsedMesh): MeshMeasureCache {
     mesh.bounds.radius
   );
 
+  // Build sharp corner vertex list (vertices touching >= 3 sharp edges, or >= 1 if few corners)
+  const cornerIds: number[] = [];
+  for (const [vid, count] of sharpVtxCounts.entries()) {
+    if (count >= 3) cornerIds.push(vid);
+  }
+  if (cornerIds.length === 0) {
+    for (const vid of sharpVtxCounts.keys()) cornerIds.push(vid);
+  }
+  const sharpVertices = new Float32Array(cornerIds.length * 3);
+  for (let i = 0; i < cornerIds.length; i++) {
+    const base = cornerIds[i] * 3;
+    sharpVertices[i * 3] = uniqueVertices[base];
+    sharpVertices[i * 3 + 1] = uniqueVertices[base + 1];
+    sharpVertices[i * 3 + 2] = uniqueVertices[base + 2];
+  }
+
+  const { faceClusters, triToFaceCluster } = measExtractPlanarFaceClusters(
+    mesh.positions,
+    uniqueVertices,
+    triCount,
+    edgeByKey
+  );
+
   return {
     bvh,
     uniqueVertices,
+    sharpVertices: sharpVertices.length > 0 ? sharpVertices : uniqueVertices,
     featureMidpoints,
     circles,
+    faceClusters,
+    triToFaceCluster,
   };
 }
 
@@ -666,17 +894,46 @@ export function computeMmPerPixelAtPoint(
 }
 
 /**
- * Snaps a raw surface hit to the highest-priority CAD target within dynamic screen-space
- * pixel radii (`Vtx` 12px > `Cen` 11px > `Mid` 10px > `Surf`).
+ * Projects `rawPoint` onto the exact mathematical 3D perimeter of `circle`.
+ */
+export function projectPointOntoCircleRim(rawPoint: Vec3, circle: DetectedCircleFeature): Vec3 {
+  const rel = vec3Sub(rawPoint, circle.center);
+  const nDot = vec3Dot(rel, circle.normal);
+  const inPlane: Vec3 = [
+    rel[0] - circle.normal[0] * nDot,
+    rel[1] - circle.normal[1] * nDot,
+    rel[2] - circle.normal[2] * nDot,
+  ];
+  const rLen = vec3Length(inPlane);
+  if (rLen < 1e-6) {
+    return circle.rimPoints[0] ?? [circle.center[0] + circle.radius, circle.center[1], circle.center[2]];
+  }
+  const scale = circle.radius / rLen;
+  return [
+    circle.center[0] + inPlane[0] * scale,
+    circle.center[1] + inPlane[1] * scale,
+    circle.center[2] + inPlane[2] * scale,
+  ];
+}
+
+/**
+ * Snaps a raw surface hit to the highest-priority enabled CAD target within dynamic screen-space
+ * pixel radii (`Vtx` 12px, `Cen` 11px, `Fac` 11px, `Rim` 10px, `Mid` 10px > `Surf`).
  * When `snapEnabled` is false, always returns the raw surface hit.
  */
 export function snapMeasurementHit(
   hit: RaycastHit,
   cache: MeshMeasureCache,
   mmPerPx: number,
-  snapEnabled: boolean
+  snapEnabled: boolean,
+  options?: SnapHitOptions
 ): SnappedMeasurePoint {
   const geometricNormal: Vec3 = hit.geometricNormal ?? [0, 0, 1];
+  const hitFaceClusterId =
+    hit.triangleIndex >= 0 && hit.triangleIndex < cache.triToFaceCluster.length
+      ? cache.triToFaceCluster[hit.triangleIndex]
+      : -1;
+
   if (!snapEnabled) {
     return {
       point: hit.point,
@@ -684,79 +941,129 @@ export function snapMeasurementHit(
       snapKind: 'surface',
       geometricNormal,
       triangleIndex: hit.triangleIndex,
+      ...(hitFaceClusterId >= 0 ? { faceClusterId: hitFaceClusterId } : {}),
     };
   }
 
+  const filters: MeasureSnapFilters = {
+    vertex: options?.filters?.vertex ?? true,
+    midpoint: options?.filters?.midpoint ?? true,
+    center: options?.filters?.center ?? true,
+    rim: options?.filters?.rim ?? true,
+    faceCenter: options?.filters?.faceCenter ?? true,
+  };
+  const preferRimCircleId = options?.preferRimForCircleId ?? null;
+
   const vtxRadius = MEAS_SNAP_VERTEX_PX * mmPerPx;
   const cenRadius = MEAS_SNAP_CENTER_PX * mmPerPx;
+  const rimRadius = MEAS_SNAP_RIM_PX * mmPerPx;
   const midRadius = MEAS_SNAP_MIDPOINT_PX * mmPerPx;
+  const facRadius = MEAS_SNAP_FACE_CENTER_PX * mmPerPx;
 
-  // 1. Check circle centers first if hovering near a circle rim OR center
+  // 1. Check circle centers & continuous circle rims
   let bestCircle: DetectedCircleFeature | null = null;
   let bestCircleDist = Infinity;
+  let bestRimCircle: DetectedCircleFeature | null = null;
+  let bestRimDist = Infinity;
+
   for (const circle of cache.circles) {
     const centerDist = vec3Distance(hit.point, circle.center);
-    if (centerDist <= cenRadius && centerDist < bestCircleDist) {
+    if (filters.center && centerDist <= cenRadius && centerDist < bestCircleDist) {
       bestCircleDist = centerDist;
       bestCircle = circle;
-      continue;
     }
-    // Check if hovering within rim band of this circle (enables 1-click hole center snap on rim!)
     const planeDist = Math.abs(vec3Dot(vec3Sub(hit.point, circle.center), circle.normal));
     if (planeDist <= vtxRadius) {
       const radialVec = vec3Sub(hit.point, circle.center);
       const radialDist = Math.sqrt(Math.max(0, vec3Dot(radialVec, radialVec) - planeDist * planeDist));
       const rimDelta = Math.abs(radialDist - circle.radius);
-      if (rimDelta <= cenRadius && rimDelta < bestCircleDist) {
+      if (filters.rim && rimDelta <= rimRadius && rimDelta < bestRimDist) {
+        bestRimDist = rimDelta;
+        bestRimCircle = circle;
+      }
+      if (filters.center && rimDelta <= cenRadius && rimDelta < bestCircleDist) {
         bestCircleDist = rimDelta;
         bestCircle = circle;
       }
     }
   }
 
-  // 2. Check nearest vertex (triangle vertices first, then uniqueVertices for sliver triangles)
+  // When P1 is already this circle's center (or center filter is disabled), snap directly to the Rim for Radius!
+  if (
+    bestRimCircle &&
+    (preferRimCircleId === bestRimCircle.id || !filters.center)
+  ) {
+    return {
+      point: projectPointOntoCircleRim(hit.point, bestRimCircle),
+      rawPoint: hit.point,
+      snapKind: 'rim',
+      geometricNormal: bestRimCircle.normal,
+      triangleIndex: hit.triangleIndex,
+      circle: bestRimCircle,
+      ...(hitFaceClusterId >= 0 ? { faceClusterId: hitFaceClusterId } : {}),
+    };
+  }
+
+  // 2. Check nearest vertex
   let bestVtx: Vec3 | null = null;
   let bestVtxDist = vtxRadius;
-  if (hit.triVertices) {
-    for (const v of hit.triVertices) {
-      const d = vec3Distance(hit.point, v);
-      if (d <= bestVtxDist) {
-        bestVtxDist = d;
-        bestVtx = v;
+  if (filters.vertex) {
+    if (hit.triVertices) {
+      for (const v of hit.triVertices) {
+        const d = vec3Distance(hit.point, v);
+        if (d <= bestVtxDist) {
+          bestVtxDist = d;
+          bestVtx = v;
+        }
       }
     }
-  }
-  const uv = cache.uniqueVertices;
-  const hx = hit.point[0], hy = hit.point[1], hz = hit.point[2];
-  const vtxSqLimit = bestVtxDist * bestVtxDist;
-  let bestSq = vtxSqLimit;
-  for (let i = 0; i < uv.length; i += 3) {
-    const dx = uv[i] - hx;
-    const dy = uv[i + 1] - hy;
-    const dz = uv[i + 2] - hz;
-    const sq = dx * dx + dy * dy + dz * dz;
-    if (sq < bestSq) {
-      bestSq = sq;
-      bestVtx = [uv[i], uv[i + 1], uv[i + 2]];
+    const uv = cache.uniqueVertices;
+    const hx = hit.point[0], hy = hit.point[1], hz = hit.point[2];
+    const vtxSqLimit = bestVtxDist * bestVtxDist;
+    let bestSq = vtxSqLimit;
+    for (let i = 0; i < uv.length; i += 3) {
+      const dx = uv[i] - hx;
+      const dy = uv[i + 1] - hy;
+      const dz = uv[i + 2] - hz;
+      const sq = dx * dx + dy * dy + dz * dz;
+      if (sq < bestSq) {
+        bestSq = sq;
+        bestVtx = [uv[i], uv[i + 1], uv[i + 2]];
+      }
     }
-  }
-  if (bestVtx) {
-    bestVtxDist = Math.sqrt(bestSq);
+    if (bestVtx) {
+      bestVtxDist = Math.sqrt(bestSq);
+    }
   }
 
   // 3. Check dihedral-filtered edge midpoints (> 15 deg)
   let bestMid: FeatureEdgeMidpoint | null = null;
   let bestMidDist = midRadius;
-  for (const edge of cache.featureMidpoints) {
-    const d = vec3Distance(hit.point, edge.midpoint);
-    if (d <= bestMidDist) {
-      bestMidDist = d;
-      bestMid = edge;
+  if (filters.midpoint) {
+    for (const edge of cache.featureMidpoints) {
+      const d = vec3Distance(hit.point, edge.midpoint);
+      if (d <= bestMidDist) {
+        bestMidDist = d;
+        bestMid = edge;
+      }
     }
   }
 
-  // Priority: Circle center when directly on a circle rim (within 70% of radius) OR closer than vertex;
-  // otherwise Vertex > Circle Center > Midpoint > Surface.
+  // 4. Check planar surface geometric centers (`Fac`)
+  let bestFace: PlanarFaceCluster | null = null;
+  let bestFaceDist = facRadius;
+  if (filters.faceCenter) {
+    for (const fc of cache.faceClusters) {
+      const d = vec3Distance(hit.point, fc.centroid);
+      if (d <= bestFaceDist) {
+        bestFaceDist = d;
+        bestFace = fc;
+      }
+    }
+  }
+
+  // Priority: Circle center when directly on a circle rim (within 65% of radius) OR closer than vertex;
+  // otherwise Vertex > Circle Center > Face Center > Midpoint > Circle Rim > Surface.
   if (bestCircle && (!bestVtx || bestCircleDist <= vtxRadius * 0.65)) {
     return {
       point: bestCircle.center,
@@ -765,6 +1072,7 @@ export function snapMeasurementHit(
       geometricNormal: bestCircle.normal,
       triangleIndex: hit.triangleIndex,
       circle: bestCircle,
+      ...(hitFaceClusterId >= 0 ? { faceClusterId: hitFaceClusterId } : {}),
     };
   }
   if (bestVtx) {
@@ -774,6 +1082,7 @@ export function snapMeasurementHit(
       snapKind: 'vertex',
       geometricNormal,
       triangleIndex: hit.triangleIndex,
+      ...(hitFaceClusterId >= 0 ? { faceClusterId: hitFaceClusterId } : {}),
     };
   }
   if (bestCircle) {
@@ -784,6 +1093,17 @@ export function snapMeasurementHit(
       geometricNormal: bestCircle.normal,
       triangleIndex: hit.triangleIndex,
       circle: bestCircle,
+      ...(hitFaceClusterId >= 0 ? { faceClusterId: hitFaceClusterId } : {}),
+    };
+  }
+  if (bestFace) {
+    return {
+      point: bestFace.centroid,
+      rawPoint: hit.point,
+      snapKind: 'face_center',
+      geometricNormal: bestFace.normal,
+      triangleIndex: hit.triangleIndex,
+      faceClusterId: bestFace.id,
     };
   }
   if (bestMid) {
@@ -794,6 +1114,18 @@ export function snapMeasurementHit(
       geometricNormal,
       triangleIndex: hit.triangleIndex,
       edgeEndpoints: [bestMid.a, bestMid.b],
+      ...(hitFaceClusterId >= 0 ? { faceClusterId: hitFaceClusterId } : {}),
+    };
+  }
+  if (bestRimCircle) {
+    return {
+      point: projectPointOntoCircleRim(hit.point, bestRimCircle),
+      rawPoint: hit.point,
+      snapKind: 'rim',
+      geometricNormal: bestRimCircle.normal,
+      triangleIndex: hit.triangleIndex,
+      circle: bestRimCircle,
+      ...(hitFaceClusterId >= 0 ? { faceClusterId: hitFaceClusterId } : {}),
     };
   }
 
@@ -803,6 +1135,7 @@ export function snapMeasurementHit(
     snapKind: 'surface',
     geometricNormal,
     triangleIndex: hit.triangleIndex,
+    ...(hitFaceClusterId >= 0 ? { faceClusterId: hitFaceClusterId } : {}),
   };
 }
 
@@ -1171,4 +1504,292 @@ export function nextKeptMeasurementId(existing: readonly KeptMeasurement[]): str
     if (!used.has(id)) return id;
   }
   return null;
+}
+
+/**
+ * Detects whether a 2-Pt measurement between two snapped points measures the radius
+ * (`Center <-> Rim`) of the same detected circle feature.
+ */
+export function detectCircleRadiusMeasurement(
+  p1Kind: MeasureSnapKind | null,
+  p1Circle: DetectedCircleFeature | null,
+  p2Kind: MeasureSnapKind | null,
+  p2Circle: DetectedCircleFeature | null
+): CircleRadiusResult | null {
+  if (!p1Circle || !p2Circle || p1Circle.id !== p2Circle.id) return null;
+  if (p1Kind === 'center' && p2Kind === 'rim') {
+    return {
+      circle: p1Circle,
+      radius: p1Circle.radius,
+      diameter: p1Circle.diameter,
+      relation: 'center_to_rim',
+    };
+  }
+  if (p1Kind === 'rim' && p2Kind === 'center') {
+    return {
+      circle: p1Circle,
+      radius: p1Circle.radius,
+      diameter: p1Circle.diameter,
+      relation: 'rim_to_center',
+    };
+  }
+  return null;
+}
+
+/**
+ * Classifies the 3D plane formed by `(p1, apex, p2)` into a concise CAD label.
+ */
+export function classifyAnglePlaneLabel(normal: Vec3 | null, apex: Vec3): string {
+  if (!normal) return 'Collinear';
+  const ax = Math.abs(normal[0]);
+  const ay = Math.abs(normal[1]);
+  const az = Math.abs(normal[2]);
+  if (az > 0.995) return `XY Plane (Z=${apex[2].toFixed(1)})`;
+  if (ay > 0.995) return `XZ Plane (Y=${apex[1].toFixed(1)})`;
+  if (ax > 0.995) return `YZ Plane (X=${apex[0].toFixed(1)})`;
+  return 'Oblique 3D Plane';
+}
+
+function measClipSegmentToAngleTriangle(
+  q0: Vec3,
+  q1: Vec3,
+  apex: Vec3,
+  a: Vec3,
+  b: Vec3,
+  d00: number,
+  d01: number,
+  d11: number,
+  denom: number
+): [Vec3, Vec3] | null {
+  const w0 = vec3Sub(q0, apex);
+  const u0 = (d11 * vec3Dot(w0, a) - d01 * vec3Dot(w0, b)) / denom;
+  const v0 = (d00 * vec3Dot(w0, b) - d01 * vec3Dot(w0, a)) / denom;
+  const w1 = vec3Sub(q1, apex);
+  const u1 = (d11 * vec3Dot(w1, a) - d01 * vec3Dot(w1, b)) / denom;
+  const v1 = (d00 * vec3Dot(w1, b) - d01 * vec3Dot(w1, a)) / denom;
+
+  let t0 = 0;
+  let t1 = 1;
+  const constraints: Array<[number, number]> = [
+    [u0, u1 - u0],
+    [v0, v1 - v0],
+    [1 - u0 - v0, -(u1 - u0) - (v1 - v0)],
+  ];
+  for (let i = 0; i < constraints.length; i++) {
+    const [val0, dVal] = constraints[i];
+    const p = -dVal;
+    const q = val0 + 0.004;
+    if (Math.abs(p) < 1e-8) {
+      if (q < 0) return null;
+    } else {
+      const t = q / p;
+      if (p < 0) {
+        if (t > t1) return null;
+        if (t > t0) t0 = t;
+      } else {
+        if (t < t0) return null;
+        if (t < t1) t1 = t;
+      }
+    }
+  }
+  if (t1 - t0 < 1e-4) return null;
+  const dq = vec3Sub(q1, q0);
+  return [vec3Add(q0, vec3Scale(dq, t0)), vec3Add(q0, vec3Scale(dq, t1))];
+}
+
+/**
+ * Computes the complete 3D Angle Plane surface geometry for `(p1, apex, p2)`:
+ * - Translucent plane triangle (`planeTriangles`)
+ * - 3D in-plane grid lines (`planeGridLines`)
+ * - 3D circular arc sector (`arcSectorTriangles`) & rim curve (`arcCurvePoints`)
+ * - Analytical plane-vs-mesh intersection seam lines (`seamLines`) clipped inside the angle triangle
+ */
+export function computeAnglePlaneGeometry(
+  p1: Vec3,
+  apex: Vec3,
+  p2: Vec3,
+  meshPositions?: Float32Array | null,
+  gridSubdivisions = 5,
+  arcSegments = 24
+): AnglePlaneGeometry | null {
+  const a = vec3Sub(p1, apex);
+  const b = vec3Sub(p2, apex);
+  const la = vec3Length(a);
+  const lb = vec3Length(b);
+  if (la < 1e-6 || lb < 1e-6) return null;
+
+  const ua: Vec3 = [a[0] / la, a[1] / la, a[2] / la];
+  const ub: Vec3 = [b[0] / lb, b[1] / lb, b[2] / lb];
+  const dot = Math.max(-1, Math.min(1, vec3Dot(ua, ub)));
+  const rad = Math.acos(dot);
+
+  const cross = vec3Cross(ua, ub);
+  const crossLen = vec3Length(cross);
+  const normal: Vec3 | null =
+    crossLen > 1e-6 ? [cross[0] / crossLen, cross[1] / crossLen, cross[2] / crossLen] : null;
+  const planeLabel = classifyAnglePlaneLabel(normal, apex);
+
+  const planeTriangles = new Float32Array([
+    p1[0], p1[1], p1[2],
+    apex[0], apex[1], apex[2],
+    p2[0], p2[1], p2[2],
+  ]);
+
+  // 3D in-plane grid lines parallel to both legs
+  const gridArr: number[] = [];
+  const steps = Math.max(2, Math.min(10, Math.floor(gridSubdivisions)));
+  for (let i = 1; i < steps; i++) {
+    const t = i / steps;
+    const aStart = vec3Add(apex, vec3Scale(a, t));
+    const aEnd = vec3Add(aStart, vec3Scale(b, 1 - t));
+    gridArr.push(aStart[0], aStart[1], aStart[2], aEnd[0], aEnd[1], aEnd[2]);
+
+    const bStart = vec3Add(apex, vec3Scale(b, t));
+    const bEnd = vec3Add(bStart, vec3Scale(a, 1 - t));
+    gridArr.push(bStart[0], bStart[1], bStart[2], bEnd[0], bEnd[1], bEnd[2]);
+  }
+
+  // Orthonormal in-plane second basis vector for true 3D arc sector
+  const proj = vec3Sub(ub, vec3Scale(ua, dot));
+  const projLen = vec3Length(proj);
+  let vOrtho: Vec3 | null = null;
+  if (projLen > 1e-6) {
+    vOrtho = [proj[0] / projLen, proj[1] / projLen, proj[2] / projLen];
+  }
+
+  const arcR = Math.min(la, lb) * 0.30;
+  const arcCurvePoints: Vec3[] = [];
+  const sectorArr: number[] = [];
+  let badgeAnchor: Vec3 = [apex[0], apex[1], apex[2]];
+
+  if (vOrtho && rad > 1e-4) {
+    const segs = Math.max(6, Math.min(48, Math.floor(arcSegments)));
+    for (let i = 0; i <= segs; i++) {
+      const theta = (i / segs) * rad;
+      const dir = vec3Add(vec3Scale(ua, Math.cos(theta)), vec3Scale(vOrtho, Math.sin(theta)));
+      const pt = vec3Add(apex, vec3Scale(dir, arcR));
+      arcCurvePoints.push(pt);
+      if (i > 0) {
+        const prev = arcCurvePoints[i - 1];
+        sectorArr.push(
+          apex[0], apex[1], apex[2],
+          prev[0], prev[1], prev[2],
+          pt[0], pt[1], pt[2]
+        );
+      }
+    }
+    const halfT = rad * 0.5;
+    const bis = vec3Add(vec3Scale(ua, Math.cos(halfT)), vec3Scale(vOrtho, Math.sin(halfT)));
+    badgeAnchor = vec3Add(apex, vec3Scale(bis, arcR * 1.45));
+  }
+
+  // Analytical plane-vs-mesh intersection seams clipped inside the angle triangle
+  const seamArr: number[] = [];
+  if (normal && meshPositions && meshPositions.length >= 9) {
+    const dPlane = vec3Dot(normal, apex);
+    const d00 = vec3Dot(a, a);
+    const d01 = vec3Dot(a, b);
+    const d11 = vec3Dot(b, b);
+    const denom = d00 * d11 - d01 * d01;
+    if (Math.abs(denom) > 1e-6) {
+      const triCount = Math.floor(meshPositions.length / 9);
+      // Cap seam iteration on gigantic meshes to keep interactive 60fps
+      const maxTris = Math.min(triCount, 60_000);
+      for (let t = 0; t < maxTris; t++) {
+        const base = t * 9;
+        const v0: Vec3 = [meshPositions[base], meshPositions[base + 1], meshPositions[base + 2]];
+        const v1: Vec3 = [meshPositions[base + 3], meshPositions[base + 4], meshPositions[base + 5]];
+        const v2: Vec3 = [meshPositions[base + 6], meshPositions[base + 7], meshPositions[base + 8]];
+
+        const ds0 = vec3Dot(normal, v0) - dPlane;
+        const ds1 = vec3Dot(normal, v1) - dPlane;
+        const ds2 = vec3Dot(normal, v2) - dPlane;
+
+        // Fast reject: all vertices strictly on same side of plane
+        if ((ds0 > 1e-5 && ds1 > 1e-5 && ds2 > 1e-5) || (ds0 < -1e-5 && ds1 < -1e-5 && ds2 < -1e-5)) {
+          continue;
+        }
+        // Skip triangles coplanar with the angle plane
+        const tn = measComputeTriangleNormal(meshPositions, t);
+        if (Math.abs(vec3Dot(tn, normal)) > 0.992) {
+          continue;
+        }
+
+        const triPts: [Vec3, Vec3, Vec3] = [v0, v1, v2];
+        const ds: [number, number, number] = [ds0, ds1, ds2];
+        const hits: Vec3[] = [];
+        for (let i = 0; i < 3; i++) {
+          const j = (i + 1) % 3;
+          if ((ds[i] > 0 && ds[j] < 0) || (ds[i] < 0 && ds[j] > 0)) {
+            const frac = ds[i] / (ds[i] - ds[j]);
+            hits.push(vec3Add(triPts[i], vec3Scale(vec3Sub(triPts[j], triPts[i]), frac)));
+          } else if (Math.abs(ds[i]) <= 1e-5) {
+            hits.push(triPts[i]);
+          }
+        }
+        if (hits.length >= 2) {
+          const clipped = measClipSegmentToAngleTriangle(
+            hits[0],
+            hits[1],
+            apex,
+            a,
+            b,
+            d00,
+            d01,
+            d11,
+            denom
+          );
+          if (clipped) {
+            seamArr.push(
+              clipped[0][0], clipped[0][1], clipped[0][2],
+              clipped[1][0], clipped[1][1], clipped[1][2]
+            );
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    planeLabel,
+    normal,
+    planeTriangles,
+    planeGridLines: new Float32Array(gridArr),
+    arcSectorTriangles: new Float32Array(sectorArr),
+    arcCurvePoints,
+    seamLines: new Float32Array(seamArr),
+    badgeAnchor,
+  };
+}
+
+/**
+ * Computes 4-tier Mark 7 snap marker opacity & scale:
+ * Tier 1: Baseline compact dots (`baselineDotOpacity`)
+ * Tier 2: Face Auto-Reveal elevation (`onHoveredFace`)
+ * Tier 3: Invisible Proximity Boost (`cursorDistPx <= proximityRadiusPx`)
+ * Tier 4: Magnetic Lock (`isLocked`)
+ */
+export function computeSnapMarkerVisibility(
+  settings: Pick<MeasureVisualSettings, 'baselineDotOpacity' | 'faceAutoReveal' | 'proximityRadiusPx'>,
+  isLocked: boolean,
+  onHoveredFace: boolean,
+  cursorDistPx: number
+): { opacity: number; scale: number } {
+  if (isLocked) {
+    return { opacity: 1.0, scale: 1.22 };
+  }
+  let opacity = Math.max(0, Math.min(0.85, settings.baselineDotOpacity));
+  let scale = 0.56;
+
+  if (settings.faceAutoReveal && onHoveredFace) {
+    opacity = Math.max(opacity, 0.92);
+    scale = Math.max(scale, 0.98);
+  }
+  const radius = Math.max(20, settings.proximityRadiusPx);
+  if (Number.isFinite(cursorDistPx) && cursorDistPx <= radius) {
+    const proxT = Math.max(0, 1 - cursorDistPx / radius);
+    opacity = Math.max(opacity, Math.min(1.0, 0.55 + proxT * 0.5));
+    scale = Math.max(scale, 0.88 + proxT * 0.27);
+  }
+  return { opacity, scale };
 }

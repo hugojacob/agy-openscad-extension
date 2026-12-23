@@ -56,20 +56,28 @@ import {
 import {
   applyAxisLock,
   buildMeshMeasureCache,
+  computeAnglePlaneGeometry,
   computeCirclePairSpacing,
   computeFaceAngleAndClearance,
   computeMmPerPixelAtPoint,
+  computeSnapMarkerVisibility,
   computeThreePointAngle,
+  DEFAULT_MEASURE_SNAP_FILTERS,
+  DEFAULT_MEASURE_VISUAL_SETTINGS,
+  detectCircleRadiusMeasurement,
   measureWallThickness,
   snapMeasurementHit,
   tessellateAngleArc,
+  type AnglePlaneGeometry,
   type CirclePairSpacing,
+  type CircleRadiusResult,
   type DetectedCircleFeature,
   type FaceAngleResult,
   type KeptMeasurement,
   type MeasureAxisLock,
   type MeasureSnapKind,
   type MeasureSubMode,
+  type MeasureVisualSettings,
   type MeshMeasureCache,
   type WallThicknessResult,
 } from '../shared/cadMeasure.ts';
@@ -91,9 +99,11 @@ export interface MeasurementState {
   circle1?: DetectedCircleFeature | null;
   circle2?: DetectedCircleFeature | null;
   circlePairSpacing?: CirclePairSpacing | null;
+  radiusResult?: CircleRadiusResult | null;
   faceAngle?: FaceAngleResult | null;
   angleDeg?: number | null;
   reflexAngleDeg?: number | null;
+  anglePlaneLabel?: string | null;
   angleMessage?: string | null;
   wallResult?: WallThicknessResult | null;
   wallMessage?: string | null;
@@ -105,14 +115,62 @@ export interface MeasureHoverState {
   point: Vec3;
   screenX: number;
   screenY: number;
+  cursorX?: number;
+  cursorY?: number;
   snapKind: MeasureSnapKind;
   mode: MeasureSubMode;
   liveDistance: number | null;
   wallResult?: WallThicknessResult | null;
   wallSourceLabel?: string | null;
   circle?: DetectedCircleFeature | null;
+  radiusResult?: CircleRadiusResult | null;
+  anglePlaneLabel?: string | null;
+  faceClusterId?: number | null;
   p1Screen?: { x: number; y: number } | null;
   highPolyHoverDisabled?: boolean;
+}
+
+export interface MeasureOverlayCandidate {
+  readonly kind: MeasureSnapKind;
+  readonly x: number;
+  readonly y: number;
+  readonly opacity: number;
+  readonly scale: number;
+  readonly locked: boolean;
+}
+
+export interface MeasureOverlayCircleRim {
+  readonly id: number;
+  readonly points: readonly (readonly [number, number])[];
+  readonly highlighted: boolean;
+  readonly radiusActive: boolean;
+  readonly onHoveredFace: boolean;
+}
+
+export interface MeasureOverlayActiveLine {
+  readonly kind: '2pt' | 'radius' | 'wall' | 'angle';
+  readonly preview: boolean;
+  readonly p1: readonly [number, number];
+  readonly p2: readonly [number, number] | null;
+  readonly apex?: readonly [number, number] | null;
+  readonly arcPoints?: readonly (readonly [number, number])[];
+  readonly badgeAnchor?: readonly [number, number] | null;
+  readonly badgeText?: string | null;
+  readonly showChord?: boolean;
+}
+
+export interface MeasureOverlayFrame {
+  readonly width: number;
+  readonly height: number;
+  readonly settings: MeasureVisualSettings;
+  readonly subMode: MeasureSubMode;
+  readonly hoveredFaceEdges: readonly (readonly [number, number, number, number])[];
+  readonly circleRims: readonly MeasureOverlayCircleRim[];
+  readonly candidates: readonly MeasureOverlayCandidate[];
+  readonly activeLine: MeasureOverlayActiveLine | null;
+  readonly cursor: { readonly x: number; readonly y: number } | null;
+  readonly lockedSnap: { readonly x: number; readonly y: number; readonly kind: MeasureSnapKind } | null;
+  readonly isDragging: boolean;
 }
 
 export interface SurfacePickResult {
@@ -535,8 +593,19 @@ export class Renderer3D {
   private measurePointRes: VaoResource | null = null;
   private measureHoverLineRes: VaoResource | null = null;
   private keptMeasureLineRes: VaoResource | null = null;
+  private anglePlaneTriRes: VaoResource | null = null;
+  private anglePlaneGridRes: VaoResource | null = null;
+  private anglePlaneSectorRes: VaoResource | null = null;
+  private anglePlaneSeamRes: VaoResource | null = null;
+  private currentAnglePlane: AnglePlaneGeometry | null = null;
   private keptMeasurements: KeptMeasurement[] = [];
   private meshMeasureCache = new WeakMap<ParsedMesh, MeshMeasureCache>();
+  private measureVisualSettings: MeasureVisualSettings = {
+    ...DEFAULT_MEASURE_VISUAL_SETTINGS,
+    filters: { ...DEFAULT_MEASURE_SNAP_FILTERS },
+  };
+  private onMeasureOverlayFrame?: (frame: MeasureOverlayFrame | null) => void;
+  private lastHoverCursorCss: { x: number; y: number } | null = null;
 
   private currentMesh: ParsedMesh | null = null;
   private diffCurrentMesh: ParsedMesh | null = null;
@@ -887,9 +956,13 @@ export class Renderer3D {
       this.measureHoverRaf = null;
     }
     this.pendingHoverClient = null;
-    const hadHover = this.measureHover !== null || this.measureHoverLineRes !== null;
+    const hadHover = this.measureHover !== null || this.measureHoverLineRes !== null || this.lastHoverCursorCss !== null;
     this.measureHover = null;
+    this.lastHoverCursorCss = null;
     this.measureHoverLineRes = this.deleteVaoResource(this.measureHoverLineRes);
+    if (this.measureSubMode === 'angle' && this.measurement.p1 && this.measurement.apex && !this.measurement.p2) {
+      this.rebuildAnglePlaneBuffers();
+    }
     if (hadHover) {
       this.onMeasureHover?.(null);
       if (shouldRender) {
@@ -910,6 +983,7 @@ export class Renderer3D {
       highPolyHoverDisabled: this.isHighPolyHoverCapped(),
     };
     this.rebuildMeasurementBuffers();
+    this.rebuildAnglePlaneBuffers();
     this.onMeasurementChange?.(this.measurement);
   }
 
@@ -1405,6 +1479,30 @@ export class Renderer3D {
   public setKeptMeasurements(items: KeptMeasurement[]): void {
     this.keptMeasurements = items.filter((item) => !item.is2d);
     this.rebuildKeptMeasurementBuffers();
+    this.render();
+  }
+
+  public setMeasureOverlayCallback(cb?: (frame: MeasureOverlayFrame | null) => void): void {
+    this.onMeasureOverlayFrame = cb;
+  }
+
+  public getMeasureVisualSettings(): MeasureVisualSettings {
+    return {
+      ...this.measureVisualSettings,
+      filters: { ...this.measureVisualSettings.filters },
+    };
+  }
+
+  public setMeasureVisualSettings(partial: Partial<MeasureVisualSettings>): void {
+    const nextFilters = partial.filters
+      ? { ...this.measureVisualSettings.filters, ...partial.filters }
+      : this.measureVisualSettings.filters;
+    this.measureVisualSettings = {
+      ...this.measureVisualSettings,
+      ...partial,
+      filters: nextFilters,
+    };
+    this.rebuildAnglePlaneBuffers();
     this.render();
   }
 
@@ -2197,6 +2295,72 @@ export class Renderer3D {
       }
     }
 
+    // 3b. Mark 7 Depth-Tested 3D Angle Plane Surface + Intersection Seams (gl.DEPTH_TEST active!)
+    if (
+      this.measureMode &&
+      this.measureVisualSettings.showAnglePlane &&
+      this.anglePlaneTriRes
+    ) {
+      gl.enable(gl.DEPTH_TEST);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      gl.useProgram(this.lineProgram);
+      gl.uniformMatrix4fv(this.lineUniforms.uViewProj, false, viewProj);
+      gl.uniform1f(this.lineUniforms.uPointSize, 1.0);
+
+      // Subtle ghost pass where the plane continues BEHIND solid geometry
+      gl.depthFunc(gl.GREATER);
+      gl.uniform4f(
+        this.lineUniforms.uColorOverride,
+        this.isLightTheme ? 0.05 : 0.22,
+        this.isLightTheme ? 0.55 : 0.74,
+        this.isLightTheme ? 0.85 : 0.97,
+        this.isLightTheme ? 0.06 : 0.07
+      );
+      gl.bindVertexArray(this.anglePlaneTriRes.vao);
+      gl.drawArrays(gl.TRIANGLES, 0, this.anglePlaneTriRes.vertexCount);
+
+      // Main visible plane pass IN FRONT OF geometry (cleanly clipped by bosses & walls)
+      gl.depthFunc(gl.LEQUAL);
+      gl.uniform4f(
+        this.lineUniforms.uColorOverride,
+        this.isLightTheme ? 0.05 : 0.22,
+        this.isLightTheme ? 0.62 : 0.74,
+        this.isLightTheme ? 0.92 : 0.97,
+        this.isLightTheme ? 0.22 : 0.26
+      );
+      gl.bindVertexArray(this.anglePlaneTriRes.vao);
+      gl.drawArrays(gl.TRIANGLES, 0, this.anglePlaneTriRes.vertexCount);
+
+      if (this.anglePlaneGridRes) {
+        gl.uniform4f(
+          this.lineUniforms.uColorOverride,
+          this.isLightTheme ? 0.01 : 0.56,
+          this.isLightTheme ? 0.45 : 0.88,
+          this.isLightTheme ? 0.72 : 1.0,
+          0.44
+        );
+        gl.bindVertexArray(this.anglePlaneGridRes.vao);
+        gl.drawArrays(gl.LINES, 0, this.anglePlaneGridRes.vertexCount);
+      }
+
+      if (this.anglePlaneSectorRes) {
+        gl.uniform4f(this.lineUniforms.uColorOverride, 0.96, 0.62, 0.04, 0.36);
+        gl.bindVertexArray(this.anglePlaneSectorRes.vao);
+        gl.drawArrays(gl.TRIANGLES, 0, this.anglePlaneSectorRes.vertexCount);
+      }
+
+      if (this.anglePlaneSeamRes) {
+        gl.uniform4f(this.lineUniforms.uColorOverride, 0.0, 0.92, 1.0, 0.95);
+        gl.bindVertexArray(this.anglePlaneSeamRes.vao);
+        gl.drawArrays(gl.LINES, 0, this.anglePlaneSeamRes.vertexCount);
+      }
+
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+    }
+
     // 4. Measurement overlay (rendered on top of depth buffer with per-vertex colors)
     if (this.measurement.p1 || this.measureHoverLineRes || this.keptMeasureLineRes) {
       gl.disable(gl.DEPTH_TEST);
@@ -2227,6 +2391,7 @@ export class Renderer3D {
     }
 
     gl.bindVertexArray(null);
+    this.emitMeasureOverlayFrame();
     this.onCameraChange?.();
   }
 
@@ -2244,6 +2409,10 @@ export class Renderer3D {
     this.measurePointRes = this.deleteVaoResource(this.measurePointRes);
     this.measureHoverLineRes = this.deleteVaoResource(this.measureHoverLineRes);
     this.keptMeasureLineRes = this.deleteVaoResource(this.keptMeasureLineRes);
+    this.anglePlaneTriRes = this.deleteVaoResource(this.anglePlaneTriRes);
+    this.anglePlaneGridRes = this.deleteVaoResource(this.anglePlaneGridRes);
+    this.anglePlaneSectorRes = this.deleteVaoResource(this.anglePlaneSectorRes);
+    this.anglePlaneSeamRes = this.deleteVaoResource(this.anglePlaneSeamRes);
     gl.deleteProgram(this.meshProgram);
     gl.deleteProgram(this.lineProgram);
   }
@@ -2640,6 +2809,295 @@ export class Renderer3D {
     }
   }
 
+  private rebuildAnglePlaneBuffers(): void {
+    this.anglePlaneTriRes = this.deleteVaoResource(this.anglePlaneTriRes);
+    this.anglePlaneGridRes = this.deleteVaoResource(this.anglePlaneGridRes);
+    this.anglePlaneSectorRes = this.deleteVaoResource(this.anglePlaneSectorRes);
+    this.anglePlaneSeamRes = this.deleteVaoResource(this.anglePlaneSeamRes);
+    this.currentAnglePlane = null;
+
+    if (!this.measureMode || this.measureSubMode !== 'angle' || !this.measureVisualSettings.showAnglePlane) {
+      return;
+    }
+    const p1 = this.measurement.p1;
+    const apex = this.measurement.apex ?? null;
+    const p2 = this.measurement.p2 ?? (this.measureHover?.mode === 'angle' ? this.measureHover.point : null);
+    if (!p1 || !apex || !p2) return;
+
+    const activeMesh = this.diffCurrentMesh ?? this.currentMesh;
+    const geom = computeAnglePlaneGeometry(p1, apex, p2, activeMesh?.positions ?? null, 5, 24);
+    if (!geom) return;
+    this.currentAnglePlane = geom;
+
+    const dummyColor = (pos: Float32Array): Float32Array => {
+      const cols = new Float32Array((pos.length / 3) * 4);
+      cols.fill(1.0);
+      return cols;
+    };
+    if (geom.planeTriangles.length >= 9) {
+      this.anglePlaneTriRes = this.createColoredLineVao(geom.planeTriangles, dummyColor(geom.planeTriangles));
+    }
+    if (geom.planeGridLines.length >= 6) {
+      this.anglePlaneGridRes = this.createColoredLineVao(geom.planeGridLines, dummyColor(geom.planeGridLines));
+    }
+    if (geom.arcSectorTriangles.length >= 9) {
+      this.anglePlaneSectorRes = this.createColoredLineVao(geom.arcSectorTriangles, dummyColor(geom.arcSectorTriangles));
+    }
+    if (geom.seamLines.length >= 6) {
+      this.anglePlaneSeamRes = this.createColoredLineVao(geom.seamLines, dummyColor(geom.seamLines));
+    }
+  }
+
+  private emitMeasureOverlayFrame(): void {
+    if (!this.onMeasureOverlayFrame) return;
+    if (!this.measureMode) {
+      this.onMeasureOverlayFrame(null);
+      return;
+    }
+    const rect = this.canvas.getBoundingClientRect();
+    const width = Math.max(1, rect.width);
+    const height = Math.max(1, rect.height);
+    const settings = this.measureVisualSettings;
+    const activeMesh = this.diffCurrentMesh ?? this.currentMesh;
+    const cache = activeMesh ? this.getMeshMeasureCache(activeMesh) : null;
+    const hover = this.measureHover;
+    const cursor = this.lastHoverCursorCss;
+    const hoveredFaceId = hover?.faceClusterId ?? null;
+
+    // 1. Face Auto-Reveal hovered face boundary edges
+    const hoveredFaceEdges: Array<readonly [number, number, number, number]> = [];
+    if (
+      cache &&
+      hoveredFaceId !== null &&
+      hoveredFaceId >= 0 &&
+      hoveredFaceId < cache.faceClusters.length &&
+      (settings.faceAutoReveal || this.measureSubMode === 'wall')
+    ) {
+      const fc = cache.faceClusters[hoveredFaceId];
+      const maxEdges = Math.min(fc.boundaryEdges.length, 160);
+      for (let i = 0; i < maxEdges; i++) {
+        const [a, b] = fc.boundaryEdges[i];
+        const pa = this.projectWorldPointToCss(a);
+        const pb = this.projectWorldPointToCss(b);
+        if (pa && pb) {
+          hoveredFaceEdges.push([pa.x, pa.y, pb.x, pb.y]);
+        }
+      }
+    }
+
+    // 2. Highlighted 3D Circle Borders (Rim)
+    const circleRims: MeasureOverlayCircleRim[] = [];
+    const activeRad = this.measurement.radiusResult ?? hover?.radiusResult ?? null;
+    if (cache && this.measureSubMode !== 'wall' && settings.filters.rim) {
+      for (const c of cache.circles) {
+        const pts2d: Array<readonly [number, number]> = [];
+        for (let i = 0; i < c.rimPoints.length; i++) {
+          const pr = this.projectWorldPointToCss(c.rimPoints[i]);
+          if (pr) pts2d.push([pr.x, pr.y]);
+        }
+        if (pts2d.length < 6) continue;
+        const radiusActive = activeRad?.circle.id === c.id;
+        const highlighted =
+          radiusActive ||
+          hover?.circle?.id === c.id ||
+          this.measurement.circle1?.id === c.id ||
+          this.measurement.circle2?.id === c.id;
+        let onHoveredFace = false;
+        if (hoveredFaceId !== null && hoveredFaceId >= 0 && hoveredFaceId < cache.faceClusters.length) {
+          const fc = cache.faceClusters[hoveredFaceId];
+          const pDist = Math.abs(vec3Dot(vec3Sub(c.center, fc.centroid), fc.normal));
+          if (pDist < 0.15) onHoveredFace = true;
+        }
+        circleRims.push({
+          id: c.id,
+          points: pts2d,
+          highlighted,
+          radiusActive,
+          onHoveredFace,
+        });
+      }
+    }
+
+    // 3. 4-Tier Snap Candidates (Vtx, Mid, Cen, Fac + locked Rim)
+    const candidates: MeasureOverlayCandidate[] = [];
+    const hoveredCluster =
+      cache && hoveredFaceId !== null && hoveredFaceId >= 0 && hoveredFaceId < cache.faceClusters.length
+        ? cache.faceClusters[hoveredFaceId]
+        : null;
+
+    const pushCandidate = (kind: MeasureSnapKind, worldPt: Vec3, isLocked: boolean, forceFace = false): void => {
+      const pr = this.projectWorldPointToCss(worldPt);
+      if (!pr || pr.x < -16 || pr.x > width + 16 || pr.y < -16 || pr.y > height + 16) return;
+      let onFace = forceFace;
+      if (!onFace && hoveredCluster) {
+        const pDist = Math.abs(vec3Dot(vec3Sub(worldPt, hoveredCluster.centroid), hoveredCluster.normal));
+        if (pDist < 0.12) onFace = true;
+      }
+      const dCursor = cursor ? Math.hypot(cursor.x - pr.x, cursor.y - pr.y) : Infinity;
+      const { opacity, scale } = computeSnapMarkerVisibility(settings, isLocked, onFace, dCursor);
+      if (opacity > 0.02) {
+        candidates.push({ kind, x: pr.x, y: pr.y, opacity, scale, locked: isLocked });
+      }
+    };
+
+    if (cache && this.measureSubMode !== 'wall' && this.measureSnapEnabled) {
+      const lockedPt = hover && hover.snapKind !== 'surface' ? hover.point : null;
+      const isSamePt = (pt: Vec3): boolean =>
+        lockedPt !== null && vec3Distance(pt, lockedPt) < 1e-3;
+      const isOnDetectedCircleRim = (pt: Vec3): boolean => {
+        for (let ci = 0; ci < cache.circles.length; ci++) {
+          const c = cache.circles[ci];
+          const rel = vec3Sub(pt, c.center);
+          const axial = Math.abs(vec3Dot(rel, c.normal));
+          if (axial > 0.12) continue;
+          const radial = Math.sqrt(Math.max(0, vec3Dot(rel, rel) - axial * axial));
+          if (Math.abs(radial - c.radius) < Math.max(0.15, c.radius * 0.04)) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      if (settings.filters.vertex) {
+        const sv = cache.sharpVertices;
+        const maxV = Math.min(sv.length, 320 * 3);
+        for (let i = 0; i < maxV; i += 3) {
+          const pt: Vec3 = [sv[i], sv[i + 1], sv[i + 2]];
+          const locked = hover?.snapKind === 'vertex' && isSamePt(pt);
+          if (!locked && isOnDetectedCircleRim(pt)) continue;
+          pushCandidate('vertex', pt, locked);
+        }
+      }
+      if (settings.filters.midpoint) {
+        const maxM = Math.min(cache.featureMidpoints.length, 260);
+        for (let i = 0; i < maxM; i++) {
+          const pt = cache.featureMidpoints[i].midpoint;
+          const locked = hover?.snapKind === 'midpoint' && isSamePt(pt);
+          if (!locked && isOnDetectedCircleRim(pt)) continue;
+          pushCandidate('midpoint', pt, locked);
+        }
+      }
+      if (settings.filters.center) {
+        for (const c of cache.circles) {
+          pushCandidate('center', c.center, hover?.snapKind === 'center' && hover.circle?.id === c.id);
+        }
+      }
+      if (settings.filters.faceCenter) {
+        let maxFaceArea = 0;
+        for (let i = 0; i < cache.faceClusters.length; i++) {
+          if (cache.faceClusters[i].area > maxFaceArea) maxFaceArea = cache.faceClusters[i].area;
+        }
+        const minFaceArea = maxFaceArea * 0.03;
+        const maxF = Math.min(cache.faceClusters.length, 160);
+        for (let i = 0; i < maxF; i++) {
+          const fc = cache.faceClusters[i];
+          const locked = hover?.snapKind === 'face_center' && isSamePt(fc.centroid);
+          const onHovered = hoveredFaceId === fc.id;
+          if (!locked && !onHovered && fc.area < minFaceArea) continue;
+          pushCandidate('face_center', fc.centroid, locked, onHovered);
+        }
+      }
+      if (hover?.snapKind === 'rim' && settings.filters.rim) {
+        pushCandidate('rim', hover.point, true, true);
+      }
+    }
+
+    // 4. Projected active measurement line (rendered in SVG with true 1.0 - 5.0 px adjustable Line Width)
+    let activeLine: MeasureOverlayActiveLine | null = null;
+    if (this.measureSubMode === 'wall') {
+      const w = this.measurement.wallResult ?? hover?.wallResult ?? null;
+      if (w) {
+        const e2 = this.projectWorldPointToCss(w.entryPoint);
+        const x2 = this.projectWorldPointToCss(w.exitPoint);
+        if (e2 && x2) {
+          activeLine = {
+            kind: 'wall',
+            preview: !this.measurement.wallResult,
+            p1: [e2.x, e2.y],
+            p2: [x2.x, x2.y],
+            badgeAnchor: [(e2.x + x2.x) * 0.5, Math.min(e2.y, x2.y) - 18],
+            badgeText: `Wall ${w.thickness.toFixed(2)} mm`,
+          };
+        }
+      }
+    } else if (this.measureSubMode === 'angle' && this.measurement.p1) {
+      const p1s = this.projectWorldPointToCss(this.measurement.p1);
+      const apexS = this.measurement.apex ? this.projectWorldPointToCss(this.measurement.apex) : null;
+      const endWorld = this.measurement.p2 ?? (hover?.mode === 'angle' ? hover.point : null);
+      const endS = endWorld ? this.projectWorldPointToCss(endWorld) : null;
+      if (p1s) {
+        const arcPoints: Array<readonly [number, number]> = [];
+        let badgeAnchor: readonly [number, number] | null = null;
+        if (this.currentAnglePlane) {
+          for (const pt of this.currentAnglePlane.arcCurvePoints) {
+            const pr = this.projectWorldPointToCss(pt);
+            if (pr) arcPoints.push([pr.x, pr.y]);
+          }
+          const ba = this.projectWorldPointToCss(this.currentAnglePlane.badgeAnchor);
+          if (ba) badgeAnchor = [ba.x, ba.y];
+        }
+        const liveAng =
+          this.measurement.angleDeg ??
+          (this.measurement.apex && endWorld
+            ? computeThreePointAngle(this.measurement.p1, this.measurement.apex, endWorld)?.angleDeg ?? null
+            : null);
+        activeLine = {
+          kind: 'angle',
+          preview: !this.measurement.p2,
+          p1: [p1s.x, p1s.y],
+          apex: apexS ? [apexS.x, apexS.y] : null,
+          p2: endS ? [endS.x, endS.y] : null,
+          arcPoints,
+          badgeAnchor,
+          badgeText: typeof liveAng === 'number' ? `∠${liveAng.toFixed(1)}°` : null,
+          showChord: settings.showAnglePlane && Boolean(apexS && endS),
+        };
+      }
+    } else if (this.measureSubMode === '2pt' && this.measurement.p1) {
+      const p1s = this.projectWorldPointToCss(this.measurement.p1);
+      const endWorld = this.measurement.p2
+        ? this.measurement.p2
+        : hover?.mode === '2pt'
+          ? applyAxisLock(this.measurement.p1, hover.point, this.measureAxisLock).p2Effective
+          : null;
+      const p2s = endWorld ? this.projectWorldPointToCss(endWorld) : null;
+      if (p1s && p2s) {
+        const isRad = Boolean(activeRad);
+        activeLine = {
+          kind: isRad ? 'radius' : '2pt',
+          preview: !this.measurement.p2,
+          p1: [p1s.x, p1s.y],
+          p2: [p2s.x, p2s.y],
+          badgeAnchor: [(p1s.x + p2s.x) * 0.5, (p1s.y + p2s.y) * 0.5 - 18],
+          badgeText: activeRad
+            ? `R ${activeRad.radius.toFixed(2)} mm`
+            : this.measurement.distance !== null
+              ? `${this.measurement.distance.toFixed(2)} mm`
+              : null,
+        };
+      }
+    }
+
+    const lockedSnap =
+      hover && hover.snapKind !== 'surface' && this.measureSubMode !== 'wall'
+        ? { x: hover.screenX, y: hover.screenY, kind: hover.snapKind }
+        : null;
+
+    this.onMeasureOverlayFrame({
+      width,
+      height,
+      settings,
+      subMode: this.measureSubMode,
+      hoveredFaceEdges,
+      circleRims,
+      candidates,
+      activeLine,
+      cursor,
+      lockedSnap,
+      isDragging: this.isDragging,
+    });
+  }
+
   private snapPickFor2Pt(pick: SurfacePickResult, viewportCssHeight: number) {
     const mesh = pick.mesh ?? this.currentMesh;
     const geomNormal: Vec3 = pick.geometricNormal ?? pick.normal;
@@ -2664,6 +3122,15 @@ export class Renderer3D {
       this.camera.projection,
       viewportCssHeight
     );
+    const preferRimForCircleId =
+      this.measureSubMode === '2pt' &&
+      this.measurement.p1 &&
+      !this.measurement.p2 &&
+      this.measurement.snap1 === 'center' &&
+      this.measurement.circle1
+        ? this.measurement.circle1.id
+        : null;
+
     return snapMeasurementHit(
       {
         point: pick.point,
@@ -2674,19 +3141,24 @@ export class Renderer3D {
       },
       cache,
       mmPerPx,
-      this.measureSnapEnabled
+      this.measureSnapEnabled,
+      {
+        filters: this.measureVisualSettings.filters,
+        preferRimForCircleId,
+      }
     );
   }
 
   private runMeasureHover(clientX: number, clientY: number): void {
     if (!this.measureMode || this.isDragging) return;
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    this.lastHoverCursorCss = { x: clientX - rect.left, y: clientY - rect.top };
+
     if (this.isHighPolyHoverCapped()) {
       this.clearMeasureHover(true);
       return;
     }
-
-    const rect = this.canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
 
     if (this.measureSubMode === 'wall') {
       const target = this.pickWallTarget(clientX, clientY);
@@ -2707,15 +3179,22 @@ export class Renderer3D {
         cache.bvh
       );
       const screen = this.projectWorldPointToCss(target.pick.point);
+      const faceClusterId =
+        target.pick.triangleIndex >= 0 && target.pick.triangleIndex < cache.triToFaceCluster.length
+          ? cache.triToFaceCluster[target.pick.triangleIndex]
+          : null;
       const hover: MeasureHoverState = {
         point: target.pick.point,
         screenX: screen ? screen.x : clientX - rect.left,
         screenY: screen ? screen.y : clientY - rect.top,
+        cursorX: clientX - rect.left,
+        cursorY: clientY - rect.top,
         snapKind: 'surface',
         mode: 'wall',
         liveDistance: wallResult ? wallResult.thickness : null,
         wallResult,
         wallSourceLabel: target.sourceLabel,
+        faceClusterId,
       };
       this.measureHover = hover;
       this.rebuildMeasureHoverBuffers(hover);
@@ -2733,21 +3212,35 @@ export class Renderer3D {
     const screen = this.projectWorldPointToCss(snapped.point);
     const p1Screen = this.measurement.p1 ? this.projectWorldPointToCss(this.measurement.p1) : null;
     let liveDistance: number | null = null;
+    let radiusResult: CircleRadiusResult | null = null;
     if (this.measureSubMode === '2pt' && this.measurement.p1 && !this.measurement.p2) {
       liveDistance = applyAxisLock(this.measurement.p1, snapped.point, this.measureAxisLock).distance;
+      radiusResult = detectCircleRadiusMeasurement(
+        this.measurement.snap1 ?? null,
+        this.measurement.circle1 ?? null,
+        snapped.snapKind,
+        snapped.circle ?? null
+      );
     }
     const hover: MeasureHoverState = {
       point: snapped.point,
       screenX: screen ? screen.x : clientX - rect.left,
       screenY: screen ? screen.y : clientY - rect.top,
+      cursorX: clientX - rect.left,
+      cursorY: clientY - rect.top,
       snapKind: snapped.snapKind,
       mode: this.measureSubMode,
       liveDistance,
       circle: snapped.circle ?? null,
+      radiusResult,
+      faceClusterId: snapped.faceClusterId ?? null,
       p1Screen,
     };
     this.measureHover = hover;
     this.rebuildMeasureHoverBuffers(hover);
+    if (this.measureSubMode === 'angle' && this.measurement.p1 && this.measurement.apex && !this.measurement.p2) {
+      this.rebuildAnglePlaneBuffers();
+    }
     this.onMeasureHover?.(hover);
     this.render();
   }
@@ -2820,6 +3313,7 @@ export class Renderer3D {
             highPolyHoverDisabled: highPoly,
           };
       this.rebuildMeasurementBuffers();
+      this.rebuildAnglePlaneBuffers();
       this.onMeasurementChange?.(this.measurement);
       this.render();
       return;
@@ -2846,6 +3340,7 @@ export class Renderer3D {
           snap2: null,
           angleDeg: null,
           reflexAngleDeg: null,
+          anglePlaneLabel: null,
           angleMessage: null,
           highPolyHoverDisabled: highPoly,
         };
@@ -2858,17 +3353,20 @@ export class Renderer3D {
         };
       } else {
         const res = computeThreePointAngle(this.measurement.p1, this.measurement.apex, snapped.point);
+        const planeGeom = computeAnglePlaneGeometry(this.measurement.p1, this.measurement.apex, snapped.point, null);
         this.measurement = {
           ...this.measurement,
           p2: snapped.point,
           snap2: snapped.snapKind,
           angleDeg: res ? res.angleDeg : null,
           reflexAngleDeg: res ? res.reflexAngleDeg : null,
+          anglePlaneLabel: planeGeom ? planeGeom.planeLabel : null,
           angleMessage: res ? null : 'Degenerate points (coincident with apex)',
         };
         this.clearMeasureHover(false);
       }
       this.rebuildMeasurementBuffers();
+      this.rebuildAnglePlaneBuffers();
       this.onMeasurementChange?.(this.measurement);
       this.render();
       return;
@@ -2890,6 +3388,7 @@ export class Renderer3D {
         circle1: snapped.circle ?? null,
         circle2: null,
         circlePairSpacing: null,
+        radiusResult: null,
         faceAngle: null,
         highPolyHoverDisabled: highPoly,
       };
@@ -2898,7 +3397,13 @@ export class Renderer3D {
       const locked = applyAxisLock(p1, snapped.point, this.measureAxisLock);
       const c1 = this.measurement.circle1 ?? null;
       const c2 = snapped.circle ?? null;
-      const circlePairSpacing = c1 && c2 ? computeCirclePairSpacing(c1, c2) : null;
+      const radiusResult = detectCircleRadiusMeasurement(
+        this.measurement.snap1 ?? null,
+        c1,
+        snapped.snapKind,
+        c2
+      );
+      const circlePairSpacing = !radiusResult && c1 && c2 ? computeCirclePairSpacing(c1, c2) : null;
       const n1 = this.measurement.normal1 ?? null;
       const n2 = snapped.geometricNormal;
       const faceAngle = n1 && n2 ? computeFaceAngleAndClearance(p1, n1, snapped.point, n2) : null;
@@ -2907,7 +3412,7 @@ export class Renderer3D {
         p1,
         p2: locked.p2Effective,
         p2Raw: snapped.point,
-        distance: locked.distance,
+        distance: radiusResult ? radiusResult.radius : locked.distance,
         mode: '2pt',
         axisLock: this.measureAxisLock,
         snapEnabled: this.measureSnapEnabled,
@@ -2918,13 +3423,14 @@ export class Renderer3D {
         circle1: c1,
         circle2: c2,
         circlePairSpacing,
+        radiusResult,
         faceAngle,
         highPolyHoverDisabled: highPoly,
       };
       this.clearMeasureHover(false);
     }
-
     this.rebuildMeasurementBuffers();
+    this.rebuildAnglePlaneBuffers();
     this.onMeasurementChange?.(this.measurement);
     this.render();
   }
