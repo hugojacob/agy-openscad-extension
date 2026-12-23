@@ -455,17 +455,17 @@ describe('Precision 3D CAD Measurement Engine (Phase 1)', () => {
     assert.equal(snappedRim.circle?.id, topCircle.id);
 
     // Cen -> Rim and Rim -> Cen both detect a CircleRadiusResult
-    const radFwd = detectCircleRadiusMeasurement('center', topCircle, 'rim', topCircle, topCircle.center, rimPt);
+    const radFwd = detectCircleRadiusMeasurement('center', topCircle, 'rim', topCircle);
     assert.ok(radFwd);
     assert.ok(Math.abs(radFwd.radius - 8.0) < 1e-2);
     assert.ok(Math.abs(radFwd.diameter - 16.0) < 2e-2);
 
-    const radRev = detectCircleRadiusMeasurement('rim', topCircle, 'center', topCircle, rimPt, topCircle.center);
+    const radRev = detectCircleRadiusMeasurement('rim', topCircle, 'center', topCircle);
     assert.ok(radRev);
     assert.ok(Math.abs(radRev.radius - 8.0) < 1e-2);
 
     // Non-radius pair returns null
-    assert.equal(detectCircleRadiusMeasurement('vertex', null, 'vertex', null, [0, 0, 0], [8, 0, 0]), null);
+    assert.equal(detectCircleRadiusMeasurement('vertex', null, 'vertex', null), null);
   });
 
   it('Mark 7: computes 3D Angle Plane geometry, plane classification, and analytical mesh intersection seams', () => {
