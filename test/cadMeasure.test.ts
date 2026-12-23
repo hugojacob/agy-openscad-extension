@@ -8,17 +8,24 @@ import { describe, it } from 'node:test';
 import {
   applyAxisLock,
   buildMeshMeasureCache,
+  classifyAnglePlaneLabel,
+  computeAnglePlaneGeometry,
   computeCirclePairSpacing,
   computeFaceAngleAndClearance,
   computeMmPerPixelAtPoint,
+  computeSnapMarkerVisibility,
   computeThreePointAngle,
   cycleAxisLock,
   cycleMeasureSubMode,
+  DEFAULT_MEASURE_SNAP_FILTERS,
+  DEFAULT_MEASURE_VISUAL_SETTINGS,
+  detectCircleRadiusMeasurement,
   fitCircle2d,
   formatMeasureLength,
   MAX_KEPT_MEASUREMENTS,
   measureWallThickness,
   nextKeptMeasurementId,
+  projectPointOntoCircleRim,
   snapMeasurementHit,
   tessellateAngleArc,
   type DetectedCircleFeature,
@@ -241,11 +248,26 @@ describe('Precision 3D CAD Measurement Engine (Phase 1)', () => {
     assert.equal(snappedMid.snapKind, 'midpoint');
     assert.deepEqual(snappedMid.point, [10, 0, 5]);
 
-    // Center of top face (10, 5, 5) is right on the 0-deg flat diagonal midpoint — MUST NOT snap to diagonal!
+    // Center of top face (10, 5, 5) snaps to Mark 7 geometric face_center (NOT a diagonal midpoint)
     const diagHit = raycastMesh({ origin: [10, 5, 20], direction: [0, 0, -1] }, mesh.positions);
     assert.ok(diagHit);
     const snappedFace = snapMeasurementHit(diagHit, cache, mmPerPx, true);
-    assert.equal(snappedFace.snapKind, 'surface');
+    assert.equal(snappedFace.snapKind, 'face_center');
+    assert.ok(Math.abs(snappedFace.point[0] - 10) < 1e-6);
+    assert.ok(Math.abs(snappedFace.point[1] - 5) < 1e-6);
+    assert.ok(Math.abs(snappedFace.point[2] - 5) < 1e-6);
+
+    // Disabling faceCenter filter falls back to raw 'surface' (never the flat 0-deg diagonal!)
+    const snappedNoFac = snapMeasurementHit(diagHit, cache, mmPerPx, true, {
+      filters: { ...DEFAULT_MEASURE_SNAP_FILTERS, faceCenter: false },
+    });
+    assert.equal(snappedNoFac.snapKind, 'surface');
+
+    // Off-center interior point on top face stays 'surface'
+    const offCenterHit = raycastMesh({ origin: [4.2, 7.3, 20], direction: [0, 0, -1] }, mesh.positions);
+    assert.ok(offCenterHit);
+    const snappedOffCenter = snapMeasurementHit(offCenterHit, cache, mmPerPx, true);
+    assert.equal(snappedOffCenter.snapKind, 'surface');
 
     // snapEnabled = false bypasses vertex snap
     const unsnapped = snapMeasurementHit(vtxHit, cache, mmPerPx, false);
@@ -396,4 +418,138 @@ describe('Precision 3D CAD Measurement Engine (Phase 1)', () => {
     assert.ok(payload.includes('Saved Measurements (2):'));
     assert.ok(payload.includes('- M1: 5.00 mm'));
   });
+
+  it('Mark 7: extracts planar face clusters with area-weighted centroids and boundary edges', () => {
+    const mesh = parseOffMesh(buildTriangulatedBoxOff(0, 0, 0, 20, 10, 6));
+    const cache = buildMeshMeasureCache(mesh);
+    assert.equal(cache.faceClusters.length, 6, 'Box should have 6 planar face clusters');
+    assert.equal(cache.triToFaceCluster.length, 12);
+
+    const topCluster = cache.faceClusters.find((c) => c.normal[2] > 0.99);
+    assert.ok(topCluster);
+    assert.ok(Math.abs(topCluster.centroid[0] - 10) < 1e-4);
+    assert.ok(Math.abs(topCluster.centroid[1] - 5) < 1e-4);
+    assert.ok(Math.abs(topCluster.centroid[2] - 6) < 1e-4);
+    assert.equal(topCluster.boundaryEdges.length, 4, 'Top face should have 4 sharp boundary edges');
+  });
+
+  it('Mark 7: snaps to circle rim continuously and detects Cen<->Rim radius measurements in 2-Pt mode', () => {
+    const cyl = parseOffMesh(buildCylinderOff(8.0, 10.0, 48, 0, 0));
+    const cache = buildMeshMeasureCache(cyl);
+    const topCircle = cache.circles.find((c) => c.center[2] > 9.9);
+    assert.ok(topCircle, 'Top cylinder circle must be detected');
+
+    // projectPointOntoCircleRim projects cleanly onto the 3D circle perimeter
+    const rimPt = projectPointOntoCircleRim([5.0, 0.0, 10.0], topCircle);
+    assert.ok(Math.abs(rimPt[0] - 8.0) < 1e-3);
+    assert.ok(Math.abs(rimPt[1]) < 1e-3);
+    assert.ok(Math.abs(rimPt[2] - 10.0) < 1e-3);
+
+    // Hit near the rim with preferRimForCircleId -> snaps directly to 'rim'
+    const rimHit = raycastMesh({ origin: [7.8, 0.1, 20], direction: [0, 0, -1] }, cyl.positions);
+    assert.ok(rimHit);
+    const snappedRim = snapMeasurementHit(rimHit, cache, 0.08, true, {
+      preferRimForCircleId: topCircle.id,
+    });
+    assert.equal(snappedRim.snapKind, 'rim');
+    assert.equal(snappedRim.circle?.id, topCircle.id);
+
+    // Cen -> Rim and Rim -> Cen both detect a CircleRadiusResult
+    const radFwd = detectCircleRadiusMeasurement('center', topCircle, 'rim', topCircle, topCircle.center, rimPt);
+    assert.ok(radFwd);
+    assert.ok(Math.abs(radFwd.radius - 8.0) < 1e-2);
+    assert.ok(Math.abs(radFwd.diameter - 16.0) < 2e-2);
+
+    const radRev = detectCircleRadiusMeasurement('rim', topCircle, 'center', topCircle, rimPt, topCircle.center);
+    assert.ok(radRev);
+    assert.ok(Math.abs(radRev.radius - 8.0) < 1e-2);
+
+    // Non-radius pair returns null
+    assert.equal(detectCircleRadiusMeasurement('vertex', null, 'vertex', null, [0, 0, 0], [8, 0, 0]), null);
+  });
+
+  it('Mark 7: computes 3D Angle Plane geometry, plane classification, and analytical mesh intersection seams', () => {
+    assert.equal(classifyAnglePlaneLabel([0, 0, 1], [0, 0, 5]), 'XY Plane (Z=5.0)');
+    assert.equal(classifyAnglePlaneLabel([0, 1, 0], [0, 2, 0]), 'XZ Plane (Y=2.0)');
+    assert.equal(classifyAnglePlaneLabel([1, 0, 0], [3, 0, 0]), 'YZ Plane (X=3.0)');
+    assert.equal(classifyAnglePlaneLabel([0.577, 0.577, 0.577], [0, 0, 0]), 'Oblique 3D Plane');
+
+    // A 10x10x10 boss centered around X=[5..15], Y=[5..15], Z=[0..10]
+    const boss = parseOffMesh(buildTriangulatedBoxOff(5, 5, 0, 15, 15, 10));
+    // Horizontal XY angle plane at Z=5 slicing right through the boss!
+    const plane = computeAnglePlaneGeometry([20, 0, 5], [0, 0, 5], [0, 20, 5], boss.positions);
+    assert.ok(plane);
+    assert.equal(plane.planeLabel, 'XY Plane (Z=5.0)');
+    assert.equal(plane.planeTriangles.length, 9);
+    assert.ok(plane.planeGridLines.length > 0);
+    assert.ok(plane.arcSectorTriangles.length > 0);
+    assert.ok(plane.arcCurvePoints.length >= 4);
+    assert.ok(
+      plane.seamLines.length > 0,
+      'Angle plane slicing through the boss MUST produce analytical seam segments'
+    );
+  });
+
+  it('Mark 7: computes 4-tier snap marker visibility and formats Radius + Angle Plane in spatial prompt payload', () => {
+    const s = DEFAULT_MEASURE_VISUAL_SETTINGS;
+    const locked = computeSnapMarkerVisibility(s, true, false, 0);
+    assert.equal(locked.opacity, 1);
+    assert.ok(locked.scale > 1.1);
+
+    const prox = computeSnapMarkerVisibility(s, false, false, 40);
+    assert.ok(prox.opacity > s.baselineDotOpacity);
+
+    const faceRevealed = computeSnapMarkerVisibility(s, false, true, 300);
+    assert.ok(faceRevealed.opacity > s.baselineDotOpacity);
+
+    const hiddenBaseline = computeSnapMarkerVisibility(
+      { ...s, baselineDotOpacity: 0 },
+      false,
+      false,
+      300
+    );
+    assert.equal(hiddenBaseline.opacity, 0);
+
+    // Spatial prompt telemetry includes Radius and Angle Plane label
+    const radPayload = formatSpatialPromptPayload({
+      displayName: 'part.scad',
+      mode: '3d',
+      bounds: null,
+      triangleCount: 12,
+      cameraPose: null,
+      pins: [],
+      overrides: {},
+      measurement: {
+        p1: [0, 0, 10],
+        p2: [8, 0, 10],
+        distance: 8,
+        mode: '2pt',
+        radiusMm: 8,
+        snap1: 'center',
+        snap2: 'rim',
+      },
+    });
+    assert.ok(radPayload.includes('R=8.00 mm'));
+
+    const angPayload = formatSpatialPromptPayload({
+      displayName: 'part.scad',
+      mode: '3d',
+      bounds: null,
+      triangleCount: 12,
+      cameraPose: null,
+      pins: [],
+      overrides: {},
+      measurement: {
+        p1: [10, 0, 5],
+        apex: [0, 0, 5],
+        p2: [0, 10, 12],
+        distance: null,
+        mode: 'angle',
+        angleDeg: 62.4,
+        anglePlaneLabel: 'Oblique 3D Plane',
+      },
+    });
+    assert.ok(angPayload.includes('Oblique 3D Plane'));
+  });
 });
+

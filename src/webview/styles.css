@@ -2790,3 +2790,70 @@ body.theme-light .meas-kept-pill {
 .meas-saved-del:hover {
   color: #f87171;
 }
+
+/* Mark 7 (Issue #71): Precision Loupe & Measurement Options Panel */
+.measure-loupe-canvas {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 148px;
+  height: 148px;
+  border-radius: 50%;
+  pointer-events: none;
+  z-index: 16;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(56, 189, 248, 0.35);
+}
+
+:root[data-theme='light'] .measure-loupe-canvas,
+body.theme-light .measure-loupe-canvas {
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.28), 0 0 0 1px rgba(2, 132, 199, 0.45);
+}
+
+.meas-options-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 5px;
+  margin-top: 3px;
+  border-top: 1px solid rgba(148, 163, 184, 0.22);
+}
+
+.meas-opt-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.meas-opt-label {
+  min-width: 34px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #cbd5e1;
+  user-select: none;
+}
+
+.meas-opt-slider {
+  flex: 1 1 70px;
+  min-width: 60px;
+  max-width: 112px;
+  height: 4px;
+  accent-color: #38bdf8;
+  cursor: pointer;
+}
+
+.meas-opt-val {
+  min-width: 34px;
+  text-align: right;
+  font-size: 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #f1f5f9;
+}
+
+.meas-opt-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-wrap: wrap;
+}
+

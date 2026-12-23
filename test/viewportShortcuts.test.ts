@@ -163,5 +163,20 @@ describe('CAD Viewport Keyboard Shortcut Resolver', () => {
       }),
       { type: 'toggleXRay' }
     );
+
+    // Mark 7: L toggles Precision Loupe ONLY when 3D Measure mode is active
+    assert.deepEqual(
+      resolveViewportShortcut({ key: 'l', code: 'KeyL' }, '3d', { measureActive: true }),
+      { type: 'toggleMeasureLoupe' }
+    );
+    assert.equal(
+      resolveViewportShortcut({ key: 'l', code: 'KeyL' }, '3d', { measureActive: false }),
+      null
+    );
+    assert.equal(
+      resolveViewportShortcut({ key: 'l', code: 'KeyL' }, '2d', { measureActive: true }),
+      null
+    );
   });
 });
+

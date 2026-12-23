@@ -121,6 +121,8 @@ export interface SpatialMeasurementVector {
   wallNormal?: Vec3 | null;
   circle1?: { diameter: number; radius: number; segments: number } | null;
   circle2?: { diameter: number; radius: number; segments: number } | null;
+  radiusMm?: number | null;
+  anglePlaneLabel?: string | null;
   faceAngleDeg?: number | null;
   parallelPerpDist?: number | null;
 }
@@ -512,8 +514,9 @@ export function formatSpatialPromptPayload(ctx: PinPromptContext): string {
     ctx.measurement.p2 &&
     typeof ctx.measurement.angleDeg === 'number'
   ) {
+    const planePart = ctx.measurement.anglePlaneLabel ? ` | plane=${ctx.measurement.anglePlaneLabel}` : '';
     lines.push(
-      `Protractor Angle: P1=${formatVec3Mm(ctx.measurement.p1)} mm → Apex=${formatVec3Mm(ctx.measurement.apex)} mm → P2=${formatVec3Mm(ctx.measurement.p2)} mm | ∠=${ctx.measurement.angleDeg.toFixed(1)}°`
+      `Protractor Angle: P1=${formatVec3Mm(ctx.measurement.p1)} mm → Apex=${formatVec3Mm(ctx.measurement.apex)} mm → P2=${formatVec3Mm(ctx.measurement.p2)} mm | ∠=${ctx.measurement.angleDeg.toFixed(1)}°${planePart}`
     );
   } else if (ctx.measurement?.p1 && ctx.measurement?.p2 && ctx.measurement.distance !== null) {
     const m = ctx.measurement;
@@ -533,6 +536,9 @@ export function formatSpatialPromptPayload(ctx: PinPromptContext): string {
       const s2 = m.snap2 ? ` [${m.snap2}]` : '';
       const axisPart = m.axisLock && m.axisLock !== 'free' ? ` | axis=${m.axisLock.toUpperCase()}` : '';
       const extras: string[] = [];
+      if (typeof m.radiusMm === 'number') {
+        extras.push(`Radius R=${m.radiusMm.toFixed(2)} mm (Ø${(m.radiusMm * 2).toFixed(2)} mm)`);
+      }
       if (m.circle1) {
         extras.push(`C1 Ø${m.circle1.diameter.toFixed(2)} mm (inferred, ${m.circle1.segments}-gon)`);
       }

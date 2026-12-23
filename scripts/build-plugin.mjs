@@ -374,6 +374,7 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
         </div>
         <div id="measure-overlay" class="measure-overlay hidden" aria-hidden="true">
           <svg id="measure-reticle-svg" class="measure-reticle-svg" width="100%" height="100%"></svg>
+          <canvas id="measure-loupe-canvas" class="measure-loupe-canvas hidden" width="148" height="148"></canvas>
           <div id="measure-hover-pill" class="measure-hover-pill hidden"></div>
         </div>
         <div id="measure-kept-overlay" class="measure-kept-overlay" aria-hidden="true"></div>
@@ -386,14 +387,16 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
           <div id="hud-measure" class="hud hud-measure hidden" role="region" aria-label="Precision CAD Measurement">
             <div class="meas-top-row">
               <div class="meas-seg" role="group" aria-label="Measure mode">
-                <button id="btn-meas-mode-2pt" type="button" class="meas-chip active" data-meas-mode="2pt" title="2-Point Caliper (W)">2-Pt</button>
+                <button id="btn-meas-mode-2pt" type="button" class="meas-chip active" data-meas-mode="2pt" title="2-Point Caliper &amp; Radius (W)">2-Pt</button>
                 <button id="btn-meas-mode-wall" type="button" class="meas-chip" data-meas-mode="wall" title="1-Click Wall Thickness Probe (W)">Wall</button>
                 <button id="btn-meas-mode-angle" type="button" class="meas-chip" data-meas-mode="angle" title="3-Point Vertex-Snapped Protractor (W)">Ang</button>
               </div>
-              <button id="btn-meas-snap" type="button" class="meas-chip active" aria-pressed="true" title="Toggle Vertex / Midpoint / Circle-Center Snapping">Snap &#10003;</button>
+              <button id="btn-meas-snap" type="button" class="meas-chip active" aria-pressed="true" title="Toggle CAD Snapping">Snap &#10003;</button>
+              <button id="btn-meas-loupe" type="button" class="meas-chip" aria-pressed="false" title="Toggle Precision Loupe (L)">Loupe</button>
               <button id="btn-meas-unit" type="button" class="meas-chip" title="Toggle display unit (mm / in)">mm</button>
               <button id="btn-meas-copy" type="button" class="meas-chip hidden" title="Copy measurement readout">Copy</button>
               <button id="btn-meas-keep" type="button" class="meas-chip hidden" title="Keep active measurement (M1–M5, max 5)">Keep</button>
+              <button id="btn-meas-options" type="button" class="meas-chip" aria-expanded="false" title="Measurement snap filters, line width &amp; loupe options">&#9881;</button>
               <button id="btn-measure-clear" type="button" class="btn-mini meas-close-btn" title="Clear measurement">&times;</button>
             </div>
             <div id="meas-axis-row" class="meas-axis-row">
@@ -404,6 +407,50 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
                 <button type="button" class="meas-chip meas-axis-z" data-axis="z" title="Lock to Z axis">Z</button>
               </div>
               <button id="btn-meas-delta" type="button" class="meas-chip active" aria-pressed="true" title="Toggle 3D RGB ΔX/ΔY/ΔZ projection legs">&Delta;</button>
+            </div>
+            <div id="meas-options-panel" class="meas-options-panel hidden">
+              <div class="meas-opt-row">
+                <span class="meas-opt-label">Snaps</span>
+                <div class="meas-opt-chips" role="group" aria-label="Snap target filters">
+                  <button type="button" class="meas-chip active" data-snap-filter="vertex" aria-pressed="true" title="Vertex corners">Vtx</button>
+                  <button type="button" class="meas-chip active" data-snap-filter="midpoint" aria-pressed="true" title="Sharp edge midpoints">Mid</button>
+                  <button type="button" class="meas-chip active" data-snap-filter="center" aria-pressed="true" title="Circle / hole centers">Cen</button>
+                  <button type="button" class="meas-chip active" data-snap-filter="rim" aria-pressed="true" title="Circle borders (Radius)">Rim</button>
+                  <button type="button" class="meas-chip active" data-snap-filter="faceCenter" aria-pressed="true" title="Surface geometric centers">Fac</button>
+                </div>
+              </div>
+              <div class="meas-opt-row">
+                <label class="meas-opt-label" for="meas-opt-lw">Line</label>
+                <input id="meas-opt-lw" class="meas-opt-slider" type="range" min="1" max="5" step="0.5" value="2.5" />
+                <span id="meas-opt-lw-val" class="meas-opt-val">2.5px</span>
+                <div class="meas-opt-chips">
+                  <button type="button" class="meas-chip" data-lw-preset="1.5">Thin</button>
+                  <button type="button" class="meas-chip active" data-lw-preset="2.5">Med</button>
+                  <button type="button" class="meas-chip" data-lw-preset="4">Bold</button>
+                </div>
+              </div>
+              <div class="meas-opt-row">
+                <label class="meas-opt-label" for="meas-opt-zoom">Zoom</label>
+                <input id="meas-opt-zoom" class="meas-opt-slider" type="range" min="1.5" max="5" step="0.5" value="2.5" />
+                <span id="meas-opt-zoom-val" class="meas-opt-val">2.5&times;</span>
+              </div>
+              <div class="meas-opt-row">
+                <label class="meas-opt-label" for="meas-opt-prox">Boost</label>
+                <input id="meas-opt-prox" class="meas-opt-slider" type="range" min="60" max="180" step="10" value="110" />
+                <span id="meas-opt-prox-val" class="meas-opt-val">110px</span>
+              </div>
+              <div class="meas-opt-row">
+                <label class="meas-opt-label" for="meas-opt-dots">Dots</label>
+                <input id="meas-opt-dots" class="meas-opt-slider" type="range" min="0" max="85" step="5" value="50" />
+                <span id="meas-opt-dots-val" class="meas-opt-val">50%</span>
+              </div>
+              <div class="meas-opt-row">
+                <div class="meas-opt-chips">
+                  <button id="btn-meas-face-reveal" type="button" class="meas-chip active" aria-pressed="true" title="Highlight hovered face and elevate its snap points">Face Reveal</button>
+                  <button id="btn-meas-tether" type="button" class="meas-chip active" aria-pressed="true" title="Dashed tether from cursor to locked snap point">Tether</button>
+                  <button id="btn-meas-angle-plane" type="button" class="meas-chip active" aria-pressed="true" title="Depth-tested 3D angle plane surface in Ang mode">Angle Plane</button>
+                </div>
+              </div>
             </div>
             <div class="meas-readout-row">
               <span id="measure-text" class="meas-primary">Click first point on mesh...</span>
