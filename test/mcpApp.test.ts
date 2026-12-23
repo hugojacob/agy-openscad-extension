@@ -116,6 +116,10 @@ test('antigravity-plugin manifest, mcp_config, logo, rules, and skill conform to
   assert.ok(existsSync(skillPath));
   const skillText = readFileSync(skillPath, 'utf8');
   assert.match(skillText, /^---\s*\nname:\s*openscad-preview\b/);
+  assert.match(skillText, /print_plate/);
+  assert.match(skillText, /assembled/);
+  assert.match(skillText, /exploded/);
+  assert.match(skillText, /\/\* \[Hidden\] \*\//);
 
   const rulePath = join(PLUGIN_DIR, 'rules/openscad-authoring.md');
   assert.ok(existsSync(rulePath), 'rules/openscad-authoring.md must exist');
@@ -128,6 +132,10 @@ test('antigravity-plugin manifest, mcp_config, logo, rules, and skill conform to
   assert.match(ruleText, /DejaVu Sans/);
   assert.match(ruleText, /preview_openscad/);
   assert.match(ruleText, /diff_openscad/);
+  assert.match(ruleText, /print_plate/);
+  assert.match(ruleText, /assembled/);
+  assert.match(ruleText, /exploded/);
+  assert.match(ruleText, /\/\* \[Hidden\] \*\//);
 
   const pluginReadme = readFileSync(join(PLUGIN_DIR, 'README.md'), 'utf8');
   assert.equal(
