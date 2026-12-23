@@ -181,6 +181,21 @@ test('build-plugin builds valid mcp-server.mjs, run-mcp-server.sh, and viewer.ht
   assert.ok(htmlText.includes('id="pin-quick-chips"'));
   assert.ok(htmlText.includes('id="btn-pin-send"'));
   assert.ok(htmlText.includes('id="hud-pins"'));
+  assert.ok(htmlText.includes('id="view-menu-wrap"'));
+  assert.ok(htmlText.includes('id="btn-view"'));
+  assert.ok(htmlText.includes('id="view-popover"'));
+  assert.ok(htmlText.includes('id="btn-view-ortho"'));
+  assert.ok(htmlText.includes('id="btn-view-shortcuts"'));
+  assert.ok(htmlText.includes('id="hud-top-left-stack"'));
+  assert.ok(htmlText.includes('id="viewcube-widget"'));
+  assert.ok(htmlText.includes('id="vc-cube"'));
+  assert.ok(htmlText.includes('id="vc-triad-axes"'));
+  assert.ok(htmlText.includes('id="vc-home-btn"'));
+  assert.ok(htmlText.includes('id="vc-roll-bar"'));
+  assert.ok(htmlText.includes('id="vc-caret-btn"'));
+  assert.ok(htmlText.includes('id="shortcuts-modal"'));
+  assert.ok(htmlText.includes('id="toast-pill"'));
+  assert.ok(htmlText.includes('id="canvas3d" tabindex="0"'));
 
   const responses = await sendMcpRequests(serverPath, [
     { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } },

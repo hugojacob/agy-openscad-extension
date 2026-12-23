@@ -46,6 +46,7 @@ import {
   type DiffXRayPalettes,
   type XRayPalette,
 } from '../shared/viewerTheme.ts';
+import { vcShortestAngleDelta, VIEWCUBE_POLE_EPS } from '../shared/viewCube.ts';
 
 export interface MeasurementState {
   p1: Vec3 | null;
@@ -494,6 +495,7 @@ export class Renderer3D {
   private dragMoved = false;
   private lastPointerX = 0;
   private lastPointerY = 0;
+  private cameraTweenRaf: number | null = null;
   private bgColor: [number, number, number] = [0.118, 0.118, 0.118];
   private edgeColor: [number, number, number, number] = computeThemeEdgeColor(false);
   private xrayRimColor: [number, number, number] = computeXRayPalette(false).rimColor;
@@ -779,6 +781,7 @@ export class Renderer3D {
   }
 
   public setMesh(mesh: ParsedMesh, preserveCamera: boolean): void {
+    this.cancelCameraTween();
     const prevBounds = this.getPreviousValidBounds();
     this.releaseDiffBuffers();
     this.diffCurrentMesh = null;
@@ -805,6 +808,7 @@ export class Renderer3D {
     preserveCamera = false,
     mode: DiffDisplayMode = 'overlay'
   ): void {
+    this.cancelCameraTween();
     const prevBounds = this.getPreviousValidBounds();
     this.diffCurrentMesh = currentMesh;
     this.diffHeadMesh = headMesh;
@@ -832,6 +836,7 @@ export class Renderer3D {
     fallbackReason?: string,
     mode?: DiffDisplayMode
   ): void {
+    this.cancelCameraTween();
     const prevBounds = this.getPreviousValidBounds();
     const wasInDiffMode = this.isDiffMode();
     const cleanedReason = fallbackReason?.trim() || null;
@@ -1004,6 +1009,7 @@ export class Renderer3D {
   }
 
   public setCameraPreset(preset: CameraPreset): void {
+    this.cancelCameraTween();
     this.camera.setPreset(preset);
     const bounds = this.getActiveBounds();
     if (bounds) {
@@ -1013,11 +1019,116 @@ export class Renderer3D {
   }
 
   public fitToModel(): void {
+    this.cancelCameraTween();
     const bounds = this.getActiveBounds();
     if (bounds) {
       this.camera.fitToBounds(bounds, this.getAspect());
       this.render();
     }
+  }
+
+  public getCameraAngles(): { theta: number; phi: number } {
+    return { theta: this.camera.theta, phi: this.camera.phi };
+  }
+
+  public orbitBy(deltaXRad: number, deltaYRad: number): void {
+    this.cancelCameraTween();
+    this.camera.orbit(deltaXRad, deltaYRad);
+    this.render();
+  }
+
+  public cancelCameraTween(): void {
+    if (this.cameraTweenRaf !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.cameraTweenRaf);
+      }
+      this.cameraTweenRaf = null;
+    }
+  }
+
+  /**
+   * Smoothly animates camera orientation (theta, phi) via 180 ms cubic ease-out shortest-arc
+   * interpolation while preserving user zoom and pan by default (`fit: false`).
+   * Honors `prefers-reduced-motion: reduce` and runs requestAnimationFrame ONLY while active
+   * (strictly 0% idle CPU).
+   */
+  public animateToAngles(
+    targetTheta: number,
+    targetPhi: number,
+    options?: { fit?: boolean; durationMs?: number }
+  ): void {
+    this.cancelCameraTween();
+    const clampedTargetPhi = Math.max(
+      VIEWCUBE_POLE_EPS,
+      Math.min(Math.PI - VIEWCUBE_POLE_EPS, targetPhi)
+    );
+    const shouldFit = Boolean(options?.fit);
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const canAnimate = typeof requestAnimationFrame === 'function';
+    const rawDuration = options?.durationMs ?? 180;
+    const durationMs = prefersReduced || !canAnimate || rawDuration <= 0 ? 0 : rawDuration;
+
+    const startTheta = this.camera.theta;
+    const startPhi = this.camera.phi;
+    const deltaTheta = vcShortestAngleDelta(startTheta, targetTheta);
+    const deltaPhi = clampedTargetPhi - startPhi;
+
+    const startTarget: Vec3 = [this.camera.target[0], this.camera.target[1], this.camera.target[2]];
+    const startDistance = this.camera.distance;
+    let endTarget: Vec3 = startTarget;
+    let endDistance = startDistance;
+
+    if (shouldFit) {
+      const bounds = this.getActiveBounds();
+      if (bounds) {
+        const scratchCam = new OrbitCamera();
+        scratchCam.fovYRad = this.camera.fovYRad;
+        scratchCam.projection = this.camera.projection;
+        scratchCam.fitToBounds(bounds, this.getAspect());
+        endTarget = [scratchCam.target[0], scratchCam.target[1], scratchCam.target[2]];
+        endDistance = scratchCam.distance;
+        this.camera.modelRadius = scratchCam.modelRadius;
+      }
+    }
+
+    if (durationMs <= 0) {
+      this.camera.theta = startTheta + deltaTheta;
+      this.camera.phi = clampedTargetPhi;
+      this.camera.target = [endTarget[0], endTarget[1], endTarget[2]];
+      this.camera.distance = endDistance;
+      this.render();
+      return;
+    }
+
+    let startTime: number | null = null;
+
+    const step = (now: number): void => {
+      if (startTime === null) {
+        startTime = now;
+      }
+      const elapsed = Math.max(0, now - startTime);
+      const raw = Math.min(1, elapsed / durationMs);
+      const eased = 1 - Math.pow(1 - raw, 3);
+      this.camera.theta = startTheta + deltaTheta * eased;
+      this.camera.phi = startPhi + deltaPhi * eased;
+      this.camera.target = [
+        startTarget[0] + (endTarget[0] - startTarget[0]) * eased,
+        startTarget[1] + (endTarget[1] - startTarget[1]) * eased,
+        startTarget[2] + (endTarget[2] - startTarget[2]) * eased,
+      ];
+      this.camera.distance = startDistance + (endDistance - startDistance) * eased;
+      this.render();
+      if (raw < 1) {
+        this.cameraTweenRaf = requestAnimationFrame(step);
+      } else {
+        this.cameraTweenRaf = null;
+      }
+    };
+
+    this.cameraTweenRaf = requestAnimationFrame(step);
   }
 
   public setProjection(mode: ProjectionMode): void {
@@ -1818,6 +1929,7 @@ export class Renderer3D {
   }
 
   public dispose(): void {
+    this.cancelCameraTween();
     const gl = this.gl;
     this.opaqueMeshRes = this.deleteVaoResource(this.opaqueMeshRes);
     this.translucentMeshRes = this.deleteVaoResource(this.translucentMeshRes);
@@ -2068,6 +2180,10 @@ export class Renderer3D {
     this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
     this.canvas.addEventListener('pointerdown', (e) => {
+      this.cancelCameraTween();
+      if (typeof this.canvas.focus === 'function') {
+        this.canvas.focus({ preventScroll: true });
+      }
       this.isDragging = true;
       this.dragButton = e.button;
       this.dragMoved = false;
@@ -2124,6 +2240,7 @@ export class Renderer3D {
       'wheel',
       (e) => {
         e.preventDefault();
+        this.cancelCameraTween();
         const factor = e.deltaY > 0 ? 1.12 : 1 / 1.12;
         this.camera.zoom(factor);
         this.render();

@@ -2284,6 +2284,93 @@ describe('src/webview/styles.css Layout, Theme & Ergonomic Scrollbar Contracts',
       h.cleanup();
     }
   });
+
+  it('Renderer3D exposes getCameraAngles, orbitBy, animateToAngles (preserving zoom/pan or fitting), and cancelCameraTween', () => {
+    const h = createRenderer3dTestHarness();
+    try {
+      const box = buildBoxMesh(0, 0, 0, 20, 10, 15);
+      h.renderer.setMesh(box, false);
+
+      // Default angles match iso (-PI/4, 0.32*PI)
+      const initialAngles = h.renderer.getCameraAngles();
+      assert.ok(Math.abs(initialAngles.theta - (-Math.PI * 0.25)) < 1e-6);
+      assert.ok(Math.abs(initialAngles.phi - (Math.PI * 0.32)) < 1e-6);
+
+      // orbitBy updates theta/phi and clamps phi strictly away from poles
+      h.renderer.orbitBy(0.25, 0.15);
+      const afterOrbit = h.renderer.getCameraAngles();
+      assert.ok(Math.abs(afterOrbit.theta - (initialAngles.theta - 0.25)) < 1e-6);
+      assert.ok(Math.abs(afterOrbit.phi - (initialAngles.phi - 0.15)) < 1e-6);
+
+      // Zoom/pan distance preserved when animateToAngles(..., { fit: false }) snaps (synchronous fallback without rAF)
+      const poseBeforeSnap = h.renderer.getCameraPoseSummary();
+      assert.ok(poseBeforeSnap);
+      h.renderer.animateToAngles(0, Math.PI * 0.5, { fit: false, durationMs: 180 });
+      const snappedAngles = h.renderer.getCameraAngles();
+      const poseAfterSnap = h.renderer.getCameraPoseSummary();
+      assert.ok(poseAfterSnap);
+      assert.ok(Math.abs(snappedAngles.theta) < 1e-6);
+      assert.ok(Math.abs(snappedAngles.phi - Math.PI * 0.5) < 1e-6);
+      assert.ok(
+        Math.abs(poseAfterSnap.distance - poseBeforeSnap.distance) < 1e-3,
+        'animateToAngles with fit=false must preserve camera distance'
+      );
+
+      // animateToAngles with fit=true snaps and fits model cleanly; cancelCameraTween is safe to call anytime
+      h.renderer.animateToAngles(-Math.PI * 0.25, Math.PI * 0.32, { fit: true, durationMs: 180 });
+      assert.doesNotThrow(() => h.renderer.cancelCameraTween());
+      const afterHome = h.renderer.getCameraAngles();
+      assert.ok(Math.abs(afterHome.theta - (-Math.PI * 0.25)) < 1e-6);
+      assert.ok(Math.abs(afterHome.phi - Math.PI * 0.32) < 1e-6);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('styles.css defines Fusion ViewCube, narrow-pane layout, HUD stack, and keeps #history-drawer normal-flow across breakpoints', () => {
+    const css = readFileSync(STYLES_CSS_PATH, 'utf8');
+    const stripped = css.replace(/\/\*[\s\S]*?\*\//g, '');
+
+    // Toolbar groups wrap cleanly in narrow panes
+    assert.ok(/\.toolbar-group\s*\{[^}]*flex-wrap\s*:\s*wrap/s.test(stripped));
+
+    // Narrow-pane customizer overlays while #history-drawer remains normal-flow flex (NO position: absolute/fixed)
+    assert.ok(css.includes('#app.narrow-pane #customizer-drawer'));
+    assert.ok(css.includes('#app.narrow-pane .history-drawer'));
+    const narrowHistoryMatch = stripped.match(/#app\.narrow-pane\s+\.history-drawer\s*\{([^}]*)\}/);
+    assert.ok(narrowHistoryMatch, 'Expected #app.narrow-pane .history-drawer rule');
+    assert.equal(
+      /position\s*:\s*(absolute|fixed)/i.test(narrowHistoryMatch[1]),
+      false,
+      '#app.narrow-pane .history-drawer must stay normal-flow (never position: absolute/fixed)'
+    );
+
+    const requiredViewCubeSelectors = [
+      '.hud-top-left-stack',
+      '.viewcube-widget',
+      '.vc-stage',
+      '.vc-cube',
+      '.vc-face',
+      '.vc-cell',
+      '.vc-home-btn',
+      '.vc-roll-bar',
+      '.vc-caret-btn',
+      '.vc-context-menu',
+      '.vc-hover-readout',
+      '.viewport-container.vc-compact',
+      '.viewport-container.vc-micro',
+      '.viewport-container.vp-diff-left',
+      '.viewport-container.vp-compact-bottom',
+      '.viewport-container.vp-stack-bottom',
+      '.shortcuts-backdrop',
+      '.shortcuts-card',
+      '.sc-row-btn',
+      '.toast-pill',
+      '--vc-face-bg',
+      '--vc-hot-border',
+    ];
+    for (const sel of requiredViewCubeSelectors) {
+      assert.ok(css.includes(sel), `Expected ViewCube/layout hook "${sel}" in styles.css`);
+    }
+  });
 });
-
-
