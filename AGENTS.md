@@ -197,6 +197,13 @@ agy plugin install ./antigravity-plugin
 - Always create a feature/fix/release branch, commit cleanly, open a PR against `master` via `gh pr create`, wait for `.github/workflows/ci.yml` to pass green (typecheck + live WASM tests + plugin build), and merge via `gh pr merge --merge --delete-branch`.
 - Keep `.agents/` untracked and never commit scratch or `.agents/` files.
 
+### Visual Documentation Policy (Screenshots & Mockups)
+- **PR Screenshots (Starting with PR #68)**: Whenever a PR introduces or modifies UI/viewer behavior, capture real screenshots of the rendered changes (e.g., via headless Chrome/Playwright against the built standalone viewer HTML), verify every screenshot visually before attaching, and embed them in a `## Screenshots` section of the PR description.
+- **User Review**: Always present the captured screenshots to the user and explicitly ask them to review the screenshots.
+- **Release Notes**: When cutting a release, include the relevant PR screenshots in the GitHub Release notes so users can visually inspect the new features.
+- **Design Mockups on Issues**: Whenever designing a new feature, attach the design mockups or screenshots of them to the corresponding GitHub Issue in a `## Design Mockups` section.
+- **Asset Hosting (`docs-assets` orphan branch)**: Store PR screenshots and issue mockup PNGs on the dedicated orphan branch `docs-assets` (under `prs/pr-<N>/` and `issues/issue-<N>/`) via a temporary `git worktree` and reference them using immutable commit-SHA `https://raw.githubusercontent.com/hugojacob/agy-openscad-extension/<SHA>/...` URLs so binary assets never bloat `master` or pollute PR code diffs.
+
 ### Versioning & Tag Convention (IMPORTANT)
 - **Current baseline version**: `1.6.0`.
 - **Plain SemVer tags ONLY — NO `v` prefix**: Use `1.0.0`, `1.0.1`, `1.1.0`, `2.0.0`, etc. (Do **not** tag `v1.0.0`.)
