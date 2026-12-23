@@ -13,6 +13,12 @@ export interface ParsedMesh {
   colors: Float32Array;
   /** Deduplicated line segment pairs for wireframe/edge overlay: [x0, y0, z0, x1, y1, z1, ...] */
   edgePositions: Float32Array;
+  /** Deduplicated mesh vertices [x0, y0, z0, ...] retained from OFF vertex table */
+  uniqueVertices?: Float32Array;
+  /** Per-triangle vertex indices [i0, i1, i2, ...] indexing into uniqueVertices */
+  triangleVertexIndices?: Uint32Array;
+  /** Deduplicated undirected polygon boundary edge vertex index pairs [lo, hi, ...] */
+  boundaryEdgeIndices?: Uint32Array;
   triangleCount: number;
   vertexCount: number;
   bounds: BoundingBox;
@@ -145,6 +151,8 @@ export function parseOffMesh(offText: string): ParsedMesh {
   const normList: number[] = [];
   const colorList: number[] = [];
   const edgeList: number[] = [];
+  const boundaryEdgeIdxList: number[] = [];
+  const triIdxList: number[] = [];
   const seenEdges = new Set<string>();
 
   for (let f = 0; f < numFaces && cursor < tokens.length; f++) {
@@ -224,6 +232,7 @@ export function parseOffMesh(offText: string): ParsedMesh {
         continue;
       }
       seenEdges.add(edgeKey);
+      boundaryEdgeIdxList.push(lo, hi);
       edgeList.push(
         vertices[i0 * 3],
         vertices[i0 * 3 + 1],
@@ -280,6 +289,7 @@ export function parseOffMesh(offText: string): ParsedMesh {
       posList.push(x0, y0, z0, x1, y1, z1, x2, y2, z2);
       normList.push(nx, ny, nz, nx, ny, nz, nx, ny, nz);
       colorList.push(r, g, b, a, r, g, b, a, r, g, b, a);
+      triIdxList.push(i0, i1, i2);
     }
   }
 
@@ -301,6 +311,9 @@ export function parseOffMesh(offText: string): ParsedMesh {
     normals: new Float32Array(normList),
     colors: new Float32Array(colorList),
     edgePositions: new Float32Array(edgeList),
+    uniqueVertices: new Float32Array(vertices),
+    triangleVertexIndices: new Uint32Array(triIdxList),
+    boundaryEdgeIndices: new Uint32Array(boundaryEdgeIdxList),
     triangleCount: posList.length / 9,
     vertexCount: numVertices,
     bounds: {

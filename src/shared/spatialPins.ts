@@ -94,6 +94,15 @@ export interface SpatialMeasurementVector {
   p1: Vec3 | null;
   p2: Vec3 | null;
   distance: number | null;
+  mode?: '2pt' | 'wall' | 'angle';
+  snap1?: string;
+  snap2?: string;
+  axisLock?: 'free' | 'x' | 'y' | 'z';
+  wallNormal?: Vec3 | null;
+  circle1?: { diameter: number; radius: number; segments: number } | null;
+  circle2?: { diameter: number; radius: number; segments: number } | null;
+  faceAngleDeg?: number | null;
+  parallelPerpDist?: number | null;
 }
 
 export interface HistoricalCodeDiffEntry {
@@ -475,19 +484,49 @@ export function formatSpatialPromptPayload(ctx: PinPromptContext): string {
   }
 
   if (ctx.measurement?.p1 && ctx.measurement?.p2 && ctx.measurement.distance !== null) {
+    const m = ctx.measurement;
     const p1 = ctx.measurement.p1;
     const p2 = ctx.measurement.p2;
+    const dist = ctx.measurement.distance;
     const dx = p2[0] - p1[0];
     const dy = p2[1] - p1[1];
     const dz = p2[2] - p1[2];
-    lines.push(
-      `Measurement: P1=${formatVec3Mm(p1)} mm → P2=${formatVec3Mm(p2)} mm | ` +
-        `distance=${ctx.measurement.distance.toFixed(2)} mm | ` +
-        `ΔXYZ=(${dx >= 0 ? '+' : ''}${dx.toFixed(2)}, ${dy >= 0 ? '+' : ''}${dy.toFixed(2)}, ${dz >= 0 ? '+' : ''}${dz.toFixed(2)}) mm ` +
-        `(|ΔX|=${Math.abs(dx).toFixed(2)}, |ΔY|=${Math.abs(dy).toFixed(2)}, |ΔZ|=${Math.abs(dz).toFixed(2)} mm)`
-    );
+    if (m.mode === 'wall') {
+      const normPart = m.wallNormal ? ` (normal ${formatVec3Mm(m.wallNormal)})` : '';
+      lines.push(
+        `Wall thickness at ${formatVec3Mm(p1)} mm${normPart}: ${dist.toFixed(2)} mm → ${formatVec3Mm(p2)} mm`
+      );
+    } else {
+      const s1 = m.snap1 ? ` [${m.snap1}]` : '';
+      const s2 = m.snap2 ? ` [${m.snap2}]` : '';
+      const axisPart = m.axisLock && m.axisLock !== 'free' ? ` | axis=${m.axisLock.toUpperCase()}` : '';
+      const extras: string[] = [];
+      if (m.circle1) {
+        extras.push(`C1 Ø${m.circle1.diameter.toFixed(2)} mm (inferred, ${m.circle1.segments}-gon)`);
+      }
+      if (m.circle2) {
+        extras.push(`C2 Ø${m.circle2.diameter.toFixed(2)} mm (inferred, ${m.circle2.segments}-gon)`);
+      }
+      if (typeof m.parallelPerpDist === 'number') {
+        extras.push(`⊥=${m.parallelPerpDist.toFixed(2)} mm`);
+      } else if (typeof m.faceAngleDeg === 'number') {
+        extras.push(`∠=${m.faceAngleDeg.toFixed(1)}°`);
+      }
+      const extraPart = extras.length > 0 ? ` | ${extras.join(', ')}` : '';
+      lines.push(
+        `Measurement: P1=${formatVec3Mm(p1)}${s1} mm → P2=${formatVec3Mm(p2)}${s2} mm | ` +
+          `distance=${dist.toFixed(2)} mm${axisPart} | ` +
+          `ΔXYZ=(${dx >= 0 ? '+' : ''}${dx.toFixed(2)}, ${dy >= 0 ? '+' : ''}${dy.toFixed(2)}, ${dz >= 0 ? '+' : ''}${dz.toFixed(2)}) mm ` +
+          `(|ΔX|=${Math.abs(dx).toFixed(2)}, |ΔY|=${Math.abs(dy).toFixed(2)}, |ΔZ|=${Math.abs(dz).toFixed(2)} mm)${extraPart}`
+      );
+    }
   } else if (ctx.measurement?.p1) {
-    lines.push(`Measurement P1: ${formatVec3Mm(ctx.measurement.p1)} mm`);
+    const m = ctx.measurement;
+    const p1 = ctx.measurement.p1;
+    const c1 = m.circle1
+      ? ` | Circle Ø${m.circle1.diameter.toFixed(2)} mm (R=${m.circle1.radius.toFixed(2)} mm, inferred ${m.circle1.segments}-gon)`
+      : '';
+    lines.push(`Measurement P1: ${formatVec3Mm(p1)} mm${c1}`);
   }
 
   if (ctx.pins.length > 0) {

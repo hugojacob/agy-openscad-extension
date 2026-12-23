@@ -408,6 +408,12 @@ export interface RaycastHit {
   point: Vec3;
   distance: number;
   triangleIndex: number;
+  /** Unflipped outward CCW triangle vertices [v0, v1, v2] */
+  triVertices?: [Vec3, Vec3, Vec3];
+  /** Unflipped outward geometric normal normalize((v1 - v0) x (v2 - v0)) */
+  geometricNormal?: Vec3;
+  /** True when the picking ray approaches the front (outward) side of the triangle */
+  isFrontFace?: boolean;
 }
 
 /**
@@ -472,9 +478,23 @@ export function raycastMesh(ray: Ray, positions: Float32Array): RaycastHit | nul
     return null;
   }
 
+  const b = hitTri * 9;
+  const v0: Vec3 = [positions[b], positions[b + 1], positions[b + 2]];
+  const v1: Vec3 = [positions[b + 3], positions[b + 4], positions[b + 5]];
+  const v2: Vec3 = [positions[b + 6], positions[b + 7], positions[b + 8]];
+  const e1 = vec3Sub(v1, v0);
+  const e2 = vec3Sub(v2, v0);
+  const rawN = vec3Cross(e1, e2);
+  const nLen = vec3Length(rawN);
+  const geometricNormal: Vec3 = nLen > 1e-12 ? [rawN[0] / nLen, rawN[1] / nLen, rawN[2] / nLen] : [0, 0, 1];
+  const isFrontFace = vec3Dot(ray.direction, geometricNormal) < 0;
+
   return {
     point: [ox + dx * closestT, oy + dy * closestT, oz + dz * closestT],
     distance: closestT,
     triangleIndex: hitTri,
+    triVertices: [v0, v1, v2],
+    geometricNormal,
+    isFrontFace,
   };
 }

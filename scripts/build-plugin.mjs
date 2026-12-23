@@ -372,15 +372,45 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
             </div>
           </div>
         </div>
+        <div id="measure-overlay" class="measure-overlay hidden" aria-hidden="true">
+          <svg id="measure-reticle-svg" class="measure-reticle-svg" width="100%" height="100%"></svg>
+          <div id="measure-hover-pill" class="measure-hover-pill hidden"></div>
+        </div>
         <div id="hud-top-left-stack" class="hud-top-left-stack">
           <div id="hud-info" class="hud hud-top-left">
             <span id="hud-file" class="hud-title">OpenSCAD</span>
             <span id="hud-stats" class="hud-meta">Ready</span>
             <span id="hud-change-desc" class="hud-change-desc hidden"></span>
           </div>
-          <div id="hud-measure" class="hud hud-measure hidden">
-            <span id="measure-text">Click first point on mesh...</span>
-            <button id="btn-measure-clear" type="button" class="btn-mini" title="Clear measurement">&times;</button>
+          <div id="hud-measure" class="hud hud-measure hidden" role="region" aria-label="Precision CAD Measurement">
+            <div class="meas-top-row">
+              <div class="meas-seg" role="group" aria-label="Measure mode">
+                <button id="btn-meas-mode-2pt" type="button" class="meas-chip active" data-meas-mode="2pt" title="2-Point Caliper (W)">2-Pt</button>
+                <button id="btn-meas-mode-wall" type="button" class="meas-chip" data-meas-mode="wall" title="1-Click Wall Thickness Probe (W)">Wall</button>
+              </div>
+              <button id="btn-meas-snap" type="button" class="meas-chip active" aria-pressed="true" title="Toggle Vertex / Midpoint / Circle-Center Snapping">Snap &#10003;</button>
+              <button id="btn-meas-unit" type="button" class="meas-chip" title="Toggle display unit (mm / in)">mm</button>
+              <button id="btn-meas-copy" type="button" class="meas-chip hidden" title="Copy measurement readout">Copy</button>
+              <button id="btn-measure-clear" type="button" class="btn-mini meas-close-btn" title="Clear measurement">&times;</button>
+            </div>
+            <div id="meas-axis-row" class="meas-axis-row">
+              <div id="meas-axis-bar" class="meas-seg" role="group" aria-label="Axis lock (Tab on canvas)">
+                <button type="button" class="meas-chip active" data-axis="free" title="Free 3D distance (Tab on canvas)">Free</button>
+                <button type="button" class="meas-chip meas-axis-x" data-axis="x" title="Lock to X axis">X</button>
+                <button type="button" class="meas-chip meas-axis-y" data-axis="y" title="Lock to Y axis">Y</button>
+                <button type="button" class="meas-chip meas-axis-z" data-axis="z" title="Lock to Z axis">Z</button>
+              </div>
+              <button id="btn-meas-delta" type="button" class="meas-chip active" aria-pressed="true" title="Toggle 3D RGB ΔX/ΔY/ΔZ projection legs">&Delta;</button>
+            </div>
+            <div class="meas-readout-row">
+              <span id="measure-text" class="meas-primary">Click first point on mesh...</span>
+            </div>
+            <div id="measure-details" class="meas-details hidden"></div>
+            <div id="meas-circle-spacing" class="meas-circle-spacing hidden" role="group" aria-label="Circle spacing mode">
+              <button type="button" class="meas-chip active" data-cspace="center" title="Center-to-center distance">Ctr</button>
+              <button type="button" class="meas-chip" data-cspace="min" title="Minimum edge-to-edge clearance">Min</button>
+              <button type="button" class="meas-chip" data-cspace="max" title="Maximum outer span">Max</button>
+            </div>
           </div>
         </div>
         <div id="diff-mode-bar" class="hud diff-view-bar hidden" role="toolbar" aria-label="Diff view mode">

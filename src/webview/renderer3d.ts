@@ -47,23 +47,80 @@ import {
   type XRayPalette,
 } from '../shared/viewerTheme.ts';
 import { vcShortestAngleDelta, VIEWCUBE_POLE_EPS } from '../shared/viewCube.ts';
+import {
+  BVH_HOVER_MAX_TRIANGLES,
+  raycastFlatBvh,
+  type FlatBvh,
+} from '../shared/bvh.ts';
+import {
+  applyAxisLock,
+  buildMeshMeasureCache,
+  computeCirclePairSpacing,
+  computeFaceAngleAndClearance,
+  computeMmPerPixelAtPoint,
+  measureWallThickness,
+  snapMeasurementHit,
+  type CirclePairSpacing,
+  type DetectedCircleFeature,
+  type FaceAngleResult,
+  type MeasureAxisLock,
+  type MeasureSnapKind,
+  type MeasureSubMode,
+  type MeshMeasureCache,
+  type WallThicknessResult,
+} from '../shared/cadMeasure.ts';
 
 export interface MeasurementState {
   p1: Vec3 | null;
   p2: Vec3 | null;
   distance: number | null;
+  mode?: MeasureSubMode;
+  axisLock?: MeasureAxisLock;
+  snapEnabled?: boolean;
+  p2Raw?: Vec3 | null;
+  snap1?: MeasureSnapKind | null;
+  snap2?: MeasureSnapKind | null;
+  normal1?: Vec3 | null;
+  normal2?: Vec3 | null;
+  circle1?: DetectedCircleFeature | null;
+  circle2?: DetectedCircleFeature | null;
+  circlePairSpacing?: CirclePairSpacing | null;
+  faceAngle?: FaceAngleResult | null;
+  wallResult?: WallThicknessResult | null;
+  wallMessage?: string | null;
+  wallSourceLabel?: string | null;
+  highPolyHoverDisabled?: boolean;
+}
+
+export interface MeasureHoverState {
+  point: Vec3;
+  screenX: number;
+  screenY: number;
+  snapKind: MeasureSnapKind;
+  mode: MeasureSubMode;
+  liveDistance: number | null;
+  wallResult?: WallThicknessResult | null;
+  wallSourceLabel?: string | null;
+  circle?: DetectedCircleFeature | null;
+  p1Screen?: { x: number; y: number } | null;
+  highPolyHoverDisabled?: boolean;
 }
 
 export interface SurfacePickResult {
   point: Vec3;
   normal: Vec3;
+  /** Unflipped outward CCW geometric normal (required for Wall thickness & 2-face angle) */
+  geometricNormal?: Vec3;
+  triVertices?: [Vec3, Vec3, Vec3];
   triangleIndex: number;
   diffRole?: DiffChannelRole;
+  mesh?: ParsedMesh;
 }
 
 export interface PickableMeshCandidate {
   mesh: ParsedMesh;
   diffRole?: DiffChannelRole;
+  bvh?: FlatBvh | null;
 }
 
 const PICK_SURFACE_TIE_EPS = 1e-5;
@@ -117,7 +174,10 @@ export function pickRayAcrossMeshes(
     if (!candidate.mesh || candidate.mesh.positions.length < 9) {
       continue;
     }
-    const hit = raycastMesh(ray, candidate.mesh.positions);
+    const hit =
+      candidate.bvh && candidate.bvh.nodeCount > 0
+        ? raycastFlatBvh(ray, candidate.mesh.positions, candidate.bvh)
+        : raycastMesh(ray, candidate.mesh.positions);
     if (!hit) {
       continue;
     }
@@ -158,29 +218,31 @@ export function pickRayAcrossMeshes(
   }
 
   const base = winner.hit.triangleIndex * 9;
-  let normal: Vec3 = vec3Normalize([
-    winner.mesh.normals[base] ?? 0,
-    winner.mesh.normals[base + 1] ?? 0,
-    winner.mesh.normals[base + 2] ?? 1,
-  ]);
+  const geometricNormal: Vec3 = winner.hit.geometricNormal
+    ? [winner.hit.geometricNormal[0], winner.hit.geometricNormal[1], winner.hit.geometricNormal[2]]
+    : vec3Normalize([
+        winner.mesh.normals[base] ?? 0,
+        winner.mesh.normals[base + 1] ?? 0,
+        winner.mesh.normals[base + 2] ?? 1,
+      ]);
+  let normal: Vec3 = [geometricNormal[0], geometricNormal[1], geometricNormal[2]];
   // Ensure outward normal points toward the picking camera (matching double-sided shader)
   if (vec3Dot(normal, ray.direction) > 0) {
     normal = [-normal[0], -normal[1], -normal[2]];
   }
 
-  if (winner.diffRole !== undefined) {
-    return {
-      point: winner.hit.point,
-      normal,
-      triangleIndex: winner.hit.triangleIndex,
-      diffRole: winner.diffRole,
-    };
-  }
-  return {
+  const result: SurfacePickResult = {
     point: winner.hit.point,
     normal,
+    geometricNormal,
+    triVertices: winner.hit.triVertices,
     triangleIndex: winner.hit.triangleIndex,
+    mesh: winner.mesh,
   };
+  if (winner.diffRole !== undefined) {
+    result.diffRole = winner.diffRole;
+  }
+  return result;
 }
 
 /**
@@ -462,6 +524,8 @@ export class Renderer3D {
   private axesRes: VaoResource | null = null;
   private measureLineRes: VaoResource | null = null;
   private measurePointRes: VaoResource | null = null;
+  private measureHoverLineRes: VaoResource | null = null;
+  private meshMeasureCache = new WeakMap<ParsedMesh, MeshMeasureCache>();
 
   private currentMesh: ParsedMesh | null = null;
   private diffCurrentMesh: ParsedMesh | null = null;
@@ -483,9 +547,22 @@ export class Renderer3D {
   private showWireframe = false;
   private xrayMode = false;
   private measureMode = false;
+  private measureSubMode: MeasureSubMode = '2pt';
+  private measureAxisLock: MeasureAxisLock = 'free';
+  private measureSnapEnabled = true;
+  private showDeltaGuides = true;
   private pinMode = false;
-  private measurement: MeasurementState = { p1: null, p2: null, distance: null };
+  private measurement: MeasurementState = {
+    p1: null,
+    p2: null,
+    distance: null,
+    mode: '2pt',
+    axisLock: 'free',
+    snapEnabled: true,
+  };
+  private measureHover: MeasureHoverState | null = null;
   private onMeasurementChange?: (state: MeasurementState) => void;
+  private onMeasureHover?: (hover: MeasureHoverState | null) => void;
   private onSurfacePick?: (hit: SurfacePickResult) => void;
   private onCameraChange?: () => void;
 
@@ -496,6 +573,8 @@ export class Renderer3D {
   private lastPointerX = 0;
   private lastPointerY = 0;
   private cameraTweenRaf: number | null = null;
+  private measureHoverRaf: number | null = null;
+  private pendingHoverClient: { x: number; y: number } | null = null;
   private bgColor: [number, number, number] = [0.118, 0.118, 0.118];
   private edgeColor: [number, number, number, number] = computeThemeEdgeColor(false);
   private xrayRimColor: [number, number, number] = computeXRayPalette(false).rimColor;
@@ -774,8 +853,51 @@ export class Renderer3D {
     }
   }
 
+  private getMeshMeasureCache(mesh: ParsedMesh): MeshMeasureCache {
+    let cached = this.meshMeasureCache.get(mesh);
+    if (!cached) {
+      cached = buildMeshMeasureCache(mesh);
+      this.meshMeasureCache.set(mesh, cached);
+    }
+    return cached;
+  }
+
+  private isHighPolyHoverCapped(): boolean {
+    let total = 0;
+    for (const c of this.getActivePickCandidates()) {
+      total += c.mesh.triangleCount;
+    }
+    return total > BVH_HOVER_MAX_TRIANGLES;
+  }
+
+  private clearMeasureHover(shouldRender = false): void {
+    if (this.measureHoverRaf !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.measureHoverRaf);
+      this.measureHoverRaf = null;
+    }
+    this.pendingHoverClient = null;
+    const hadHover = this.measureHover !== null || this.measureHoverLineRes !== null;
+    this.measureHover = null;
+    this.measureHoverLineRes = this.deleteVaoResource(this.measureHoverLineRes);
+    if (hadHover) {
+      this.onMeasureHover?.(null);
+      if (shouldRender) {
+        this.render();
+      }
+    }
+  }
+
   private resetMeasurementState(): void {
-    this.measurement = { p1: null, p2: null, distance: null };
+    this.clearMeasureHover(false);
+    this.measurement = {
+      p1: null,
+      p2: null,
+      distance: null,
+      mode: this.measureSubMode,
+      axisLock: this.measureAxisLock,
+      snapEnabled: this.measureSnapEnabled,
+      highPolyHoverDisabled: this.isHighPolyHoverCapped(),
+    };
     this.rebuildMeasurementBuffers();
     this.onMeasurementChange?.(this.measurement);
   }
@@ -1181,12 +1303,87 @@ export class Renderer3D {
     this.canvas.style.cursor = this.measureMode || this.pinMode ? 'crosshair' : 'grab';
   }
 
+  public setOnMeasureHover(cb: ((hover: MeasureHoverState | null) => void) | undefined): void {
+    this.onMeasureHover = cb;
+  }
+
   public setMeasureMode(enabled: boolean, clearExisting = true): void {
     this.measureMode = enabled;
     this.canvas.style.cursor = this.measureMode || this.pinMode ? 'crosshair' : 'grab';
-    if (!enabled && clearExisting) {
-      this.clearMeasurement();
+    if (!enabled) {
+      this.clearMeasureHover(true);
+      if (clearExisting) {
+        this.clearMeasurement();
+      }
+    } else {
+      this.measurement = {
+        ...this.measurement,
+        mode: this.measureSubMode,
+        axisLock: this.measureAxisLock,
+        snapEnabled: this.measureSnapEnabled,
+        highPolyHoverDisabled: this.isHighPolyHoverCapped(),
+      };
+      this.onMeasurementChange?.(this.measurement);
     }
+  }
+
+  public setMeasureSubMode(mode: MeasureSubMode): void {
+    if (this.measureSubMode === mode) return;
+    this.measureSubMode = mode;
+    this.resetMeasurementState();
+    this.render();
+  }
+
+  public getMeasureSubMode(): MeasureSubMode {
+    return this.measureSubMode;
+  }
+
+  public setMeasureAxisLock(axis: MeasureAxisLock): void {
+    if (this.measureAxisLock === axis) return;
+    this.measureAxisLock = axis;
+    if (this.measureSubMode === '2pt' && this.measurement.p1 && this.measurement.p2Raw) {
+      const locked = applyAxisLock(this.measurement.p1, this.measurement.p2Raw, axis);
+      this.measurement = {
+        ...this.measurement,
+        axisLock: axis,
+        p2: locked.p2Effective,
+        distance: locked.distance,
+      };
+      this.rebuildMeasurementBuffers();
+      this.onMeasurementChange?.(this.measurement);
+      this.render();
+    } else {
+      this.measurement = { ...this.measurement, axisLock: axis };
+      this.onMeasurementChange?.(this.measurement);
+    }
+  }
+
+  public getMeasureAxisLock(): MeasureAxisLock {
+    return this.measureAxisLock;
+  }
+
+  public setMeasureSnapEnabled(enabled: boolean): void {
+    this.measureSnapEnabled = enabled;
+    this.measurement = { ...this.measurement, snapEnabled: enabled };
+    this.onMeasurementChange?.(this.measurement);
+  }
+
+  public getMeasureSnapEnabled(): boolean {
+    return this.measureSnapEnabled;
+  }
+
+  public setShowDeltaGuides(show: boolean): void {
+    this.showDeltaGuides = show;
+    this.rebuildMeasurementBuffers();
+    this.render();
+  }
+
+  public getShowDeltaGuides(): boolean {
+    return this.showDeltaGuides;
+  }
+
+  public getMeasurementState(): MeasurementState {
+    return this.measurement;
   }
 
   public clearMeasurement(): void {
@@ -1216,6 +1413,13 @@ export class Renderer3D {
   public getViewportCssSize(): { width: number; height: number } {
     const rect = this.canvas.getBoundingClientRect();
     return { width: rect.width, height: rect.height };
+  }
+
+  private attachLazyBvhs(candidates: readonly PickableMeshCandidate[]): PickableMeshCandidate[] {
+    return candidates.map((c) => {
+      const cache = this.getMeshMeasureCache(c.mesh);
+      return cache.bvh ? { ...c, bvh: cache.bvh } : c;
+    });
   }
 
   public pickSurface(clientX: number, clientY: number): SurfacePickResult | null {
@@ -1258,7 +1462,41 @@ export class Renderer3D {
       return null;
     }
 
-    return pickRayAcrossMeshes(ray, candidates, preferDeltaOverUnchanged);
+    const withBvh = this.measureMode || this.pinMode ? this.attachLazyBvhs(candidates) : candidates;
+    return pickRayAcrossMeshes(ray, withBvh, preferDeltaOverUnchanged);
+  }
+
+  /**
+   * Picks the target mesh for Wall-Thickness probing:
+   * In 3-way Diff mode, probes `diffCurrentMesh` (After) exclusively so internal
+   * CSG seam faces and removed ghosts never corrupt physical wall thickness.
+   */
+  private pickWallTarget(
+    clientX: number,
+    clientY: number
+  ): { pick: SurfacePickResult; sourceLabel: string | null } | null {
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const normX = (clientX - rect.left) / rect.width;
+    const ndcX = normX * 2 - 1;
+    const ndcY = 1 - ((clientY - rect.top) / rect.height) * 2;
+    const ray = this.camera.screenToRay(ndcX, ndcY, this.getAspect());
+    if (!ray) return null;
+
+    if (this.isDiffMode()) {
+      const targetMesh =
+        this.diffDisplayMode === 'head' ? this.diffHeadMesh : this.diffCurrentMesh;
+      const sourceLabel = this.diffDisplayMode === 'head' ? 'Before' : 'After';
+      if (!targetMesh || targetMesh.positions.length < 9) return null;
+      const withBvh = this.attachLazyBvhs([{ mesh: targetMesh }]);
+      const pick = pickRayAcrossMeshes(ray, withBvh, false);
+      return pick ? { pick, sourceLabel } : null;
+    }
+
+    if (!this.currentMesh || this.currentMesh.positions.length < 9) return null;
+    const withBvh = this.attachLazyBvhs([{ mesh: this.currentMesh }]);
+    const pick = pickRayAcrossMeshes(ray, withBvh, false);
+    return pick ? { pick, sourceLabel: null } : null;
   }
 
   public isPointOccluded(
@@ -1906,12 +2144,17 @@ export class Renderer3D {
     }
 
     // 4. Measurement overlay (rendered on top of depth buffer with per-vertex colors)
-    if (this.measurement.p1) {
+    if (this.measurement.p1 || this.measureHoverLineRes) {
       gl.disable(gl.DEPTH_TEST);
       gl.useProgram(this.lineProgram);
       gl.uniformMatrix4fv(this.lineUniforms.uViewProj, false, viewProj);
       gl.uniform4f(this.lineUniforms.uColorOverride, 0.0, 0.0, 0.0, 0.0);
-      if (this.measurement.p2 && this.measureLineRes) {
+      if (this.measureHoverLineRes) {
+        gl.uniform1f(this.lineUniforms.uPointSize, 1.0);
+        gl.bindVertexArray(this.measureHoverLineRes.vao);
+        gl.drawArrays(gl.LINES, 0, this.measureHoverLineRes.vertexCount);
+      }
+      if (this.measureLineRes) {
         gl.uniform1f(this.lineUniforms.uPointSize, 1.0);
         gl.bindVertexArray(this.measureLineRes.vao);
         gl.drawArrays(gl.LINES, 0, this.measureLineRes.vertexCount);
@@ -1930,6 +2173,7 @@ export class Renderer3D {
 
   public dispose(): void {
     this.cancelCameraTween();
+    this.clearMeasureHover(false);
     const gl = this.gl;
     this.opaqueMeshRes = this.deleteVaoResource(this.opaqueMeshRes);
     this.translucentMeshRes = this.deleteVaoResource(this.translucentMeshRes);
@@ -1939,6 +2183,7 @@ export class Renderer3D {
     this.axesRes = this.deleteVaoResource(this.axesRes);
     this.measureLineRes = this.deleteVaoResource(this.measureLineRes);
     this.measurePointRes = this.deleteVaoResource(this.measurePointRes);
+    this.measureHoverLineRes = this.deleteVaoResource(this.measureHoverLineRes);
     gl.deleteProgram(this.meshProgram);
     gl.deleteProgram(this.lineProgram);
   }
@@ -2129,38 +2374,416 @@ export class Renderer3D {
     this.axesRes = this.createColoredLineVao(aPos, aCol);
   }
 
+  private pushLineSeg(
+    pos: number[],
+    col: number[],
+    a: Vec3,
+    b: Vec3,
+    cA: readonly [number, number, number, number],
+    cB?: readonly [number, number, number, number]
+  ): void {
+    const endCol = cB ?? cA;
+    pos.push(a[0], a[1], a[2], b[0], b[1], b[2]);
+    col.push(cA[0], cA[1], cA[2], cA[3], endCol[0], endCol[1], endCol[2], endCol[3]);
+  }
+
+  private pushCircleRim(
+    pos: number[],
+    col: number[],
+    circle: DetectedCircleFeature,
+    rgba: readonly [number, number, number, number]
+  ): void {
+    const rim = circle.rimPoints;
+    if (rim.length < 3) return;
+    for (let i = 0; i < rim.length; i++) {
+      this.pushLineSeg(pos, col, rim[i], rim[(i + 1) % rim.length], rgba);
+    }
+  }
+
+  private projectWorldPointToCss(point: Vec3): { x: number; y: number } | null {
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const vp = this.getViewProjectionMatrix();
+    const x = point[0], y = point[1], z = point[2];
+    const cx = vp[0] * x + vp[4] * y + vp[8] * z + vp[12];
+    const cy = vp[1] * x + vp[5] * y + vp[9] * z + vp[13];
+    const cw = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
+    if (Math.abs(cw) < 1e-6) return null;
+    const ndcX = cx / cw;
+    const ndcY = cy / cw;
+    return {
+      x: (ndcX * 0.5 + 0.5) * rect.width,
+      y: (0.5 - ndcY * 0.5) * rect.height,
+    };
+  }
+
   private rebuildMeasurementBuffers(): void {
     this.measureLineRes = this.deleteVaoResource(this.measureLineRes);
     this.measurePointRes = this.deleteVaoResource(this.measurePointRes);
 
-    const { p1, p2 } = this.measurement;
+    const { p1, p2, p2Raw, mode, circle1, circle2 } = this.measurement;
     if (!p1) {
       return;
     }
 
+    const light = this.isLightTheme;
+    const colP1: [number, number, number, number] = light
+      ? [0.01, 0.52, 0.78, 1.0]
+      : [0.0, 0.9, 1.0, 1.0];
+    const colP2: [number, number, number, number] = light
+      ? [0.85, 0.35, 0.02, 1.0]
+      : [1.0, 0.55, 0.1, 1.0];
+    const colWall: [number, number, number, number] = light
+      ? [0.78, 0.12, 0.45, 1.0]
+      : [1.0, 0.35, 0.75, 1.0];
+    const colCircle: [number, number, number, number] = light
+      ? [0.02, 0.58, 0.42, 0.95]
+      : [0.2, 0.95, 0.75, 0.95];
+    const colX: [number, number, number, number] = light
+      ? [0.86, 0.15, 0.15, 0.85]
+      : [0.97, 0.44, 0.44, 0.85];
+    const colY: [number, number, number, number] = light
+      ? [0.09, 0.64, 0.29, 0.85]
+      : [0.29, 0.87, 0.5, 0.85];
+    const colZ: [number, number, number, number] = light
+      ? [0.15, 0.39, 0.92, 0.85]
+      : [0.38, 0.65, 0.98, 0.85];
+    const colWitness: [number, number, number, number] = light
+      ? [0.06, 0.09, 0.16, 0.55]
+      : [0.85, 0.9, 0.98, 0.55];
+
     const pts = p2 ? new Float32Array([...p1, ...p2]) : new Float32Array([...p1]);
     const ptCols = p2
-      ? new Float32Array([0.0, 0.9, 1.0, 1.0, 1.0, 0.55, 0.1, 1.0])
-      : new Float32Array([0.0, 0.9, 1.0, 1.0]);
+      ? new Float32Array(
+          mode === 'wall' ? [...colWall, ...colWall] : [...colP1, ...colP2]
+        )
+      : new Float32Array([...colP1]);
     this.measurePointRes = this.createColoredLineVao(pts, ptCols);
 
+    const linePos: number[] = [];
+    const lineCol: number[] = [];
+
     if (p2) {
-      const lineCols = new Float32Array([0.0, 0.9, 1.0, 1.0, 1.0, 0.55, 0.1, 1.0]);
-      this.measureLineRes = this.createColoredLineVao(pts, lineCols);
+      if (mode === 'wall') {
+        this.pushLineSeg(linePos, lineCol, p1, p2, colWall, colWall);
+      } else {
+        this.pushLineSeg(linePos, lineCol, p1, p2, colP1, colP2);
+        // Orthogonal RGB delta legs + witness drop-line when axis-locked
+        if (this.showDeltaGuides) {
+          const cornerX: Vec3 = [p2[0], p1[1], p1[2]];
+          const cornerXY: Vec3 = [p2[0], p2[1], p1[2]];
+          if (Math.abs(p2[0] - p1[0]) > 1e-4) {
+            this.pushLineSeg(linePos, lineCol, p1, cornerX, colX);
+          }
+          if (Math.abs(p2[1] - p1[1]) > 1e-4) {
+            this.pushLineSeg(linePos, lineCol, cornerX, cornerXY, colY);
+          }
+          if (Math.abs(p2[2] - p1[2]) > 1e-4) {
+            this.pushLineSeg(linePos, lineCol, cornerXY, p2, colZ);
+          }
+        }
+        if (p2Raw && vec3Distance(p2Raw, p2) > 1e-4) {
+          this.pushLineSeg(linePos, lineCol, p2Raw, p2, colWitness);
+        }
+      }
+    }
+
+    if (circle1) {
+      this.pushCircleRim(linePos, lineCol, circle1, colCircle);
+    }
+    if (circle2) {
+      this.pushCircleRim(linePos, lineCol, circle2, colCircle);
+    }
+
+    if (linePos.length >= 6) {
+      this.measureLineRes = this.createColoredLineVao(
+        new Float32Array(linePos),
+        new Float32Array(lineCol)
+      );
+    }
+  }
+
+  private rebuildMeasureHoverBuffers(hover: MeasureHoverState | null): void {
+    this.measureHoverLineRes = this.deleteVaoResource(this.measureHoverLineRes);
+    if (!hover) return;
+
+    const linePos: number[] = [];
+    const lineCol: number[] = [];
+    const light = this.isLightTheme;
+
+    if (hover.mode === 'wall' && hover.wallResult) {
+      const colWallPreview: [number, number, number, number] = light
+        ? [0.78, 0.12, 0.45, 0.72]
+        : [1.0, 0.35, 0.75, 0.72];
+      this.pushLineSeg(
+        linePos,
+        lineCol,
+        hover.wallResult.entryPoint,
+        hover.wallResult.exitPoint,
+        colWallPreview
+      );
+    } else if (hover.mode === '2pt' && this.measurement.p1 && !this.measurement.p2) {
+      const locked = applyAxisLock(this.measurement.p1, hover.point, this.measureAxisLock);
+      const colPreview: [number, number, number, number] = light
+        ? [0.01, 0.52, 0.78, 0.7]
+        : [0.0, 0.9, 1.0, 0.7];
+      this.pushLineSeg(linePos, lineCol, this.measurement.p1, locked.p2Effective, colPreview);
+    }
+
+    if (hover.circle) {
+      const colCircleHover: [number, number, number, number] = light
+        ? [0.02, 0.58, 0.42, 0.8]
+        : [0.2, 0.95, 0.75, 0.8];
+      this.pushCircleRim(linePos, lineCol, hover.circle, colCircleHover);
+    }
+
+    if (linePos.length >= 6) {
+      this.measureHoverLineRes = this.createColoredLineVao(
+        new Float32Array(linePos),
+        new Float32Array(lineCol)
+      );
+    }
+  }
+
+  private snapPickFor2Pt(pick: SurfacePickResult, viewportCssHeight: number) {
+    const mesh = pick.mesh ?? this.currentMesh;
+    const geomNormal: Vec3 = pick.geometricNormal ?? pick.normal;
+    if (!mesh) {
+      return {
+        point: pick.point,
+        rawPoint: pick.point,
+        snapKind: 'surface' as MeasureSnapKind,
+        geometricNormal: geomNormal,
+        triangleIndex: pick.triangleIndex,
+      };
+    }
+    const cache = this.getMeshMeasureCache(mesh);
+    const camPos = this.camera.getPosition();
+    const camFwd = vec3Normalize(vec3Sub(this.camera.target, camPos));
+    const mmPerPx = computeMmPerPixelAtPoint(
+      pick.point,
+      camPos,
+      camFwd,
+      this.camera.distance,
+      this.camera.fovYRad,
+      this.camera.projection,
+      viewportCssHeight
+    );
+    return snapMeasurementHit(
+      {
+        point: pick.point,
+        distance: vec3Distance(camPos, pick.point),
+        triangleIndex: pick.triangleIndex,
+        triVertices: pick.triVertices,
+        geometricNormal: geomNormal,
+      },
+      cache,
+      mmPerPx,
+      this.measureSnapEnabled
+    );
+  }
+
+  private runMeasureHover(clientX: number, clientY: number): void {
+    if (!this.measureMode || this.isDragging) return;
+    if (this.isHighPolyHoverCapped()) {
+      this.clearMeasureHover(true);
+      return;
+    }
+
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    if (this.measureSubMode === 'wall') {
+      const target = this.pickWallTarget(clientX, clientY);
+      if (!target || !target.pick.mesh) {
+        this.clearMeasureHover(true);
+        return;
+      }
+      const mesh = target.pick.mesh;
+      const cache = this.getMeshMeasureCache(mesh);
+      const wallResult = measureWallThickness(
+        {
+          point: target.pick.point,
+          triangleIndex: target.pick.triangleIndex,
+          geometricNormal: target.pick.geometricNormal ?? target.pick.normal,
+        },
+        mesh.positions,
+        mesh.bounds.radius,
+        cache.bvh
+      );
+      const screen = this.projectWorldPointToCss(target.pick.point);
+      const hover: MeasureHoverState = {
+        point: target.pick.point,
+        screenX: screen ? screen.x : clientX - rect.left,
+        screenY: screen ? screen.y : clientY - rect.top,
+        snapKind: 'surface',
+        mode: 'wall',
+        liveDistance: wallResult ? wallResult.thickness : null,
+        wallResult,
+        wallSourceLabel: target.sourceLabel,
+      };
+      this.measureHover = hover;
+      this.rebuildMeasureHoverBuffers(hover);
+      this.onMeasureHover?.(hover);
+      this.render();
+      return;
+    }
+
+    const pick = this.pickSurface(clientX, clientY);
+    if (!pick) {
+      this.clearMeasureHover(true);
+      return;
+    }
+    const snapped = this.snapPickFor2Pt(pick, rect.height);
+    const screen = this.projectWorldPointToCss(snapped.point);
+    const p1Screen = this.measurement.p1 ? this.projectWorldPointToCss(this.measurement.p1) : null;
+    let liveDistance: number | null = null;
+    if (this.measurement.p1 && !this.measurement.p2) {
+      liveDistance = applyAxisLock(this.measurement.p1, snapped.point, this.measureAxisLock).distance;
+    }
+    const hover: MeasureHoverState = {
+      point: snapped.point,
+      screenX: screen ? screen.x : clientX - rect.left,
+      screenY: screen ? screen.y : clientY - rect.top,
+      snapKind: snapped.snapKind,
+      mode: '2pt',
+      liveDistance,
+      circle: snapped.circle ?? null,
+      p1Screen,
+    };
+    this.measureHover = hover;
+    this.rebuildMeasureHoverBuffers(hover);
+    this.onMeasureHover?.(hover);
+    this.render();
+  }
+
+  private scheduleMeasureHover(clientX: number, clientY: number): void {
+    this.pendingHoverClient = { x: clientX, y: clientY };
+    if (this.measureHoverRaf !== null) return;
+    if (typeof requestAnimationFrame === 'function') {
+      this.measureHoverRaf = requestAnimationFrame(() => {
+        this.measureHoverRaf = null;
+        const pt = this.pendingHoverClient;
+        this.pendingHoverClient = null;
+        if (pt && this.measureMode && !this.isDragging) {
+          this.runMeasureHover(pt.x, pt.y);
+        }
+      });
+    } else {
+      this.pendingHoverClient = null;
+      this.runMeasureHover(clientX, clientY);
     }
   }
 
   private handleMeasureClick(clientX: number, clientY: number): void {
+    const rect = this.canvas.getBoundingClientRect();
+    const highPoly = this.isHighPolyHoverCapped();
+
+    if (this.measureSubMode === 'wall') {
+      const target = this.pickWallTarget(clientX, clientY);
+      if (!target || !target.pick.mesh) {
+        return;
+      }
+      const mesh = target.pick.mesh;
+      const cache = this.getMeshMeasureCache(mesh);
+      const wallResult = measureWallThickness(
+        {
+          point: target.pick.point,
+          triangleIndex: target.pick.triangleIndex,
+          geometricNormal: target.pick.geometricNormal ?? target.pick.normal,
+        },
+        mesh.positions,
+        mesh.bounds.radius,
+        cache.bvh
+      );
+      this.measurement = wallResult
+        ? {
+            p1: wallResult.entryPoint,
+            p2: wallResult.exitPoint,
+            distance: wallResult.thickness,
+            mode: 'wall',
+            axisLock: this.measureAxisLock,
+            snapEnabled: false,
+            normal1: wallResult.entryNormal,
+            normal2: wallResult.exitNormal,
+            wallResult,
+            wallMessage: null,
+            wallSourceLabel: target.sourceLabel,
+            highPolyHoverDisabled: highPoly,
+          }
+        : {
+            p1: target.pick.point,
+            p2: null,
+            distance: null,
+            mode: 'wall',
+            axisLock: this.measureAxisLock,
+            snapEnabled: false,
+            normal1: target.pick.geometricNormal ?? target.pick.normal,
+            wallResult: null,
+            wallMessage: 'No opposite wall detected',
+            wallSourceLabel: target.sourceLabel,
+            highPolyHoverDisabled: highPoly,
+          };
+      this.rebuildMeasurementBuffers();
+      this.onMeasurementChange?.(this.measurement);
+      this.render();
+      return;
+    }
+
     const hit = this.pickSurface(clientX, clientY);
     if (!hit) {
       return;
     }
+    const snapped = this.snapPickFor2Pt(hit, Math.max(1, rect.height));
 
     if (!this.measurement.p1 || this.measurement.p2) {
-      this.measurement = { p1: hit.point, p2: null, distance: null };
+      this.measurement = {
+        p1: snapped.point,
+        p2: null,
+        p2Raw: null,
+        distance: null,
+        mode: '2pt',
+        axisLock: this.measureAxisLock,
+        snapEnabled: this.measureSnapEnabled,
+        snap1: snapped.snapKind,
+        snap2: null,
+        normal1: snapped.geometricNormal,
+        normal2: null,
+        circle1: snapped.circle ?? null,
+        circle2: null,
+        circlePairSpacing: null,
+        faceAngle: null,
+        highPolyHoverDisabled: highPoly,
+      };
     } else {
-      const dist = vec3Distance(this.measurement.p1, hit.point);
-      this.measurement = { p1: this.measurement.p1, p2: hit.point, distance: dist };
+      const p1 = this.measurement.p1;
+      const locked = applyAxisLock(p1, snapped.point, this.measureAxisLock);
+      const c1 = this.measurement.circle1 ?? null;
+      const c2 = snapped.circle ?? null;
+      const circlePairSpacing = c1 && c2 ? computeCirclePairSpacing(c1, c2) : null;
+      const n1 = this.measurement.normal1 ?? null;
+      const n2 = snapped.geometricNormal;
+      const faceAngle = n1 && n2 ? computeFaceAngleAndClearance(p1, n1, snapped.point, n2) : null;
+
+      this.measurement = {
+        p1,
+        p2: locked.p2Effective,
+        p2Raw: snapped.point,
+        distance: locked.distance,
+        mode: '2pt',
+        axisLock: this.measureAxisLock,
+        snapEnabled: this.measureSnapEnabled,
+        snap1: this.measurement.snap1 ?? 'surface',
+        snap2: snapped.snapKind,
+        normal1: n1,
+        normal2: n2,
+        circle1: c1,
+        circle2: c2,
+        circlePairSpacing,
+        faceAngle,
+        highPolyHoverDisabled: highPoly,
+      };
+      this.clearMeasureHover(false);
     }
 
     this.rebuildMeasurementBuffers();
@@ -2197,11 +2820,17 @@ export class Renderer3D {
 
     this.canvas.addEventListener('pointermove', (e) => {
       if (!this.isDragging) {
+        if (this.measureMode) {
+          this.scheduleMeasureHover(e.clientX, e.clientY);
+        }
         return;
       }
       const dx = e.clientX - this.lastPointerX;
       const dy = e.clientY - this.lastPointerY;
       if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+        if (!this.dragMoved && this.measureMode) {
+          this.clearMeasureHover(false);
+        }
         this.dragMoved = true;
       }
       this.lastPointerX = e.clientX;
@@ -2215,6 +2844,12 @@ export class Renderer3D {
         this.camera.orbit(dx * 0.008, dy * 0.008);
       }
       this.render();
+    });
+
+    this.canvas.addEventListener('pointerleave', () => {
+      if (this.measureMode) {
+        this.clearMeasureHover(true);
+      }
     });
 
     this.canvas.addEventListener('pointerup', (e) => {
