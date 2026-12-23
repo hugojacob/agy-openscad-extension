@@ -113,4 +113,48 @@ describe('CAD Viewport Keyboard Shortcut Resolver', () => {
     );
     assert.deepEqual(supports2dTypes, new Set(['fit', 'toggleHelp', 'escape']));
   });
+
+  it('activates contextual W and canvas-focused Tab/Shift+Tab only when Measure mode is active without trapping non-canvas focus', () => {
+    // W toggles 2-Pt / Wall only when measureActive is true
+    assert.deepEqual(
+      resolveViewportShortcut({ key: 'w', code: 'KeyW' }, '3d', { measureActive: true }),
+      { type: 'cycleMeasureSubMode' }
+    );
+    assert.equal(
+      resolveViewportShortcut({ key: 'w', code: 'KeyW' }, '3d', { measureActive: false }),
+      null
+    );
+
+    // Tab / Shift+Tab cycle axis lock ONLY when BOTH measureActive AND isCanvasFocused are true
+    assert.deepEqual(
+      resolveViewportShortcut({ key: 'Tab', code: 'Tab' }, '3d', {
+        measureActive: true,
+        isCanvasFocused: true,
+      }),
+      { type: 'cycleMeasureAxis', reverse: false }
+    );
+    assert.deepEqual(
+      resolveViewportShortcut({ key: 'Tab', code: 'Tab', shiftKey: true }, '3d', {
+        measureActive: true,
+        isCanvasFocused: true,
+      }),
+      { type: 'cycleMeasureAxis', reverse: true }
+    );
+    // Focus on button/drawer (isCanvasFocused: false) MUST NOT trap Tab!
+    assert.equal(
+      resolveViewportShortcut({ key: 'Tab', code: 'Tab', target: { tagName: 'BUTTON' } }, '3d', {
+        measureActive: true,
+        isCanvasFocused: false,
+      }),
+      null
+    );
+    // Global X stays strictly X-Ray even while Measure is active!
+    assert.deepEqual(
+      resolveViewportShortcut({ key: 'x', code: 'KeyX' }, '3d', {
+        measureActive: true,
+        isCanvasFocused: true,
+      }),
+      { type: 'toggleXRay' }
+    );
+  });
 });

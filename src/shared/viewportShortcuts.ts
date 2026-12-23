@@ -21,6 +21,12 @@ export interface ViewportShortcutKeyEvent {
   readonly target?: ViewportShortcutTargetInfo | null;
 }
 
+export interface ViewportShortcutContext {
+  readonly measureActive?: boolean;
+  /** True only when the 3D canvas/viewport itself has focus (prevents WCAG 2.1.2 iframe Tab focus trap) */
+  readonly isCanvasFocused?: boolean;
+}
+
 export type ViewportShortcutAction =
   | { readonly type: 'preset'; readonly preset: CameraPreset }
   | { readonly type: 'fit' }
@@ -30,6 +36,8 @@ export type ViewportShortcutAction =
   | { readonly type: 'toggleEdges' }
   | { readonly type: 'toggleXRay' }
   | { readonly type: 'toggleMeasure' }
+  | { readonly type: 'cycleMeasureSubMode' }
+  | { readonly type: 'cycleMeasureAxis'; readonly reverse: boolean }
   | { readonly type: 'toggleSection' }
   | { readonly type: 'toggleHelp' }
   | { readonly type: 'escape' };
@@ -56,7 +64,8 @@ export const VIEWPORT_SHORTCUT_CATALOG: readonly ViewportShortcutDescriptor[] = 
   { section: 'tools', label: 'Toggle XYZ Axes', keys: ['A'], action: { type: 'toggleAxes' }, supports2d: false },
   { section: 'tools', label: 'Toggle Edges', keys: ['E'], action: { type: 'toggleEdges' }, supports2d: false },
   { section: 'tools', label: 'Toggle X-Ray Fresnel', keys: ['X'], action: { type: 'toggleXRay' }, supports2d: false },
-  { section: 'tools', label: 'Measure Tool', keys: ['M'], action: { type: 'toggleMeasure' }, supports2d: false },
+  { section: 'tools', label: 'Measure Tool (2-Pt / Wall)', keys: ['M', 'W'], action: { type: 'toggleMeasure' }, supports2d: false },
+  { section: 'tools', label: 'Measure Axis Lock (Canvas)', keys: ['Tab'], action: { type: 'cycleMeasureAxis', reverse: false }, supports2d: false },
   { section: 'tools', label: 'Slice Plane (Wave 2A #7)', keys: ['S'], action: { type: 'toggleSection' }, supports2d: false },
   { section: 'tools', label: 'Shortcuts Help', keys: ['?'], action: { type: 'toggleHelp' }, supports2d: true },
   { section: 'tools', label: 'Cancel / Close / Exit Tool', keys: ['Esc'], action: { type: 'escape' }, supports2d: true },
@@ -75,11 +84,14 @@ export function isEditableShortcutTarget(target: ViewportShortcutTargetInfo | nu
  * - Filters 3D-only camera/display shortcuts out when in 2D SVG mode.
  * - Isolates Blender/CAD Numpad aliases (Numpad0/1/3/5/7) with a strict Numpad guard
  *   so unassigned Numpad keys (e.g. Numpad2/Numpad4) never fall through to top-row 1-7.
- * - Intentionally leaves `W` unbound globally (reserved for contextual Measure 2-Pt/Wall in #4).
+ * - Contextual `W` toggles Measure 2-Pt / Wall only when `context.measureActive` is true.
+ * - Contextual `Tab`/`Shift+Tab` cycles Measure Axis Lock only when `context.measureActive`
+ *   AND `context.isCanvasFocused` are both true (preventing iframe WCAG keyboard traps).
  */
 export function resolveViewportShortcut(
   event: ViewportShortcutKeyEvent,
-  mode: ViewportMode
+  mode: ViewportMode,
+  context?: ViewportShortcutContext
 ): ViewportShortcutAction | null {
   if (event.ctrlKey || event.metaKey || event.altKey) {
     return null;
@@ -105,6 +117,16 @@ export function resolveViewportShortcut(
 
   if (mode !== '3d') {
     return null;
+  }
+
+  // Contextual Measure shortcuts (only when Measure mode is active)
+  if (context?.measureActive) {
+    if (low === 'w') {
+      return { type: 'cycleMeasureSubMode' };
+    }
+    if (key === 'Tab' && context.isCanvasFocused) {
+      return { type: 'cycleMeasureAxis', reverse: Boolean(event.shiftKey) };
+    }
   }
 
   // Check Blender/CAD Numpad aliases before top-row digits and block unassigned Numpad keys

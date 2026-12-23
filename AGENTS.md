@@ -62,9 +62,11 @@ agy-openscad-extension/
 │   │   ├── viewer2d.ts              # Sandboxed DOMParser 2D SVG pan/zoom, 3-layer boolean diff & Split Wipe viewer
 │   │   └── styles.css               # Theme-aware stylesheet (bridged via hostContext tokens, right-side History drawer & Split Wipe)
 │   └── shared/                      # Browser + Node isomorphic pure-TS modules (NO node:* imports!)
+│       ├── bvh.ts                   # Lazy flat binary midpoint BVH (maxDepth=32, optional clipPlane & in-loop hit filter)
+│       ├── cadMeasure.ts            # Precision 3D CAD measurement (dihedral-filtered snap, circle fit, axis lock, wall thickness, 2-face angle)
 │       ├── protocol.ts              # Shared domain types (Backend, CameraPreset, DiffViewStyle, IterationSummary, LogEntry, etc.)
 │       ├── openscadParser.ts        # Dependency extractor, Customizer parser/updater, log parser
-│       ├── offParser.ts             # ASCII OFF/COFF/NOFF parser, normals, edges, bounds
+│       ├── offParser.ts             # ASCII OFF/COFF/NOFF parser, normals, edges, indexed vertices & bounds
 │       ├── math3d.ts                # Z-up Mat4/Vec3 math, OrbitCamera, zero-reset reframe, Möller–Trumbore raycast
 │       ├── geometryDiff.ts          # 3-way CSG & overlay diff tinting, union bounds, Git ref validation, HUD stats
 │       ├── iterationHistory.ts      # Smart-follow state machine, vertical non-overlapping A/B slider, dedup & compact unified .scad diffs
@@ -76,6 +78,8 @@ agy-openscad-extension/
 │   ├── fetch-wasm.mjs               # Downloads & extracts OpenSCAD WASM into dist/wasm/
 │   └── build-plugin.mjs             # Bundles mcp-server.mjs, wasm-worker.mjs & viewer.html (esbuild or Node strip fallback)
 ├── test/                            # Node 26 LTS native test runner (node --test test/*.test.ts && node --test --test-concurrency=2 test/e2e/*.test.ts)
+│   ├── bvh.test.ts                  # Flat BVH parity, maxDepth=32 degenerate mesh, clipPlane & exit-face filter tests
+│   ├── cadMeasure.test.ts           # Dihedral snap, circle fit, Ctr/Min/Max spacing, axis lock, wall thickness & 2-face angle tests
 │   ├── geometryDiff.test.ts
 │   ├── iterationHistory.test.ts     # Smart-follow, dedup, unified .scad diffs & <=10 standalone slice tests
 │   ├── iterationStore.test.ts       # Disk persistence, 50/model cap, 100 MiB FIFO eviction, pins & containment tests

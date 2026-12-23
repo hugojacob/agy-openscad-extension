@@ -80,12 +80,21 @@ import {
   type ViewCubeTier,
 } from '../shared/viewCube.ts';
 import {
+  cycleAxisLock,
+  formatMeasureLength,
+  type CircleSpacingMode,
+  type MeasureAxisLock,
+  type MeasureSubMode,
+  type MeasureUnit,
+} from '../shared/cadMeasure.ts';
+import {
   resolveViewportShortcut,
   VIEWPORT_SHORTCUT_CATALOG,
   type ViewportShortcutAction,
 } from '../shared/viewportShortcuts.ts';
 import {
   Renderer3D,
+  type MeasureHoverState,
   type MeasurementState,
   type SurfacePickResult,
 } from '../webview/renderer3d.ts';
@@ -402,6 +411,28 @@ let showAxes = true;
 let showWireframe = false;
 let xrayMode = false;
 let measureMode = false;
+let measureUnit: MeasureUnit = (() => {
+  try {
+    const saved = window.localStorage?.getItem('openscad.measureUnit');
+    return saved === 'in' ? 'in' : 'mm';
+  } catch {
+    return 'mm';
+  }
+})();
+let circleSpacingMode: CircleSpacingMode = 'center';
+const measureOverlay = document.getElementById('measure-overlay') as HTMLDivElement | null;
+const measureReticleSvg = document.getElementById('measure-reticle-svg') as SVGSVGElement | null;
+const measureHoverPill = document.getElementById('measure-hover-pill') as HTMLDivElement | null;
+const btnMeasMode2pt = document.getElementById('btn-meas-mode-2pt') as HTMLButtonElement | null;
+const btnMeasModeWall = document.getElementById('btn-meas-mode-wall') as HTMLButtonElement | null;
+const btnMeasSnap = document.getElementById('btn-meas-snap') as HTMLButtonElement | null;
+const btnMeasUnit = document.getElementById('btn-meas-unit') as HTMLButtonElement | null;
+const btnMeasCopy = document.getElementById('btn-meas-copy') as HTMLButtonElement | null;
+const measAxisRow = document.getElementById('meas-axis-row') as HTMLDivElement | null;
+const measAxisBar = document.getElementById('meas-axis-bar') as HTMLDivElement | null;
+const btnMeasDelta = document.getElementById('btn-meas-delta') as HTMLButtonElement | null;
+const measureDetails = document.getElementById('measure-details') as HTMLDivElement | null;
+const measCircleSpacing = document.getElementById('meas-circle-spacing') as HTMLDivElement | null;
 let pinMode = false;
 let spatialPins: SpatialPin[] = [];
 let selectedPinUid: string | null = null;
@@ -439,6 +470,7 @@ const viewer2d = new Viewer2D(viewer2dEl);
 
 renderer3d.setOnSurfacePick(handleSurfacePick);
 renderer3d.setOnCameraChange(handleCameraChanged);
+renderer3d.setOnMeasureHover(handleMeasureHover);
 
 function updatePinCardSendButton(): void {
   const hideDispatch = isStandaloneMode || isGlobalHostView;
@@ -1155,31 +1187,392 @@ function applyHostContext(hostCtx: Record<string, unknown>): void {
   syncViewCubeTransform();
 }
 
+function formatSnapBadge(kind: string | null | undefined): string {
+  if (kind === 'vertex') return 'Vtx';
+  if (kind === 'midpoint') return 'Mid';
+  if (kind === 'center') return 'Cen';
+  if (kind === 'surface') return 'Surf';
+  return '';
+}
+
+function renderMeasureReticleSvg(hover: MeasureHoverState | null): void {
+  if (!measureOverlay || !measureReticleSvg || !measureHoverPill) return;
+  if (!hover || !measureMode || currentMode !== '3d') {
+    measureOverlay.classList.add('hidden');
+    measureReticleSvg.textContent = '';
+    measureHoverPill.classList.add('hidden');
+    return;
+  }
+
+  measureOverlay.classList.remove('hidden');
+  measureReticleSvg.textContent = '';
+  const svgNS = 'http://www.w3.org/2000/svg';
+  const isLight =
+    document.documentElement.dataset.theme === 'light' ||
+    Boolean(document.body?.classList.contains('theme-light'));
+  const halo = isLight ? '#ffffff' : '#0f172a';
+  const x = hover.screenX;
+  const y = hover.screenY;
+
+  if (hover.mode === 'wall') {
+    const col = isLight ? '#be185d' : '#f472b6';
+    const outer = document.createElementNS(svgNS, 'circle');
+    outer.setAttribute('cx', x.toFixed(1));
+    outer.setAttribute('cy', y.toFixed(1));
+    outer.setAttribute('r', '7');
+    outer.setAttribute('fill', 'none');
+    outer.setAttribute('stroke', halo);
+    outer.setAttribute('stroke-width', '3.2');
+    const ring = document.createElementNS(svgNS, 'circle');
+    ring.setAttribute('cx', x.toFixed(1));
+    ring.setAttribute('cy', y.toFixed(1));
+    ring.setAttribute('r', '7');
+    ring.setAttribute('fill', 'none');
+    ring.setAttribute('stroke', col);
+    ring.setAttribute('stroke-width', '1.8');
+    const dot = document.createElementNS(svgNS, 'circle');
+    dot.setAttribute('cx', x.toFixed(1));
+    dot.setAttribute('cy', y.toFixed(1));
+    dot.setAttribute('r', '2.3');
+    dot.setAttribute('fill', col);
+    measureReticleSvg.append(outer, ring, dot);
+  } else if (hover.snapKind === 'vertex') {
+    const col = isLight ? '#0284c7' : '#38bdf8';
+    const bg = document.createElementNS(svgNS, 'circle');
+    bg.setAttribute('cx', x.toFixed(1));
+    bg.setAttribute('cy', y.toFixed(1));
+    bg.setAttribute('r', '6');
+    bg.setAttribute('fill', col);
+    bg.setAttribute('stroke', halo);
+    bg.setAttribute('stroke-width', '2');
+    measureReticleSvg.appendChild(bg);
+  } else if (hover.snapKind === 'midpoint') {
+    const col = isLight ? '#d97706' : '#fbbf24';
+    const poly = document.createElementNS(svgNS, 'polygon');
+    poly.setAttribute(
+      'points',
+      `${x.toFixed(1)},${(y - 7).toFixed(1)} ${(x + 7).toFixed(1)},${y.toFixed(1)} ${x.toFixed(1)},${(y + 7).toFixed(1)} ${(x - 7).toFixed(1)},${y.toFixed(1)}`
+    );
+    poly.setAttribute('fill', col);
+    poly.setAttribute('stroke', halo);
+    poly.setAttribute('stroke-width', '1.8');
+    measureReticleSvg.appendChild(poly);
+  } else if (hover.snapKind === 'center') {
+    const col = isLight ? '#059669' : '#34d399';
+    const outer = document.createElementNS(svgNS, 'circle');
+    outer.setAttribute('cx', x.toFixed(1));
+    outer.setAttribute('cy', y.toFixed(1));
+    outer.setAttribute('r', '7.5');
+    outer.setAttribute('fill', 'none');
+    outer.setAttribute('stroke', halo);
+    outer.setAttribute('stroke-width', '3');
+    const ring = document.createElementNS(svgNS, 'circle');
+    ring.setAttribute('cx', x.toFixed(1));
+    ring.setAttribute('cy', y.toFixed(1));
+    ring.setAttribute('r', '7.5');
+    ring.setAttribute('fill', 'none');
+    ring.setAttribute('stroke', col);
+    ring.setAttribute('stroke-width', '1.8');
+    const dot = document.createElementNS(svgNS, 'circle');
+    dot.setAttribute('cx', x.toFixed(1));
+    dot.setAttribute('cy', y.toFixed(1));
+    dot.setAttribute('r', '2.5');
+    dot.setAttribute('fill', col);
+    measureReticleSvg.append(outer, ring, dot);
+  } else {
+    const col = isLight ? '#475569' : '#cbd5e1';
+    const outer = document.createElementNS(svgNS, 'circle');
+    outer.setAttribute('cx', x.toFixed(1));
+    outer.setAttribute('cy', y.toFixed(1));
+    outer.setAttribute('r', '5.5');
+    outer.setAttribute('fill', 'none');
+    outer.setAttribute('stroke', halo);
+    outer.setAttribute('stroke-width', '2.8');
+    const ring = document.createElementNS(svgNS, 'circle');
+    ring.setAttribute('cx', x.toFixed(1));
+    ring.setAttribute('cy', y.toFixed(1));
+    ring.setAttribute('r', '5.5');
+    ring.setAttribute('fill', 'none');
+    ring.setAttribute('stroke', col);
+    ring.setAttribute('stroke-width', '1.5');
+    measureReticleSvg.append(outer, ring);
+  }
+
+  // Format cursor tooltip pill
+  const parts: string[] = [];
+  if (hover.mode === 'wall') {
+    const src = hover.wallSourceLabel ? ` (${hover.wallSourceLabel})` : '';
+    if (hover.wallResult) {
+      parts.push(`Wall${src}: ${formatMeasureLength(hover.wallResult.thickness, measureUnit)}`);
+    } else {
+      parts.push(`Wall${src}: —`);
+    }
+  } else {
+    parts.push(formatSnapBadge(hover.snapKind));
+    if (hover.circle) {
+      parts.push(`Ø${formatMeasureLength(hover.circle.diameter, measureUnit)}`);
+    }
+    if (hover.liveDistance !== null) {
+      parts.push(formatMeasureLength(hover.liveDistance, measureUnit));
+    }
+  }
+  measureHoverPill.textContent = parts.filter(Boolean).join(' · ');
+  measureHoverPill.classList.remove('hidden');
+
+  const vpW = Math.max(120, viewportContainer.clientWidth);
+  const vpH = Math.max(120, viewportContainer.clientHeight);
+  const pillW = Math.max(64, measureHoverPill.offsetWidth || 96);
+  const pillH = Math.max(20, measureHoverPill.offsetHeight || 22);
+  const clampedX = Math.max(8, Math.min(vpW - pillW - 8, x + 14));
+  const clampedY = Math.max(8, Math.min(vpH - pillH - 8, y - pillH - 10));
+  measureHoverPill.style.transform = `translate(${clampedX.toFixed(0)}px, ${clampedY.toFixed(0)}px)`;
+}
+
+function handleMeasureHover(hover: MeasureHoverState | null): void {
+  renderMeasureReticleSvg(hover);
+}
+
+function getDisplayedMeasurementValueMm(state: MeasurementState): number | null {
+  if (state.mode === 'wall') {
+    return state.wallResult ? state.wallResult.thickness : null;
+  }
+  if (state.circlePairSpacing) {
+    if (circleSpacingMode === 'min' && state.circlePairSpacing.minDist !== null) {
+      return state.circlePairSpacing.minDist;
+    }
+    if (circleSpacingMode === 'max' && state.circlePairSpacing.maxDist !== null) {
+      return state.circlePairSpacing.maxDist;
+    }
+    return state.circlePairSpacing.centerDist;
+  }
+  if (state.p1 && !state.p2 && state.circle1) {
+    return state.circle1.diameter;
+  }
+  return state.distance;
+}
+
+function buildSpatialMeasurementVector(state: MeasurementState) {
+  return {
+    p1: state.p1,
+    p2: state.p2,
+    distance: state.distance,
+    mode: state.mode,
+    snap1: state.snap1 ?? undefined,
+    snap2: state.snap2 ?? undefined,
+    axisLock: state.axisLock,
+    wallNormal: state.wallResult?.entryNormal ?? null,
+    circle1: state.circle1
+      ? {
+          diameter: state.circle1.diameter,
+          radius: state.circle1.radius,
+          segments: state.circle1.segments,
+        }
+      : null,
+    circle2: state.circle2
+      ? {
+          diameter: state.circle2.diameter,
+          radius: state.circle2.radius,
+          segments: state.circle2.segments,
+        }
+      : null,
+    faceAngleDeg: state.faceAngle && !state.faceAngle.isParallel ? state.faceAngle.angleDeg : null,
+    parallelPerpDist: state.faceAngle?.isParallel ? state.faceAngle.perpDistance : null,
+  };
+}
+
+function copyMeasurementText(text: string): void {
+  const onCopied = () => {
+    if (btnMeasCopy) {
+      btnMeasCopy.textContent = 'Copied ✓';
+      setTimeout(() => {
+        if (btnMeasCopy) btnMeasCopy.textContent = 'Copy';
+      }, 1400);
+    }
+    showActionToast(`Copied: ${text}`);
+  };
+  const tryExecCommandFallback = () => {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', 'true');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = typeof document.execCommand === 'function' && document.execCommand('copy');
+      document.body.removeChild(ta);
+      if (ok) {
+        onCopied();
+        return;
+      }
+    } catch {
+      // Fall through to honest manual copy hint
+    }
+    if (btnMeasCopy) {
+      btnMeasCopy.textContent = 'Select';
+      setTimeout(() => {
+        if (btnMeasCopy) btnMeasCopy.textContent = 'Copy';
+      }, 1800);
+    }
+    showActionToast('Clipboard blocked — select readout to copy');
+  };
+
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    navigator.clipboard.writeText(text).then(onCopied, tryExecCommandFallback);
+  } else {
+    tryExecCommandFallback();
+  }
+}
+
 function handleMeasurementUpdate(state: MeasurementState): void {
   currentMeasurement = state;
+  const subMode: MeasureSubMode = state.mode ?? renderer3d.getMeasureSubMode();
+  const axisLock: MeasureAxisLock = state.axisLock ?? renderer3d.getMeasureAxisLock();
+  const snapOn = state.snapEnabled ?? renderer3d.getMeasureSnapEnabled();
+
+  if (btnMeasMode2pt) btnMeasMode2pt.classList.toggle('active', subMode === '2pt');
+  if (btnMeasModeWall) btnMeasModeWall.classList.toggle('active', subMode === 'wall');
+  if (btnMeasSnap) {
+    const effectiveSnap = subMode === '2pt' && snapOn;
+    btnMeasSnap.disabled = subMode === 'wall';
+    btnMeasSnap.classList.toggle('active', effectiveSnap);
+    btnMeasSnap.setAttribute('aria-pressed', String(effectiveSnap));
+    btnMeasSnap.textContent = effectiveSnap ? 'Snap ✓' : 'Snap';
+  }
+  if (btnMeasUnit) {
+    btnMeasUnit.textContent = measureUnit;
+  }
+  if (measAxisRow) {
+    measAxisRow.classList.toggle('hidden', subMode === 'wall');
+  }
+  if (measAxisBar) {
+    measAxisBar.querySelectorAll<HTMLButtonElement>('[data-axis]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.axis === axisLock);
+    });
+  }
+  if (btnMeasDelta) {
+    const showDelta = renderer3d.getShowDeltaGuides();
+    btnMeasDelta.classList.toggle('active', showDelta);
+    btnMeasDelta.setAttribute('aria-pressed', String(showDelta));
+  }
+
   if (!measureMode && !state.p1) {
     hudMeasure.classList.add('hidden');
     updateOverlayStackOffsets();
     return;
   }
-  if (!measureMode && state.p1 && !state.p2) {
+  if (!measureMode && state.p1 && !state.p2 && !state.circle1) {
     hudMeasure.classList.add('hidden');
     updateOverlayStackOffsets();
     return;
   }
+
   hudMeasure.classList.remove('hidden');
-  if (!state.p1) {
-    measureText.textContent = 'Click first point on mesh...';
+  if (measureDetails) {
+    measureDetails.textContent = '';
+    measureDetails.classList.add('hidden');
+  }
+  if (measCircleSpacing) {
+    measCircleSpacing.classList.add('hidden');
+  }
+
+  const copyValMm = getDisplayedMeasurementValueMm(state);
+  if (btnMeasCopy) {
+    btnMeasCopy.classList.toggle('hidden', copyValMm === null);
+  }
+
+  const appendDetail = (text: string, className?: string): void => {
+    if (!measureDetails) return;
+    const span = document.createElement('span');
+    if (className) span.className = className;
+    span.textContent = text;
+    measureDetails.appendChild(span);
+    measureDetails.classList.remove('hidden');
+  };
+
+  if (subMode === 'wall') {
+    const srcTag = state.wallSourceLabel ? ` (${state.wallSourceLabel})` : '';
+    if (state.wallResult) {
+      measureText.textContent = `Wall${srcTag}: ${formatMeasureLength(state.wallResult.thickness, measureUnit)}`;
+      const [x, y, z] = state.wallResult.entryPoint;
+      appendDetail(`@ (${x.toFixed(1)}, ${y.toFixed(1)}, ${z.toFixed(1)})`);
+    } else if (state.wallMessage) {
+      measureText.textContent = `Wall${srcTag}: ${state.wallMessage}`;
+    } else {
+      measureText.textContent = state.highPolyHoverDisabled
+        ? `Click face for wall thickness (high-poly)`
+        : `Hover or click face for wall thickness${srcTag}...`;
+    }
+  } else if (!state.p1) {
+    measureText.textContent = state.highPolyHoverDisabled
+      ? 'Click to measure (high-poly)...'
+      : 'Click first point on mesh...';
   } else if (!state.p2 || state.distance === null) {
-    const [x, y, z] = state.p1;
-    measureText.textContent = `P1 (${x.toFixed(2)}, ${y.toFixed(2)}, ${z.toFixed(2)}) — click second point...`;
+    if (state.circle1) {
+      measureText.textContent = `Ø ${formatMeasureLength(state.circle1.diameter, measureUnit)}  (R ${formatMeasureLength(state.circle1.radius, measureUnit)})`;
+      appendDetail(`inferred, ${state.circle1.segments}-gon`, 'meas-tag');
+      if (state.circle1.lowResolution) {
+        appendDetail(`flat-to-flat -${state.circle1.flatToFlatErrorPct.toFixed(1)}%`, 'meas-warn');
+      }
+      appendDetail('Click 2nd point or hole...');
+    } else {
+      const [x, y, z] = state.p1;
+      const snapLabel = formatSnapBadge(state.snap1);
+      measureText.textContent = `P1 (${x.toFixed(2)}, ${y.toFixed(2)}, ${z.toFixed(2)}) — click 2nd point...`;
+      if (snapLabel) appendDetail(snapLabel, 'meas-tag');
+    }
   } else {
     const dx = Math.abs(state.p2[0] - state.p1[0]);
     const dy = Math.abs(state.p2[1] - state.p1[1]);
     const dz = Math.abs(state.p2[2] - state.p1[2]);
-    measureText.textContent =
-      `Distance: ${state.distance.toFixed(2)} mm  ` +
-      `(ΔX ${dx.toFixed(2)}, ΔY ${dy.toFixed(2)}, ΔZ ${dz.toFixed(2)})`;
+    const spacing = state.circlePairSpacing;
+    if (spacing && measCircleSpacing) {
+      measCircleSpacing.classList.remove('hidden');
+      const hasMinMax = spacing.minDist !== null && spacing.maxDist !== null;
+      if (!hasMinMax && circleSpacingMode !== 'center') {
+        circleSpacingMode = 'center';
+      }
+      measCircleSpacing.querySelectorAll<HTMLButtonElement>('[data-cspace]').forEach((btn) => {
+        const mode = btn.dataset.cspace as CircleSpacingMode;
+        btn.disabled = mode !== 'center' && !hasMinMax;
+        btn.classList.toggle('active', mode === circleSpacingMode);
+      });
+      const label =
+        circleSpacingMode === 'min'
+          ? 'Min'
+          : circleSpacingMode === 'max'
+            ? 'Max'
+            : 'Ctr';
+      const val = getDisplayedMeasurementValueMm(state) ?? state.distance;
+      measureText.textContent = `${label}: ${formatMeasureLength(val, measureUnit)}`;
+    } else {
+      const axisPrefix = axisLock !== 'free' ? `${axisLock.toUpperCase()}: ` : '';
+      measureText.textContent = `${axisPrefix}${formatMeasureLength(state.distance, measureUnit)}`;
+    }
+
+    appendDetail(`ΔX ${formatMeasureLength(dx, measureUnit, false)}`, 'meas-dx');
+    appendDetail(`ΔY ${formatMeasureLength(dy, measureUnit, false)}`, 'meas-dy');
+    appendDetail(`ΔZ ${formatMeasureLength(dz, measureUnit, false)}`, 'meas-dz');
+
+    const s1 = formatSnapBadge(state.snap1);
+    const s2 = formatSnapBadge(state.snap2);
+    if (s1 || s2) {
+      appendDetail(`${s1 || 'Surf'}→${s2 || 'Surf'}`, 'meas-tag');
+    }
+    if (state.faceAngle) {
+      if (state.faceAngle.isParallel && state.faceAngle.perpDistance !== null) {
+        appendDetail(`⊥ ${formatMeasureLength(state.faceAngle.perpDistance, measureUnit)}`, 'meas-tag');
+      } else {
+        const approx = state.faceAngle.isNearParallel ? '~' : '';
+        appendDetail(`${approx}∠ ${state.faceAngle.angleDeg.toFixed(1)}°`, 'meas-tag');
+      }
+    }
+    if (state.circle1) {
+      appendDetail(`C1 Ø${formatMeasureLength(state.circle1.diameter, measureUnit)}`, 'meas-tag');
+    }
+    if (state.circle2) {
+      appendDetail(`C2 Ø${formatMeasureLength(state.circle2.diameter, measureUnit)}`, 'meas-tag');
+    }
   }
   updateOverlayStackOffsets();
 }
@@ -3673,6 +4066,7 @@ async function dispatchToAgent(
       fetchHistoricalPinCodeDiffs(),
     ]);
     const activeIter = getActiveIterationSummary();
+    const spatialMeasurement = buildSpatialMeasurementVector(currentMeasurement);
     const fullTelemetryText = formatSpatialPromptPayload({
       displayName: currentDisplayName,
       mode: currentMode,
@@ -3681,7 +4075,7 @@ async function dispatchToAgent(
       cameraPose: currentMode === '3d' ? renderer3d.getCameraPoseSummary() : null,
       pins: spatialPins,
       overrides: customizerOverrides,
-      measurement: currentMeasurement,
+      measurement: spatialMeasurement,
       xrayMode: currentMode === '3d' && renderer3d.isXRayActive(),
       snapshotPath,
       activeIterationLabel: activeIter?.label,
@@ -3718,14 +4112,14 @@ async function dispatchToAgent(
       const cleanVisibleText = formatUserVisiblePinMessage({
         displayName: currentDisplayName,
         pins: spatialPins,
-        measurement: currentMeasurement,
+        measurement: spatialMeasurement,
         snapshotPath,
         includeSnapshotPathFallback: false,
       });
       const cleanFallbackText = formatUserVisiblePinMessage({
         displayName: currentDisplayName,
         pins: spatialPins,
-        measurement: currentMeasurement,
+        measurement: spatialMeasurement,
         snapshotPath,
         includeSnapshotPathFallback: true,
       });
@@ -3977,7 +4371,14 @@ function syncViewCubeModeUi(): void {
   if (is2d) {
     setVcContextMenuOpen(false);
     setVcHoverRegion(null);
+    if (measureMode) {
+      setMeasureModeEnabled(false);
+    }
   }
+  btnMeasure.disabled = is2d;
+  btnMeasure.title = is2d
+    ? 'Measurement tool (3D mode — 2D SVG support tracked in #67)'
+    : 'Measure 3D distance / wall thickness (M, W)';
   document.querySelectorAll<HTMLButtonElement>('#view-popover .preset').forEach((btn) => {
     btn.disabled = is2d;
   });
@@ -4599,6 +5000,8 @@ document.addEventListener('pointerdown', (e) => {
 
 window.addEventListener('keydown', (e) => {
   const target = e.target as HTMLElement | null;
+  const isCanvasFocused =
+    target === canvas3d || target === viewportContainer || target === document.body;
   const action = resolveViewportShortcut(
     {
       key: e.key,
@@ -4611,7 +5014,8 @@ window.addEventListener('keydown', (e) => {
         ? { tagName: target.tagName, isContentEditable: target.isContentEditable }
         : null,
     },
-    currentMode
+    currentMode,
+    { measureActive: measureMode, isCanvasFocused }
   );
   if (!action) return;
   e.preventDefault();
@@ -4622,6 +5026,55 @@ btnMeasure.addEventListener('click', () => {
   setMeasureModeEnabled(!measureMode);
 });
 btnMeasureClear.addEventListener('click', () => renderer3d.clearMeasurement());
+
+btnMeasMode2pt?.addEventListener('click', () => {
+  renderer3d.setMeasureSubMode('2pt');
+  canvas3d.focus({ preventScroll: true });
+});
+btnMeasModeWall?.addEventListener('click', () => {
+  renderer3d.setMeasureSubMode('wall');
+  canvas3d.focus({ preventScroll: true });
+});
+btnMeasSnap?.addEventListener('click', () => {
+  renderer3d.setMeasureSnapEnabled(!renderer3d.getMeasureSnapEnabled());
+  canvas3d.focus({ preventScroll: true });
+});
+btnMeasUnit?.addEventListener('click', () => {
+  measureUnit = measureUnit === 'mm' ? 'in' : 'mm';
+  try {
+    window.localStorage?.setItem('openscad.measureUnit', measureUnit);
+  } catch {
+    // Sandboxed opaque-origin iframe: keep in-memory preference only
+  }
+  handleMeasurementUpdate(currentMeasurement);
+  canvas3d.focus({ preventScroll: true });
+});
+btnMeasCopy?.addEventListener('click', () => {
+  const valMm = getDisplayedMeasurementValueMm(currentMeasurement);
+  if (valMm !== null) {
+    copyMeasurementText(formatMeasureLength(valMm, measureUnit));
+  }
+});
+measAxisBar?.addEventListener('click', (e) => {
+  const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-axis]');
+  const axis = btn?.dataset.axis as MeasureAxisLock | undefined;
+  if (!axis) return;
+  renderer3d.setMeasureAxisLock(axis);
+  canvas3d.focus({ preventScroll: true });
+});
+btnMeasDelta?.addEventListener('click', () => {
+  renderer3d.setShowDeltaGuides(!renderer3d.getShowDeltaGuides());
+  handleMeasurementUpdate(currentMeasurement);
+  canvas3d.focus({ preventScroll: true });
+});
+measCircleSpacing?.addEventListener('click', (e) => {
+  const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-cspace]');
+  const mode = btn?.dataset.cspace as CircleSpacingMode | undefined;
+  if (!mode || btn?.disabled) return;
+  circleSpacingMode = mode;
+  handleMeasurementUpdate(currentMeasurement);
+  canvas3d.focus({ preventScroll: true });
+});
 
 function syncActivePinNote(noteText: string): void {
   if (!selectedPinUid) return;

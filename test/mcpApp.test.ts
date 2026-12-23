@@ -196,6 +196,16 @@ test('build-plugin builds valid mcp-server.mjs, run-mcp-server.sh, and viewer.ht
   assert.ok(htmlText.includes('id="shortcuts-modal"'));
   assert.ok(htmlText.includes('id="toast-pill"'));
   assert.ok(htmlText.includes('id="canvas3d" tabindex="0"'));
+  assert.ok(htmlText.includes('id="measure-overlay"'));
+  assert.ok(htmlText.includes('id="measure-reticle-svg"'));
+  assert.ok(htmlText.includes('id="measure-hover-pill"'));
+  assert.ok(htmlText.includes('id="btn-meas-mode-2pt"'));
+  assert.ok(htmlText.includes('id="btn-meas-mode-wall"'));
+  assert.ok(htmlText.includes('id="btn-meas-snap"'));
+  assert.ok(htmlText.includes('id="btn-meas-unit"'));
+  assert.ok(htmlText.includes('id="btn-meas-copy"'));
+  assert.ok(htmlText.includes('id="meas-axis-bar"'));
+  assert.ok(htmlText.includes('id="meas-circle-spacing"'));
 
   const responses = await sendMcpRequests(serverPath, [
     { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } },
