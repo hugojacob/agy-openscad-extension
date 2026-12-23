@@ -26,10 +26,38 @@ description: >-
 3. Inspect the returned bounding box (`X × Y × Z` mm), triangle count, and any
    `WARNING:` or `ERROR:` messages from OpenSCAD. If syntax or geometry errors
    are reported, fix the `.scad` source and re-run `preview_openscad`.
-4. When authoring parametric models, place tunable variables at the top of the
-   file using standard OpenSCAD Customizer comments (`/* [Section] */` and
-   `// [min:step:max]`) so the interactive Customizer drawer in the preview UI
-   automatically exposes sliders and dropdowns.
+4. When authoring or refactoring parametric `.scad` models, follow these
+   authoring standards:
+   - **Mandatory views (`/* [View] */`)**: Always provide a `print_plate` view
+     with every printable part laid flat on `z = 0` and spaced apart in XY
+     (`5–10 mm`) ready to slice. Whenever a design has multiple parts or
+     mechanical assemblies, also provide `assembled` (mating positions for fit
+     inspection) and `exploded` (separated along assembly axes via an
+     `explode_distance` slider) views using labeled Customizer enum syntax:
+     `view = "print_plate"; // [print_plate:Print Plate, assembled:Assembled, exploded:Exploded]`.
+   - **Per-part `color()`**: Assign distinct, high-contrast `color()` values to
+     different parts in `assembled` and `exploded` views (OFF exports preserve
+     per-face colors in the 3D viewer).
+   - **Parametric clearances (`/* [Tolerances] */`)**: Expose tunable FDM fit
+     clearances (per-side defaults for a 0.4 mm nozzle: snug `0.15 mm`, sliding
+     `0.25 mm`, loose/hinge/bolt `0.35–0.4 mm`) rather than zero-gap fits.
+   - **DFAM geometry**: Keep overhangs ≤ 45° (teardrops for horizontal holes,
+     sacrificial bridge layers for recessed counterbores), add `0.4–0.6 mm` 45°
+     bottom-edge chamfers against elephant's foot, avoid steep underside
+     fillets, add internal fillets/ribs at load-bearing corners, and size walls
+     as nozzle-width multiples (`≥ 1.2–1.6 mm`).
+   - **Customizer hygiene & `assert()`**: Place user-tunable parameters at the
+     top of the file with `/* [Section] */`, `//` descriptions, and
+     `// [min:step:max]` or `// [val:Label, ...]` hints; put derived constants,
+     `eps`, `$fa`/`$fs`, and internal helpers below `/* [Hidden] */`; guard
+     geometric invariants with `assert()`.
+   - **Modular parts & fast Manifold CSG**: Encapsulate each physical part in
+     its own named `module` (local `z = 0`) dispatched by one top-level view
+     selector; use adaptive `$fa = 6; $fs = 0.4;` instead of a large global
+     `$fn` (reserving local `$fn` for polygons like hex nut traps); prefer 2D
+     profiles (`offset()`, `polygon()`) + `linear_extrude()`/`rotate_extrude()`
+     over 3D `minkowski()`; extend cutouts by `eps` to avoid coplanar faces;
+     and use bundled `DejaVu Sans` / `DejaVu Sans Mono` fonts for `text()`.
 5. In non-UI clients such as Antigravity CLI (`agy`) or CLI Remote Control,
    `preview_openscad` automatically writes a self-contained interactive WebGL2
    HTML preview file and reports its path as `Standalone interactive preview HTML: <path>`.
