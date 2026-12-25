@@ -2394,13 +2394,39 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
       assert.deepEqual(stlBounds.size, [20, 12, 6]);
       assert.match(textOf(stlRes), /OpenSCAD WASM \(manifold\)/);
 
-      // 4. Non-overwrite default refuses clobbering existing bracket_v1.stl; overwrite: true succeeds; explicit versionLabel works
-      const clobberRes = await session.callTool('export_openscad', {
+      // 4. Existing file appends _<unixTimestamp> when overwrite is false; overwrite: true replaces in place; explicit versionLabel works
+      const secondExportRes = await session.callTool('export_openscad', {
         filePath: modelPath,
         format: 'stl',
       });
-      assert.equal(clobberRes.isError, true);
-      assert.match(textOf(clobberRes), /Refusing to overwrite existing file/);
+      assert.equal(secondExportRes.isError, false, `Timestamped export failed: ${textOf(secondExportRes)}`);
+      const tsPath1 = secondExportRes.structuredContent.outputPath as string;
+      assert.notEqual(tsPath1, defaultStlPath);
+      assert.match(
+        tsPath1,
+        new RegExp(`^${realpathSync(tmpWork).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[/\\\\]bracket_v1_\\d{10}\\.stl$`)
+      );
+      assert.ok(existsSync(tsPath1));
+      assert.ok(existsSync(defaultStlPath));
+
+      // Explicit outputPath collision: custom.stl -> custom_<unixTimestamp>.stl
+      const custom1Res = await session.callTool('export_openscad', {
+        filePath: modelPath,
+        format: 'stl',
+        outputPath: 'custom.stl',
+      });
+      assert.equal(custom1Res.isError, false);
+      assert.equal(custom1Res.structuredContent.outputPath, join(realpathSync(tmpWork), 'custom.stl'));
+      const custom2Res = await session.callTool('export_openscad', {
+        filePath: modelPath,
+        format: 'stl',
+        outputPath: 'custom.stl',
+      });
+      assert.equal(custom2Res.isError, false);
+      assert.match(
+        custom2Res.structuredContent.outputPath as string,
+        /[/\\]custom_\d{10}\.stl$/
+      );
 
       const overwriteRes = await session.callTool('export_openscad', {
         filePath: modelPath,
@@ -2409,6 +2435,7 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
         overrides: { view: 'assembled' },
       });
       assert.equal(overwriteRes.isError, false, `Overwrite STL failed: ${textOf(overwriteRes)}`);
+      assert.equal(overwriteRes.structuredContent.outputPath, defaultStlPath);
       const assembledBounds = overwriteRes.structuredContent.bounds as { size: [number, number, number] };
       assert.deepEqual(assembledBounds.size, [20, 12, 14]);
 
@@ -2650,19 +2677,18 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
         [30, 12, 6]
       );
 
-      // Historical export: exporting v1 via iterationId writes bracket_v1.stl with v1 geometry (20 mm wide)
+      // Historical export: exporting v1 via iterationId writes bracket_v1.stl (or bracket_v1_<ts>.stl when overwrite is false) with v1 geometry (20 mm wide)
       const histExportRes = await session.callTool('render_scad', {
         action: 'export',
         projectId,
         iterationId: v1IterId,
         exportFormat: 'stl',
-        overwrite: true,
       });
       assert.equal(histExportRes.isError, false, `Historical v1 export failed: ${textOf(histExportRes)}`);
       assert.equal(histExportRes.structuredContent.versionLabel, 'v1');
-      assert.equal(
-        histExportRes.structuredContent.outputPath,
-        join(realpathSync(tmpWork), 'bracket_v1.stl')
+      assert.match(
+        histExportRes.structuredContent.outputPath as string,
+        /[/\\]bracket_v1_\d{10}\.stl$/
       );
       assert.deepEqual(
         (histExportRes.structuredContent.bounds as { size: [number, number, number] }).size,
@@ -2730,14 +2756,20 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
       assert.ok(cliParsed.byteSize > 84);
       assert.deepEqual(cliParsed.size, [24, 10, 12]);
 
-      // Refuses overwrite without --overwrite
-      assert.throws(() => {
-        execFileSync('node', [exportScriptPath, cliModelPath], {
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-          env: { ...process.env, PLUGIN_ROOT: PLUGIN_DIR },
-        });
-      }, /already exists/i);
+      // Repeating export without --overwrite appends _<unixTimestamp> instead of failing or clobbering
+      const cliSecondJson = execFileSync(
+        'node',
+        [exportScriptPath, cliModelPath, '--json'],
+        { encoding: 'utf8', env: { ...process.env, PLUGIN_ROOT: PLUGIN_DIR } }
+      );
+      const cliSecondParsed = JSON.parse(cliSecondJson.trim()) as {
+        ok: boolean;
+        outputPath: string;
+      };
+      assert.equal(cliSecondParsed.ok, true);
+      assert.notEqual(cliSecondParsed.outputPath, cliParsed.outputPath);
+      assert.match(cliSecondParsed.outputPath, /[/\\]cli_part_v1_\d{10}\.stl$/);
+      assert.ok(existsSync(cliSecondParsed.outputPath));
 
       // --version 3 normalizes to v3 -> cli_part_v3.stl
       const cliV3Json = execFileSync(

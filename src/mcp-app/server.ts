@@ -2934,6 +2934,57 @@ function serverResolveExportVersionLabel(params: {
   return 'v1';
 }
 
+function serverPickUniqueTimestampedExportPath(
+  canonicalTarget: string,
+  matchedRealRoot: string
+): string {
+  const dir = dirname(canonicalTarget);
+  const ext = extname(canonicalTarget);
+  const stem = basename(canonicalTarget, ext);
+  const baseTs = Math.floor(Date.now() / 1000);
+  for (let offset = 0; offset < 1000; offset++) {
+    const candidate = join(dir, `${stem}_${baseTs + offset}${ext}`);
+    try {
+      lstatSync(candidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT') {
+        serverAssertNoSymlinkBelowRoot(candidate, matchedRealRoot);
+        return candidate;
+      }
+      throw err;
+    }
+  }
+  throw new Error(
+    `Could not allocate a unique timestamped export filename for "${canonicalTarget}".`
+  );
+}
+
+function serverResolveExistingExportTarget(
+  canonicalTarget: string,
+  matchedRealRoot: string,
+  overwrite: boolean
+): string {
+  try {
+    const existingSt = lstatSync(canonicalTarget);
+    if (existingSt.isSymbolicLink()) {
+      throw new Error(`Refusing to overwrite symlink with export: "${canonicalTarget}"`);
+    }
+    if (!existingSt.isFile()) {
+      throw new Error(`Refusing to overwrite non-file path with export: "${canonicalTarget}"`);
+    }
+    if (!overwrite) {
+      return serverPickUniqueTimestampedExportPath(canonicalTarget, matchedRealRoot);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'ENOENT') {
+      throw err;
+    }
+  }
+  return canonicalTarget;
+}
+
 function serverResolveSafeExportPath(params: {
   displayName: string;
   formatMeta: ServerExportFormatMeta;
@@ -3037,27 +3088,13 @@ function serverResolveSafeExportPath(params: {
   serverAssertNoSymlinkBelowRoot(candidateRaw, matchedRealRoot);
   serverAssertNoSymlinkBelowRoot(canonicalTarget, matchedRealRoot);
 
-  try {
-    const existingSt = lstatSync(canonicalTarget);
-    if (existingSt.isSymbolicLink()) {
-      throw new Error(`Refusing to overwrite symlink with export: "${canonicalTarget}"`);
-    }
-    if (!existingSt.isFile()) {
-      throw new Error(`Refusing to overwrite non-file path with export: "${canonicalTarget}"`);
-    }
-    if (!params.overwrite) {
-      throw new Error(
-        `Refusing to overwrite existing file "${canonicalTarget}". Specify a different outputPath or pass overwrite: true to replace it.`
-      );
-    }
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code !== 'ENOENT') {
-      throw err;
-    }
-  }
+  const resolvedTarget = serverResolveExistingExportTarget(
+    canonicalTarget,
+    matchedRealRoot,
+    params.overwrite
+  );
 
-  return { targetPath: canonicalTarget, matchedRealRoot };
+  return { targetPath: resolvedTarget, matchedRealRoot };
 }
 
 function serverWriteExportAtomic(
@@ -3338,7 +3375,12 @@ async function evaluateScadExport(params: {
       };
     }
 
-    serverWriteExportAtomic(targetPath, matchedRealRoot, outBytes);
+    const finalTargetPath = serverResolveExistingExportTarget(
+      targetPath,
+      matchedRealRoot,
+      Boolean(params.overwrite)
+    );
+    serverWriteExportAtomic(finalTargetPath, matchedRealRoot, outBytes);
 
     const geom = serverParseSummaryGeometry(renderRes.summaryJson);
     const warnings = logs.filter((l) => l.severity === 'warning').map((l) => l.message);
@@ -3358,7 +3400,7 @@ async function evaluateScadExport(params: {
     }
 
     const lines = [
-      `Exported ${displayName} -> ${targetPath} (${statParts.join(', ')}) in ${durationMs} ms via OpenSCAD WASM (${params.backend}).`,
+      `Exported ${displayName} -> ${finalTargetPath} (${statParts.join(', ')}) in ${durationMs} ms via OpenSCAD WASM (${params.backend}).`,
     ];
     if (warnings.length > 0) {
       lines.push(`Warnings (${warnings.length}): ${warnings.slice(0, 5).join(' | ')}`);
@@ -3375,7 +3417,7 @@ async function evaluateScadExport(params: {
         exportFormat: meta.flag,
         displayName,
         versionLabel,
-        outputPath: targetPath,
+        outputPath: finalTargetPath,
         byteSize: outBytes.byteLength,
         durationMs,
         cacheHit: renderRes.cacheHit,
@@ -3601,7 +3643,7 @@ const TOOLS = [
           type: 'boolean',
           default: false,
           description:
-            'Whether to replace an existing file at outputPath (default: false; refuses to clobber existing files unless set to true).',
+            'Whether to replace an existing file at outputPath (default: false; when false and the destination file already exists, appends _<unixTimestamp> before the extension, e.g. file_v1_1798232737.stl).',
         },
         backend: {
           type: 'string',
@@ -3716,7 +3758,8 @@ const TOOLS = [
         },
         overwrite: {
           type: 'boolean',
-          description: 'When action is export, whether to replace an existing sibling export file (default: false).',
+          description:
+            'When action is export, whether to replace an existing sibling export file (default: false; appends _<unixTimestamp> before the extension if the file already exists).',
         },
         requireWorkspace: {
           type: 'boolean',

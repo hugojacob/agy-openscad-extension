@@ -4782,7 +4782,6 @@ async function exportStlToWorkspace(): Promise<void> {
       action: 'export',
       exportFormat: 'stl',
       displayName: currentDisplayName || `${baseName}.scad`,
-      overwrite: true,
     };
     if (exportIterationId || timelineIterations.length > 0) {
       args.versionLabel = exportVersionLabel;

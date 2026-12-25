@@ -166,7 +166,7 @@ function printUsage(): void {
       '  --backend <name>          manifold (default) or cgal',
       '  -D <key=value>            OpenSCAD variable override (repeatable)',
       '  -O <key=value>            OpenSCAD export option (repeatable)',
-      '  --overwrite               Replace existing destination file',
+      '  --overwrite               Replace existing file (default: append _<unixTimestamp> if file exists)',
       '  --wasm-dir <dir>          Directory containing openscad.js and openscad.wasm',
       '  --json                    Print structured JSON output',
       '  -h, --help                Show this help message',
@@ -448,7 +448,27 @@ function collectProjectFiles(entryFilePath: string): {
   };
 }
 
-function writeAtomic(targetPath: string, bytes: Uint8Array, overwrite: boolean): void {
+function pickUniqueTimestampedPath(targetPath: string): string {
+  const dir = dirname(targetPath);
+  const ext = extname(targetPath);
+  const stem = basename(targetPath, ext);
+  const baseTs = Math.floor(Date.now() / 1000);
+  for (let offset = 0; offset < 1000; offset++) {
+    const candidate = join(dir, `${stem}_${baseTs + offset}${ext}`);
+    try {
+      lstatSync(candidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT') {
+        return candidate;
+      }
+      throw err;
+    }
+  }
+  throw new Error(`Could not allocate a unique timestamped export filename for "${targetPath}".`);
+}
+
+function resolveExistingTargetPath(targetPath: string, overwrite: boolean): string {
   try {
     const st = lstatSync(targetPath);
     if (st.isSymbolicLink()) {
@@ -458,16 +478,19 @@ function writeAtomic(targetPath: string, bytes: Uint8Array, overwrite: boolean):
       throw new Error(`Refusing to overwrite non-file path: "${targetPath}"`);
     }
     if (!overwrite) {
-      throw new Error(
-        `Output file already exists: "${targetPath}". Pass --overwrite or choose a different --output path.`
-      );
+      return pickUniqueTimestampedPath(targetPath);
     }
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
     if (code !== 'ENOENT') throw err;
   }
+  return targetPath;
+}
 
-  const outDir = dirname(targetPath);
+function writeAtomic(targetPath: string, bytes: Uint8Array, overwrite: boolean): string {
+  const finalTargetPath = resolveExistingTargetPath(targetPath, overwrite);
+
+  const outDir = dirname(finalTargetPath);
   mkdirSync(outDir, { recursive: true });
   const tmpPath = join(
     outDir,
@@ -476,16 +499,17 @@ function writeAtomic(targetPath: string, bytes: Uint8Array, overwrite: boolean):
   try {
     writeFileSync(tmpPath, bytes);
     try {
-      renameSync(tmpPath, targetPath);
+      renameSync(tmpPath, finalTargetPath);
     } catch (renameErr) {
       const code = (renameErr as NodeJS.ErrnoException | undefined)?.code;
       if (code === 'EPERM' || code === 'EBUSY' || code === 'EEXIST') {
-        copyFileSync(tmpPath, targetPath);
+        copyFileSync(tmpPath, finalTargetPath);
         unlinkSync(tmpPath);
       } else {
         throw renameErr;
       }
     }
+    return finalTargetPath;
   } catch (err) {
     try {
       if (existsSync(tmpPath)) unlinkSync(tmpPath);
@@ -522,34 +546,18 @@ async function main(): Promise<void> {
   const versionSuffix = stem.toLowerCase().endsWith(`_${versionLabel.toLowerCase()}`)
     ? ''
     : `_${versionLabel}`;
-  const targetPath = opts.outputPath
+  const requestedTargetPath = opts.outputPath
     ? resolve(opts.outputPath)
     : join(dirname(bundle.realEntry), `${stem}${versionSuffix}${meta.ext}`);
-  const outExt = extname(targetPath).toLowerCase();
+  const outExt = extname(requestedTargetPath).toLowerCase();
   if (outExt !== meta.ext) {
     throw new Error(
       `Output extension "${outExt || '(none)'}" does not match format "${format}" (expected "${meta.ext}").`
     );
   }
 
-  // Fail fast before running WASM if destination exists and --overwrite was not passed
-  try {
-    const existing = lstatSync(targetPath);
-    if (existing.isSymbolicLink()) {
-      throw new Error(`Refusing to overwrite symlink: "${targetPath}"`);
-    }
-    if (!existing.isFile()) {
-      throw new Error(`Refusing to overwrite non-file path: "${targetPath}"`);
-    }
-    if (!opts.overwrite) {
-      throw new Error(
-        `Output file already exists: "${targetPath}". Pass --overwrite or choose a different --output path.`
-      );
-    }
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code !== 'ENOENT') throw err;
-  }
+  // Validate symlink/non-file safety and pre-resolve timestamp suffix before running WASM
+  const targetPath = resolveExistingTargetPath(requestedTargetPath, opts.overwrite);
 
   const wasmDir = resolveWasmDir(opts.wasmDir);
   const jsPath = join(wasmDir, 'openscad.js');
@@ -679,7 +687,7 @@ async function main(): Promise<void> {
     // Summary file optional
   }
 
-  writeAtomic(targetPath, outBytes, opts.overwrite);
+  const finalTargetPath = writeAtomic(targetPath, outBytes, opts.overwrite);
   const durationMs = Date.now() - startTime;
 
   if (opts.json) {
@@ -691,7 +699,7 @@ async function main(): Promise<void> {
         format,
         exportFormat: meta.flag,
         versionLabel,
-        outputPath: targetPath,
+        outputPath: finalTargetPath,
         byteSize: outBytes.byteLength,
         durationMs,
         size: sizeVec,
@@ -713,7 +721,7 @@ async function main(): Promise<void> {
     if (facets !== null) parts.push(`${facets.toLocaleString('en-US')} facets`);
     else if (contours !== null) parts.push(`${contours.toLocaleString('en-US')} contours`);
     process.stdout.write(
-      `Exported ${basename(bundle.realEntry)} -> ${targetPath} (${parts.join(', ')}) in ${durationMs} ms via OpenSCAD WASM (${opts.backend}).\n`
+      `Exported ${basename(bundle.realEntry)} -> ${finalTargetPath} (${parts.join(', ')}) in ${durationMs} ms via OpenSCAD WASM (${opts.backend}).\n`
     );
     if (warnings.length > 0) {
       process.stderr.write(`Warnings (${warnings.length}): ${warnings.slice(0, 5).join(' | ')}\n`);

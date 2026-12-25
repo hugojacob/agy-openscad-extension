@@ -23,9 +23,11 @@ description: >-
      2026.11 WebAssembly (Manifold) engine directly. Default filenames include
      the active Design History version suffix (`<stem>_v<N>.<ext>`, e.g.
      `file.scad` → `file_v1.stl`, `file_v2.stl`; customizable via `versionLabel`
-     or explicit `outputPath`). When exporting a multi-view model for 3D
-     printing, pass `overrides: { view: "print_plate" }` (unless the user
-     requests another view).
+     or explicit `outputPath`). If the target file already exists and
+     `overwrite` is not `true`, `_<unixTimestamp>` is appended automatically
+     before the extension (e.g. `file_v1_1798232737.stl`). When exporting a
+     multi-view model for 3D printing, pass `overrides: { view: "print_plate" }`
+     (unless the user requests another view).
    - **Sandbox fallback (`scripts/export-wasm.ts`)**: If exporting inside the
      Antigravity MCP sandbox is blocked or disallowed (for example, permission
      or read-only filesystem errors when writing to the workspace), immediately
@@ -33,11 +35,12 @@ description: >-
      directly via Node.js (runs natively on Node.js ≥ 22 with zero extra
      dependencies and uses the same bundled OpenSCAD WASM binary):
      ```bash
-     node "<path/to/this/skill>/scripts/export-wasm.ts" "<input.scad>" --format stl -D 'view="print_plate"' --overwrite
+     node "<path/to/this/skill>/scripts/export-wasm.ts" "<input.scad>" --format stl -D 'view="print_plate"'
      ```
      Supported flags: `-o/--output <path>` (defaults to
-     `<inputStem>_<version>.<ext>`, e.g. `file_v1.stl`), `--version <label>`
-     (e.g. `v1`, `v2`, `3`; default `v1`),
+     `<inputStem>_<version>.<ext>`, e.g. `file_v1.stl`; appends
+     `_<unixTimestamp>` if the file already exists unless `--overwrite` is
+     passed), `--version <label>` (e.g. `v1`, `v2`, `3`; default `v1`),
      `-f/--format <stl|binstl|asciistl|3mf|obj|off|svg|dxf|csg>`,
      `--backend <manifold|cgal>`, repeatable `-D <key=value>` and `-O <key=value>`,
      `--overwrite`, and `--json`.
