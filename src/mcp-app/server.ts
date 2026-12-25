@@ -3614,7 +3614,7 @@ const TOOLS = [
   {
     name: 'render_scad',
     description:
-      '[Internal MCP App viewer helper — agents should call preview_openscad] App-only consolidated helper tool for rendering, cancelling renders, saving annotated PNG snapshots, and managing persisted per-model iteration timelines, diffs, pins, and restore operations from the MCP App viewer.',
+      '[Internal MCP App viewer helper — agents should call preview_openscad] App-only consolidated helper tool for rendering, exporting STL/CAD files to the authorized workspace, cancelling renders, saving annotated PNG snapshots, and managing persisted per-model iteration timelines, diffs, pins, and restore operations from the MCP App viewer.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -3622,6 +3622,7 @@ const TOOLS = [
           type: 'string',
           enum: [
             'render',
+            'export',
             'cancel',
             'save_snapshot',
             'list_iterations',
@@ -3646,7 +3647,15 @@ const TOOLS = [
         },
         backend: { type: 'string', enum: ['manifold', 'cgal'] },
         overrides: { type: 'object' },
-        exportFormat: { type: 'string', enum: ['off', 'stl', '3mf', 'svg'] },
+        exportFormat: { type: 'string', enum: ['off', 'stl', 'binstl', 'asciistl', '3mf', 'obj', 'svg', 'dxf', 'csg'] },
+        overwrite: {
+          type: 'boolean',
+          description: 'When action is export, whether to replace an existing sibling export file (default: false).',
+        },
+        requireWorkspace: {
+          type: 'boolean',
+          description: 'When action is export without an authorized workspace file, report needsWorkspacePath instead of writing to the plugin exports fallback directory.',
+        },
         deferredMeshId: { type: 'string' },
         pngBase64: {
           type: 'string',
@@ -3796,6 +3805,119 @@ async function handleRenderScadAction(
         },
       },
     });
+    return true;
+  }
+
+  if (action === 'export') {
+    try {
+      if (args.outputPath !== undefined) {
+        sendToolError(
+          id,
+          'Custom outputPath arguments are not allowed on render_scad export; output filename is derived from the authorized .scad file.'
+        );
+        return true;
+      }
+
+      const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
+      const rawModelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
+      const rawDisplayName = typeof args.displayName === 'string' ? args.displayName.trim() : '';
+      const rawCode = typeof args.code === 'string' ? args.code : undefined;
+
+      let absEntry: string | undefined;
+      if (projectId || rawModelKey) {
+        absEntry = serverResolveAuthorizedFileForModel(rawModelKey, projectId);
+      } else if (rawDisplayName) {
+        const matched = getIterationStore().findModelByDisplayName(rawDisplayName, rawCode);
+        if (matched) {
+          absEntry = serverResolveAuthorizedFileForModel(matched.modelKey);
+        }
+      }
+
+      const requestedFormat = args.exportFormat ?? args.format ?? 'stl';
+      const backend: RenderBackend = args.backend === 'cgal' ? 'cgal' : 'manifold';
+      const overrides = sanitizeOverrides(args.overrides);
+      const overwrite = args.overwrite === true;
+      const timeoutMs = typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined;
+
+      if (absEntry) {
+        const exportResult = await evaluateScadExport({
+          filePath: absEntry,
+          format: requestedFormat,
+          overwrite,
+          backend,
+          overrides,
+          timeoutMs,
+          rpcRequestId: id,
+        });
+        sendJsonRpc({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            ...exportResult,
+            structuredContent: {
+              ...exportResult.structuredContent,
+              savedToWorkspace: true,
+            },
+          },
+        });
+        return true;
+      }
+
+      if (args.requireWorkspace === true) {
+        const name = rawDisplayName || 'model.scad';
+        sendJsonRpc({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            isError: false,
+            content: [
+              {
+                type: 'text',
+                text: `Workspace path for ${name} is not yet authorized in this session; ask the agent to call export_openscad.`,
+              },
+            ],
+            structuredContent: {
+              ok: false,
+              needsWorkspacePath: true,
+              displayName: name,
+            },
+          },
+        });
+        return true;
+      }
+
+      if (rawCode && rawCode.trim().length > 0) {
+        const exportResult = await evaluateScadExport({
+          code: rawCode,
+          displayName: rawDisplayName || 'model.scad',
+          format: requestedFormat,
+          overwrite,
+          backend,
+          overrides,
+          timeoutMs,
+          rpcRequestId: id,
+        });
+        sendJsonRpc({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            ...exportResult,
+            structuredContent: {
+              ...exportResult.structuredContent,
+              savedToWorkspace: false,
+            },
+          },
+        });
+        return true;
+      }
+
+      sendToolError(
+        id,
+        'No authorized .scad file or inline source code is available to export.'
+      );
+    } catch (exportErr) {
+      sendToolError(id, exportErr instanceof Error ? exportErr.message : String(exportErr));
+    }
     return true;
   }
 

@@ -319,6 +319,7 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
       </div>
       <div class="toolbar-sep"></div>
       <div class="toolbar-group">
+        <button id="btn-export-stl" type="button" class="btn hidden" title="Export STL to workspace named after the .scad file (OpenSCAD WASM)">&#8681; Export STL</button>
         <select id="export-select" class="select hidden" disabled title="File export is unavailable inside Antigravity sandboxed views">
           <option value="">Export...</option>
           <option value="stl">Export STL</option>

@@ -295,6 +295,7 @@ const diffDisplayModes = document.getElementById('diff-display-modes') as HTMLDi
 const hudDiff = document.getElementById('hud-diff') as HTMLDivElement;
 const diffRefLabel = document.getElementById('diff-ref-label') as HTMLSpanElement;
 const btnDiffClose = document.getElementById('btn-diff-close') as HTMLButtonElement;
+const btnExportStl = document.getElementById('btn-export-stl') as HTMLButtonElement | null;
 const exportSelect = document.getElementById('export-select') as HTMLSelectElement;
 const btnCustomizer = document.getElementById('btn-customizer') as HTMLButtonElement;
 const btnConsole = document.getElementById('btn-console') as HTMLButtonElement;
@@ -2420,14 +2421,40 @@ function getSupersedeKey(prefix = 'render'): string {
   return `${prefix}:${identity}`;
 }
 
+let isViewerBusy = false;
+
+function updateExportStlButtonState(): void {
+  if (!btnExportStl) return;
+  const hasModel = Boolean(currentProjectId || currentFileUri || currentSourceCode.trim().length > 0);
+  const isEmpty = !emptyState.classList.contains('hidden');
+  const shouldHide = isStandaloneMode || !hasModel || isEmpty;
+  btnExportStl.classList.toggle('hidden', shouldHide);
+  if (shouldHide) {
+    btnExportStl.disabled = true;
+    return;
+  }
+  const is2d = currentMode === '2d';
+  btnExportStl.disabled = isViewerBusy || is2d;
+  const stem =
+    (currentDisplayName || 'model.scad')
+      .replace(/\.scad$/i, '')
+      .replace(/[^A-Za-z0-9._-]+/g, '_')
+      .replace(/^\.+/, '') || 'model';
+  btnExportStl.title = is2d
+    ? 'STL export is only available for 3D models'
+    : `Export ${stem}.stl to workspace (OpenSCAD WASM)`;
+}
+
 function setSpinner(
   visible: boolean,
   text = 'Rendering with OpenSCAD WASM...',
   cancellable = false
 ): void {
+  isViewerBusy = visible;
   spinnerText.textContent = text;
   spinner.classList.toggle('hidden', !visible);
   btnRender.disabled = visible;
+  updateExportStlButtonState();
   if (btnCancelRender) {
     btnCancelRender.classList.toggle('hidden', !visible || !cancellable || isStandaloneMode);
     btnCancelRender.disabled = false;
@@ -2441,10 +2468,12 @@ function showEmptyState(title: string, msg: string): void {
   emptyTitle.textContent = title;
   emptyMessage.textContent = msg;
   emptyState.classList.remove('hidden');
+  updateExportStlButtonState();
 }
 
 function hideEmptyState(): void {
   emptyState.classList.add('hidden');
+  updateExportStlButtonState();
 }
 
 function renderConsoleLogs(logs: LogEntry[], extraError?: string): void {
@@ -4677,6 +4706,110 @@ async function requestServerRender(
   }
 }
 
+async function exportStlToWorkspace(): Promise<void> {
+  if (isStandaloneMode || currentMode === '2d') return;
+  if (!currentProjectId && !currentFileUri && !currentSourceCode.trim()) return;
+
+  const baseName =
+    (currentDisplayName || 'model.scad')
+      .replace(/\.scad$/i, '')
+      .replace(/[^A-Za-z0-9._-]+/g, '_')
+      .replace(/^\.+/, '') || 'model';
+  const canAskAgentForWorkspace = Boolean(
+    !currentProjectId && currentFileUri && canSendMessage && !isGlobalHostView
+  );
+
+  setSpinner(true, `Exporting ${baseName}.stl with OpenSCAD WASM...`);
+  try {
+    const args: Record<string, unknown> = {
+      action: 'export',
+      exportFormat: 'stl',
+      displayName: currentDisplayName || `${baseName}.scad`,
+      overwrite: true,
+    };
+    if (currentProjectId) {
+      args.projectId = currentProjectId;
+    } else if (currentSourceCode) {
+      args.code = currentSourceCode;
+    }
+    if (currentModelKey) {
+      args.modelKey = currentModelKey;
+    }
+    if (Object.keys(customizerOverrides).length > 0) {
+      args.overrides = customizerOverrides;
+    }
+    if (canAskAgentForWorkspace) {
+      args.requireWorkspace = true;
+    }
+
+    const res = await rpcRequest('tools/call', {
+      name: 'render_scad',
+      arguments: args,
+    });
+    setSpinner(false);
+
+    const sc = (res.structuredContent ?? {}) as {
+      ok?: boolean;
+      needsWorkspacePath?: boolean;
+      outputPath?: string;
+      byteSize?: number;
+      savedToWorkspace?: boolean;
+      error?: string;
+      logs?: LogEntry[];
+    };
+
+    if (sc.needsWorkspacePath && canSendMessage && !isGlobalHostView) {
+      try {
+        await rpcRequest('ui/message', {
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: `Export ${currentDisplayName || `${baseName}.scad`} to ${baseName}.stl in the workspace using export_openscad (OpenSCAD WASM).`,
+            },
+          ],
+        });
+        showActionToast(`Requested ${baseName}.stl export via OpenSCAD WASM`);
+      } catch (msgErr) {
+        const msg = msgErr instanceof Error ? msgErr.message : String(msgErr);
+        renderConsoleLogs([], `STL export request failed: ${msg}`);
+        showActionToast('STL export failed — see Console');
+      }
+      return;
+    }
+
+    if (!sc.ok || typeof sc.outputPath !== 'string') {
+      const errMsg = sc.error || 'Failed to export STL.';
+      renderConsoleLogs(sc.logs ?? [], errMsg);
+      showActionToast(`STL export failed: ${errMsg}`);
+      return;
+    }
+
+    const savedFileName = sc.outputPath.split(/[\\/]/).pop() || `${baseName}.stl`;
+    const sizeText =
+      typeof sc.byteSize === 'number'
+        ? sc.byteSize < 1024
+          ? `${sc.byteSize} B`
+          : sc.byteSize < 1024 * 1024
+            ? `${(sc.byteSize / 1024).toFixed(1)} KiB`
+            : `${(sc.byteSize / (1024 * 1024)).toFixed(2)} MiB`
+        : '';
+    const infoLog: LogEntry = {
+      severity: 'info',
+      message: `Exported STL -> ${sc.outputPath}${sizeText ? ` (${sizeText})` : ''}`,
+    };
+    renderConsoleLogs([...(sc.logs ?? []), infoLog]);
+    showActionToast(
+      sizeText ? `Saved ${savedFileName} (${sizeText})` : `Saved ${savedFileName}`
+    );
+  } catch (err) {
+    setSpinner(false);
+    const errMsg = err instanceof Error ? err.message : String(err);
+    renderConsoleLogs([], `STL export failed: ${errMsg}`);
+    showActionToast('STL export failed — see Console');
+  }
+}
+
 async function triggerExport(format: ExportFormat): Promise<void> {
   const baseName = currentDisplayName.replace(/\.scad$/i, '');
   if (format === 'png') {
@@ -5234,6 +5367,7 @@ function syncViewCubeModeUi(): void {
   if (!is2d) {
     syncViewCubeTransform();
   }
+  updateExportStlButtonState();
   updateOverlayStackOffsets();
 }
 
@@ -6430,6 +6564,10 @@ function bindTimelineThumbInteraction(
 
 bindTimelineThumbInteraction(timelineThumbFrom, 'from');
 bindTimelineThumbInteraction(timelineThumbTo, 'to');
+
+btnExportStl?.addEventListener('click', () => {
+  void exportStlToWorkspace();
+});
 
 exportSelect.addEventListener('change', () => {
   const fmt = exportSelect.value as ExportFormat | '';

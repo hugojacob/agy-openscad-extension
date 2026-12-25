@@ -1404,7 +1404,7 @@ function openMcpSession(serverPath: string, extraEnv: NodeJS.ProcessEnv = {}) {
   return { call, callTool, close };
 }
 
-test('mcp-server exposes strictly 5 tools with all 10 consolidated render_scad actions and parameter schemas', async () => {
+test('mcp-server exposes strictly 5 tools with all 11 consolidated render_scad actions and parameter schemas', async () => {
   const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
   const session = openMcpSession(serverPath);
   try {
@@ -1423,6 +1423,7 @@ test('mcp-server exposes strictly 5 tools with all 10 consolidated render_scad a
     ).properties;
     assert.deepEqual(props.action.enum, [
       'render',
+      'export',
       'cancel',
       'save_snapshot',
       'list_iterations',
@@ -2549,6 +2550,64 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
       assert.equal(errRes.isError, true);
       assert.equal(existsSync(failPath), false);
       assert.equal(existsSync(join(tmpPluginData, 'exports', 'broken.stl')), false);
+
+      // 10. Viewer Export STL button (#btn-export-stl) + render_scad({ action: 'export' })
+      const viewerHtml = readFileSync(join(PLUGIN_DIR, 'scripts', 'viewer.html'), 'utf8');
+      assert.ok(viewerHtml.includes('id="btn-export-stl"'), 'viewer.html must include #btn-export-stl');
+
+      // Preview bracket.scad first to obtain authorized projectId + persisted modelKey
+      const previewRes = await session.callTool('preview_openscad', { filePath: modelPath });
+      assert.equal(previewRes.isError, false);
+      const projectId = previewRes.structuredContent.projectId as string;
+      const modelKey = previewRes.structuredContent.modelKey as string;
+      assert.ok(projectId && modelKey);
+
+      // Clicking Export STL saves bracket.stl right next to bracket.scad in the workspace
+      const viewerExportRes = await session.callTool('render_scad', {
+        action: 'export',
+        projectId,
+        exportFormat: 'stl',
+        overwrite: true,
+        overrides: { view: 'print_plate' },
+      });
+      assert.equal(viewerExportRes.isError, false, `Viewer export failed: ${textOf(viewerExportRes)}`);
+      assert.equal(viewerExportRes.structuredContent.savedToWorkspace, true);
+      assert.equal(
+        viewerExportRes.structuredContent.outputPath,
+        join(realpathSync(tmpWork), 'bracket.stl')
+      );
+
+      // view_scad_file (via persisted modelKey without projectId) also saves bracket.stl into workspace
+      const byKeyExportRes = await session.callTool('render_scad', {
+        action: 'export',
+        modelKey,
+        exportFormat: 'stl',
+        overwrite: true,
+      });
+      assert.equal(byKeyExportRes.isError, false, `modelKey export failed: ${textOf(byKeyExportRes)}`);
+      assert.equal(byKeyExportRes.structuredContent.savedToWorkspace, true);
+      assert.equal(
+        byKeyExportRes.structuredContent.outputPath,
+        join(realpathSync(tmpWork), 'bracket.stl')
+      );
+
+      // Security: render_scad export MUST reject iframe-supplied outputPath and raw filePath
+      const customPathRes = await session.callTool('render_scad', {
+        action: 'export',
+        projectId,
+        exportFormat: 'stl',
+        outputPath: join(tmpWork, 'arbitrary.stl'),
+      });
+      assert.equal(customPathRes.isError, true);
+      assert.match(textOf(customPathRes), /Custom outputPath arguments are not allowed/i);
+
+      const rawPathRes = await session.callTool('render_scad', {
+        action: 'export',
+        filePath: modelPath,
+        exportFormat: 'stl',
+      });
+      assert.equal(rawPathRes.isError, true);
+      assert.match(textOf(rawPathRes), /Raw filePath arguments are not allowed/i);
     } finally {
       await session.close();
     }

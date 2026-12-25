@@ -59,6 +59,7 @@ export const REQUIRED_THEME_TOKENS: readonly string[] = [
 
 export const EXPECTED_CONSOLIDATED_ACTIONS: readonly string[] = [
   'render',
+  'export',
   'cancel',
   'save_snapshot',
   'list_iterations',
