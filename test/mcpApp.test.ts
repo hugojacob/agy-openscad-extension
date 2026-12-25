@@ -2622,6 +2622,67 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
       });
       assert.equal(rawPathRes.isError, true);
       assert.match(textOf(rawPathRes), /Raw filePath arguments are not allowed/i);
+
+      // 11. Standalone TypeScript fallback script (skills/openscad-preview/scripts/export-wasm.ts)
+      const exportScriptPath = join(
+        PLUGIN_DIR,
+        'skills',
+        'openscad-preview',
+        'scripts',
+        'export-wasm.ts'
+      );
+      assert.ok(existsSync(exportScriptPath), 'export-wasm.ts fallback script must exist in skill');
+      assert.match(skillText, /export-wasm\.ts/);
+      assert.match(ruleText, /export-wasm\.ts/);
+
+      const includePath = join(tmpWork, 'dims_cli.scad');
+      writeFileSync(includePath, 'cli_w = 24;\n', 'utf8');
+      const cliModelPath = join(tmpWork, 'cli_part.scad');
+      writeFileSync(
+        cliModelPath,
+        'include <dims_cli.scad>\nview = "print_plate";\nh = (view == "print_plate") ? 5 : 12;\ncube([cli_w, 10, h]);\n',
+        'utf8'
+      );
+
+      // Default sibling .stl export with --json and -D override
+      const cliOutJson = execFileSync(
+        'node',
+        [exportScriptPath, cliModelPath, '-D', 'view="assembled"', '--json'],
+        { encoding: 'utf8', env: { ...process.env, PLUGIN_ROOT: PLUGIN_DIR } }
+      );
+      const cliParsed = JSON.parse(cliOutJson.trim()) as {
+        ok: boolean;
+        engine: string;
+        outputPath: string;
+        byteSize: number;
+        size: number[];
+      };
+      assert.equal(cliParsed.ok, true);
+      assert.equal(cliParsed.engine, 'wasm');
+      assert.equal(cliParsed.outputPath, join(realpathSync(tmpWork), 'cli_part.stl'));
+      assert.ok(existsSync(cliParsed.outputPath));
+      assert.ok(cliParsed.byteSize > 84);
+      assert.deepEqual(cliParsed.size, [24, 10, 12]);
+
+      // Refuses overwrite without --overwrite, succeeds with --overwrite
+      assert.throws(() => {
+        execFileSync('node', [exportScriptPath, cliModelPath], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: { ...process.env, PLUGIN_ROOT: PLUGIN_DIR },
+        });
+      }, /already exists/i);
+
+      const cli3mfPath = join(tmpWork, 'cli_part.3mf');
+      const cli3mfOut = execFileSync(
+        'node',
+        [exportScriptPath, cliModelPath, '-o', cli3mfPath, '--overwrite'],
+        { encoding: 'utf8', env: { ...process.env, PLUGIN_ROOT: PLUGIN_DIR } }
+      );
+      assert.match(cli3mfOut, /OpenSCAD WASM \(manifold\)/);
+      const cli3mfBytes = readFileSync(cli3mfPath);
+      assert.equal(cli3mfBytes[0], 0x50);
+      assert.equal(cli3mfBytes[1], 0x4b);
     } finally {
       await session.close();
     }

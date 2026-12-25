@@ -16,15 +16,29 @@ description: >-
 
 ## Instructions
 
-1. **Export with OpenSCAD WASM right away (`export_openscad`)**: Whenever the
-   user asks to export a `.scad` model (to `stl` / `binstl`, `asciistl`, `3mf`,
-   `obj`, `off`, `svg`, `dxf`, or `csg`), immediately call the
-   `export_openscad` MCP tool, which uses the plugin's bundled OpenSCAD 2026.11
-   WebAssembly (Manifold) engine directly. **Do NOT search for, check for,
-   install, or invoke a local `openscad` CLI binary** unless the user
-   **explicitly asks** to use a local installation of OpenSCAD. When exporting a
-   multi-view model for 3D printing, pass `overrides: { view: "print_plate" }`
-   (unless the user requests another view).
+1. **Export with OpenSCAD WASM right away (`export_openscad` + fallback TypeScript script)**:
+   - Whenever the user asks to export a `.scad` model (to `stl` / `binstl`,
+     `asciistl`, `3mf`, `obj`, `off`, `svg`, `dxf`, or `csg`), immediately call
+     the `export_openscad` MCP tool, which uses the plugin's bundled OpenSCAD
+     2026.11 WebAssembly (Manifold) engine directly. When exporting a multi-view
+     model for 3D printing, pass `overrides: { view: "print_plate" }` (unless
+     the user requests another view).
+   - **Sandbox fallback (`scripts/export-wasm.ts`)**: If exporting inside the
+     Antigravity MCP sandbox is blocked or disallowed (for example, permission
+     or read-only filesystem errors when writing to the workspace), immediately
+     run the bundled standalone TypeScript exporter shipped with this skill
+     directly via Node.js (runs natively on Node.js ≥ 22 with zero extra
+     dependencies and uses the same bundled OpenSCAD WASM binary):
+     ```bash
+     node "<path/to/this/skill>/scripts/export-wasm.ts" "<input.scad>" --format stl -D 'view="print_plate"' --overwrite
+     ```
+     Supported flags: `-o/--output <path>` (defaults to `<inputStem>.<ext>`),
+     `-f/--format <stl|binstl|asciistl|3mf|obj|off|svg|dxf|csg>`,
+     `--backend <manifold|cgal>`, repeatable `-D <key=value>` and `-O <key=value>`,
+     `--overwrite`, and `--json`.
+   - **Do NOT search for, check for, install, or invoke a local `openscad` CLI
+     binary** unless the user **explicitly asks** to use a local installation
+     of OpenSCAD.
 2. When the user wants to visualize or validate an OpenSCAD model, call the
    `preview_openscad` MCP tool with either `filePath` (for an existing `.scad`
    file in the workspace) or `code` (for an inline OpenSCAD snippet). Always
