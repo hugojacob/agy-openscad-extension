@@ -66,6 +66,35 @@ export interface CustomizerParameter {
   options?: CustomizerEnumOption[];
 }
 
+export type ParameterValue = number | boolean | string | number[];
+
+export interface IterationParameterEntry {
+  name: string;
+  section: string;
+  type: CustomizerParamType;
+  /** Effective value active in this iteration (override if set, otherwise source default) */
+  value: ParameterValue;
+  /** Default value declared in the .scad source (when declared in source) */
+  defaultValue?: ParameterValue;
+  /** True when the effective value was overridden via Customizer / -D */
+  overridden?: boolean;
+  description?: string;
+  min?: number;
+  max?: number;
+  step?: number;
+  options?: CustomizerEnumOption[];
+}
+
+export type ParameterDiffStatus = 'unchanged' | 'changed' | 'added' | 'removed';
+
+export interface ParameterDiffItem {
+  name: string;
+  section: string;
+  status: ParameterDiffStatus;
+  before?: IterationParameterEntry;
+  after?: IterationParameterEntry;
+}
+
 export interface IterationSummary {
   /** Stable unique identifier (e.g. "git_head", "iter_0001_...") */
   id: string;
@@ -93,6 +122,10 @@ export interface IterationSummary {
   errorSummary?: string;
   /** Brief description (max 200 chars) of what changed in this revision */
   description?: string;
+  /** Complete resolved map of all user-configurable model variables and their values in this version */
+  parameterState?: Record<string, ParameterValue>;
+  /** Count of user-configurable model variables stored for this version */
+  parameterCount?: number;
   /** True when the rendered OFF/SVG artifact is cached on disk (false if evicted and needs re-render) */
   hasCachedMesh: boolean;
 }
@@ -102,6 +135,10 @@ export interface StandaloneTimelineEntry extends IterationSummary {
   dataText?: string;
   /** Embedded entry .scad source for offline inspection */
   sourceCode?: string;
+  /** Full Customizer parameter definitions for this version */
+  parameters?: CustomizerParameter[];
+  /** Explicit Customizer / -D overrides active in this version */
+  overrides?: Record<string, ParameterValue>;
   /** Optional compiler logs (especially for status === 'error' ticks) */
   logs?: LogEntry[];
 }
@@ -161,8 +198,18 @@ export interface ThreeWayDiffPayload {
   fromDescription?: string;
   /** Brief revision description (max 200 chars) for the After (B) operand */
   toDescription?: string;
+  /** Full Customizer parameters for the Before (A) operand */
+  fromParameters?: CustomizerParameter[];
+  /** Active overrides for the Before (A) operand */
+  fromOverrides?: Record<string, ParameterValue>;
+  /** Complete resolved variable state for the Before (A) operand */
+  fromParameterState?: Record<string, ParameterValue>;
+  /** Full Customizer parameters for the After (B) operand */
   parameters?: CustomizerParameter[];
-  overrides?: Record<string, number | boolean | string | number[]>;
+  /** Active overrides for the After (B) operand */
+  overrides?: Record<string, ParameterValue>;
+  /** Complete resolved variable state for the After (B) operand */
+  parameterState?: Record<string, ParameterValue>;
   bounds?: BoundingBox;
   triangleCount?: number;
   diffStats?: ThreeWayDiffStats;

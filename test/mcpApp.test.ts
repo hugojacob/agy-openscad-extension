@@ -2834,3 +2834,264 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
   }
 });
 
+test('Issue #75: Design History persists complete model parameter state across versions (added/removed/changed) and renders read-only Params side-by-side next to History', async (t) => {
+  const serverPath = join(PLUGIN_DIR, 'scripts', 'mcp-server.mjs');
+  const wasmBinary = join(PLUGIN_DIR, 'wasm', 'openscad.wasm');
+  const viewerHtmlPath = join(PLUGIN_DIR, 'scripts', 'viewer.html');
+  if (!existsSync(serverPath) || !existsSync(wasmBinary) || !existsSync(viewerHtmlPath)) {
+    t.skip('Skipping live Issue #75 test because antigravity-plugin/ build artifacts are missing');
+    return;
+  }
+
+  // 1. Verify viewer.html & styles.css side-by-side dual-drawer and parameter diff contracts
+  const viewerHtml = readFileSync(viewerHtmlPath, 'utf8');
+  assert.ok(viewerHtml.includes('id="customizer-readonly-badge"'), 'viewer.html must render Read-only badge');
+  assert.ok(viewerHtml.includes('.dual-drawers-open'), 'viewer.html CSS must style side-by-side dual drawers');
+  assert.ok(viewerHtml.includes('.param-field-added'), 'viewer.html CSS must style added parameter rows');
+  assert.ok(viewerHtml.includes('.param-field-changed'), 'viewer.html CSS must style changed parameter rows');
+  assert.ok(viewerHtml.includes('.param-field-removed'), 'viewer.html CSS must style removed parameter rows');
+
+  const viewerTs = readFileSync(join(ROOT, 'src', 'mcp-app', 'viewer.ts'), 'utf8');
+  assert.ok(
+    viewerTs.includes("setCustomizerDrawerOpen(true, 'history_auto')"),
+    'viewer.ts must auto-open read-only Params next to History when inspecting old versions'
+  );
+  assert.ok(
+    !viewerTs.includes('if (!hidden && historyDrawerOpen) {\n    setHistoryDrawerOpen(false, true);'),
+    'btnCustomizer must not close History drawer when opening Params'
+  );
+
+  const tmpWork = mkdtempSync(join(tmpdir(), 'openscad-issue75-work-'));
+  const tmpPluginData = mkdtempSync(join(tmpdir(), 'openscad-issue75-data-'));
+  try {
+    const modelPath = join(tmpWork, 'enclosure.scad');
+    const v1Code = [
+      '/* [Layout] */',
+      'view = "assembly"; // [assembly, base, lid]',
+      '/* [Dimensions] */',
+      'width = 40; // [20:100]',
+      'depth = 28; // [16:80]',
+      'old_hole_d = 6; // [2:12]',
+      'difference() {',
+      '  cube([width, depth, view == "lid" ? 6 : 14]);',
+      '  translate([width / 2, depth / 2, -1]) cylinder(h = 20, d = old_hole_d, $fn = 24);',
+      '}',
+    ].join('\n');
+
+    const v2Code = [
+      '/* [Layout] */',
+      'view = "assembly"; // [assembly, base, lid]',
+      '/* [Dimensions] */',
+      'width = 56; // [20:100]',
+      'depth = 28; // [16:80]',
+      'chamfer = 2.5; // [0:0.5:8]',
+      'enable_ribs = true;',
+      'union() {',
+      '  cube([width, depth, view == "lid" ? 7 : 18]);',
+      '  if (enable_ribs) translate([chamfer, chamfer, 0]) cube([width - 2 * chamfer, 3, 22]);',
+      '}',
+    ].join('\n');
+
+    const session = openMcpSession(serverPath, { PLUGIN_DATA: tmpPluginData });
+    try {
+      await session.call('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: { extensions: { 'io.modelcontextprotocol/ui': {} } },
+      });
+
+      // Record v1 with view="base" override
+      writeFileSync(modelPath, v1Code, 'utf8');
+      const r1 = await session.callTool('preview_openscad', {
+        filePath: modelPath,
+        overrides: { view: 'base' },
+        changeDescription: 'Initial base enclosure with center hole',
+      });
+      assert.equal(r1.isError, false);
+      const modelKey = r1.structuredContent.modelKey as string;
+      const projectId = r1.structuredContent.projectId as string;
+      const v1Id = r1.structuredContent.iterationId as string;
+      assert.deepEqual(r1.structuredContent.parameterState, {
+        view: 'base',
+        width: 40,
+        depth: 28,
+        old_hole_d: 6,
+      });
+
+      // Record v2 with removed old_hole_d, changed width, added chamfer & enable_ribs, and view="lid" override
+      writeFileSync(modelPath, v2Code, 'utf8');
+      const r2 = await session.callTool('preview_openscad', {
+        filePath: modelPath,
+        overrides: { view: 'lid' },
+        changeDescription: 'Widened enclosure, replaced hole with chamfered ribs',
+      });
+      assert.equal(r2.isError, false);
+      const v2Id = r2.structuredContent.iterationId as string;
+      assert.notEqual(v2Id, v1Id);
+      assert.deepEqual(r2.structuredContent.parameterState, {
+        view: 'lid',
+        width: 56,
+        depth: 28,
+        chamfer: 2.5,
+        enable_ribs: true,
+      });
+
+      const timeline = r2.structuredContent.timeline as {
+        iterations: Array<{
+          id: string;
+          label: string;
+          parameterState?: Record<string, unknown>;
+          parameterCount?: number;
+        }>;
+      };
+      assert.equal(timeline.iterations.length, 2);
+      assert.deepEqual(timeline.iterations[0].parameterState, {
+        view: 'base',
+        width: 40,
+        depth: 28,
+        old_hole_d: 6,
+      });
+      assert.equal(timeline.iterations[0].parameterCount, 4);
+      assert.deepEqual(timeline.iterations[1].parameterState, {
+        view: 'lid',
+        width: 56,
+        depth: 28,
+        chamfer: 2.5,
+        enable_ribs: true,
+      });
+      assert.equal(timeline.iterations[1].parameterCount, 5);
+
+      // get_iteration(v1) returns v1's exact full variables & overrides (not polluted by v2)
+      const getV1 = await session.callTool('render_scad', {
+        action: 'get_iteration',
+        modelKey,
+        iterationId: v1Id,
+        projectId,
+      });
+      assert.equal(getV1.isError, false);
+      assert.deepEqual(getV1.structuredContent.overrides, { view: 'base' });
+      assert.deepEqual(getV1.structuredContent.parameterState, {
+        view: 'base',
+        width: 40,
+        depth: 28,
+        old_hole_d: 6,
+      });
+      const v1ParamNames = (getV1.structuredContent.parameters as Array<{ name: string }>).map(
+        (p) => p.name
+      );
+      assert.deepEqual(v1ParamNames, ['view', 'width', 'depth', 'old_hole_d']);
+
+      // diff_iterations(v1 -> v2) returns BOTH fromParameters/fromOverrides/fromParameterState and to parameters/overrides/parameterState
+      const diffRes = await session.callTool('render_scad', {
+        action: 'diff_iterations',
+        modelKey,
+        fromIterationId: v1Id,
+        toIterationId: v2Id,
+        mode: 'overlay',
+        projectId,
+      });
+      assert.equal(diffRes.isError, false);
+      assert.deepEqual(diffRes.structuredContent.fromOverrides, { view: 'base' });
+      assert.deepEqual(diffRes.structuredContent.fromParameterState, {
+        view: 'base',
+        width: 40,
+        depth: 28,
+        old_hole_d: 6,
+      });
+      assert.deepEqual(diffRes.structuredContent.overrides, { view: 'lid' });
+      assert.deepEqual(diffRes.structuredContent.parameterState, {
+        view: 'lid',
+        width: 56,
+        depth: 28,
+        chamfer: 2.5,
+        enable_ribs: true,
+      });
+      assert.deepEqual(
+        (diffRes.structuredContent.fromParameters as Array<{ name: string }>).map((p) => p.name),
+        ['view', 'width', 'depth', 'old_hole_d']
+      );
+      assert.deepEqual(
+        (diffRes.structuredContent.parameters as Array<{ name: string }>).map((p) => p.name),
+        ['view', 'width', 'depth', 'chamfer', 'enable_ribs']
+      );
+
+      // restore_iteration(v1) returns stored overrides & parameterState alongside sourceCode
+      const restoreRes = await session.callTool('render_scad', {
+        action: 'restore_iteration',
+        modelKey,
+        iterationId: v1Id,
+        projectId,
+        force: true,
+      });
+      assert.equal(restoreRes.isError, false);
+      assert.equal(restoreRes.structuredContent.restored, true);
+      assert.deepEqual(restoreRes.structuredContent.overrides, { view: 'base' });
+      assert.deepEqual(restoreRes.structuredContent.parameterState, {
+        view: 'base',
+        width: 40,
+        depth: 28,
+        old_hole_d: 6,
+      });
+    } finally {
+      await session.close();
+    }
+
+    // Standalone CLI client embeds parameters, overrides, and parameterState on every standalone timeline entry
+    const cliSession = openMcpSession(serverPath, { PLUGIN_DATA: tmpPluginData });
+    try {
+      await cliSession.call('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+      });
+      const cliPreview = await cliSession.callTool('preview_openscad', {
+        filePath: modelPath,
+        overrides: { view: 'base' },
+      });
+      assert.equal(cliPreview.isError, false);
+      const htmlPath = cliPreview.structuredContent.previewHtmlPath as string;
+      assert.ok(htmlPath && existsSync(htmlPath));
+      const standaloneHtml = readFileSync(htmlPath, 'utf8');
+      const payloadMatch = standaloneHtml.match(
+        /window\.__OPENSCAD_PRELOADED_PAYLOAD__\s*=\s*(\{[\s\S]*?\});\s*<\/script>/
+      );
+      assert.ok(payloadMatch, 'Standalone HTML must embed preloaded payload');
+      const preloaded = JSON.parse(payloadMatch[1]) as {
+        timeline?: {
+          standaloneEntries?: Array<{
+            label: string;
+            parameters?: Array<{ name: string }>;
+            overrides?: Record<string, unknown>;
+            parameterState?: Record<string, unknown>;
+          }>;
+        };
+      };
+      const entries = preloaded.timeline?.standaloneEntries ?? [];
+      assert.ok(entries.length >= 2, `Expected >=2 standalone entries, got ${entries.length}`);
+      assert.deepEqual(entries[0].overrides, { view: 'base' });
+      assert.deepEqual(entries[0].parameterState, {
+        view: 'base',
+        width: 40,
+        depth: 28,
+        old_hole_d: 6,
+      });
+      assert.deepEqual(
+        entries[0].parameters?.map((p) => p.name),
+        ['view', 'width', 'depth', 'old_hole_d']
+      );
+      assert.deepEqual(entries[1].overrides, { view: 'lid' });
+      assert.deepEqual(entries[1].parameterState, {
+        view: 'lid',
+        width: 56,
+        depth: 28,
+        chamfer: 2.5,
+        enable_ribs: true,
+      });
+    } finally {
+      await cliSession.close();
+    }
+  } finally {
+    rmSync(tmpWork, { recursive: true, force: true });
+    rmSync(tmpPluginData, { recursive: true, force: true });
+  }
+});
+
+

@@ -20,6 +20,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import {
+  buildIterationParameterSnapshot,
   computeCompactUnifiedDiff,
   generateFallbackIterationDescription,
   normalizeIterationDescription,
@@ -35,6 +36,7 @@ import type {
   IterationSummary,
   IterationTrigger,
   LogEntry,
+  ParameterValue,
   RenderBackend,
   StandaloneTimelineEntry,
   WorkspaceFilePayload,
@@ -118,10 +120,11 @@ export interface LoadedIterationRecord {
   entryFile: string;
   sourceCode: string;
   files: WorkspaceFilePayload[];
-  overrides: Record<string, number | boolean | string | number[]>;
+  overrides: Record<string, ParameterValue>;
   backend: RenderBackend;
   format: 'off' | 'svg';
   parameters: CustomizerParameter[];
+  parameterState: Record<string, ParameterValue>;
   logs: LogEntry[];
   dataText?: string;
   needsRerender: boolean;
@@ -152,6 +155,8 @@ interface StoredIterationMeta {
   bounds?: BoundingBox;
   errorSummary?: string;
   description?: string;
+  parameterState?: Record<string, ParameterValue>;
+  parameterCount?: number;
   hasCachedMesh: boolean;
   meshFileName?: string;
   meshBytesDisk?: number;
@@ -177,9 +182,10 @@ interface StoredIterationBundle {
   entryFile: string;
   sourceCode: string;
   files: WorkspaceFilePayload[];
-  overrides: Record<string, number | boolean | string | number[]>;
+  overrides: Record<string, ParameterValue>;
   backend: RenderBackend;
   parameters?: CustomizerParameter[];
+  parameterState?: Record<string, ParameterValue>;
   logs: LogEntry[];
   errorSummary?: string;
   description?: string;
@@ -752,6 +758,18 @@ function iterStoreSanitizeMetaEntry(raw: unknown): StoredIterationMeta | null {
       ? obj.errorSummary.trim().slice(0, 500)
       : undefined;
   const description = normalizeIterationDescription(obj.description);
+  const rawParamState =
+    obj.parameterState && typeof obj.parameterState === 'object' && !Array.isArray(obj.parameterState)
+      ? iterStoreSanitizeOverrides(obj.parameterState)
+      : undefined;
+  const parameterCount =
+    typeof obj.parameterCount === 'number' &&
+    Number.isFinite(obj.parameterCount) &&
+    obj.parameterCount >= 0
+      ? Math.floor(obj.parameterCount)
+      : rawParamState
+        ? Object.keys(rawParamState).length
+        : undefined;
   const meshBytesDisk =
     typeof obj.meshBytesDisk === 'number' && Number.isFinite(obj.meshBytesDisk)
       ? Math.max(0, Math.floor(obj.meshBytesDisk))
@@ -778,6 +796,8 @@ function iterStoreSanitizeMetaEntry(raw: unknown): StoredIterationMeta | null {
     ...(bounds ? { bounds } : {}),
     ...(errorSummary ? { errorSummary } : {}),
     ...(description ? { description } : {}),
+    ...(rawParamState ? { parameterState: rawParamState } : {}),
+    ...(parameterCount !== undefined ? { parameterCount } : {}),
     hasCachedMesh,
     ...(hasCachedMesh && meshFileName ? { meshFileName } : {}),
     meshBytesDisk: hasCachedMesh ? meshBytesDisk : 0,
@@ -977,6 +997,12 @@ export class IterationStore {
     if (meta.description) {
       summary.description = meta.description;
     }
+    if (meta.parameterState) {
+      summary.parameterState = meta.parameterState;
+    }
+    if (meta.parameterCount !== undefined) {
+      summary.parameterCount = meta.parameterCount;
+    }
     return summary;
   }
 
@@ -1160,6 +1186,12 @@ export class IterationStore {
       });
     }
 
+    const resolvedParameters = Array.isArray(input.parameters)
+      ? input.parameters
+      : parseCustomizerParameters(input.sourceCode ?? '');
+    const { parameterState } = buildIterationParameterSnapshot(resolvedParameters, cleanOverrides);
+    const parameterCount = Object.keys(parameterState).length;
+
     const bundle: StoredIterationBundle = {
       schemaVersion: 1,
       id,
@@ -1168,7 +1200,8 @@ export class IterationStore {
       files: cleanFiles,
       overrides: cleanOverrides,
       backend,
-      ...(Array.isArray(input.parameters) ? { parameters: input.parameters } : {}),
+      parameters: resolvedParameters,
+      parameterState,
       logs: cleanLogs,
       ...(normalizedErrorSummary ? { errorSummary: normalizedErrorSummary } : {}),
       ...(resolvedDescription ? { description: resolvedDescription } : {}),
@@ -1213,6 +1246,8 @@ export class IterationStore {
       ...(safeBounds ? { bounds: safeBounds } : {}),
       ...(normalizedErrorSummary ? { errorSummary: normalizedErrorSummary } : {}),
       ...(resolvedDescription ? { description: resolvedDescription } : {}),
+      parameterState,
+      parameterCount,
       hasCachedMesh,
       ...(meshFileName ? { meshFileName } : {}),
       meshBytesDisk,
@@ -1454,6 +1489,12 @@ export class IterationStore {
         parameters: Array.isArray(parsed.parameters)
           ? (parsed.parameters as CustomizerParameter[])
           : undefined,
+        parameterState:
+          parsed.parameterState &&
+          typeof parsed.parameterState === 'object' &&
+          !Array.isArray(parsed.parameterState)
+            ? iterStoreSanitizeOverrides(parsed.parameterState)
+            : undefined,
         logs: iterStoreSanitizeLogs(parsed.logs),
         errorSummary:
           typeof parsed.errorSummary === 'string' ? parsed.errorSummary : meta.errorSummary,
@@ -1463,10 +1504,19 @@ export class IterationStore {
     }
 
     const parameters = bundle.parameters ?? parseCustomizerParameters(bundle.sourceCode);
+    const parameterState =
+      bundle.parameterState ??
+      buildIterationParameterSnapshot(parameters, bundle.overrides).parameterState;
+    const baseSummary = this.toSummary(itemsDir, meta);
+    const hydratedSummary: IterationSummary = {
+      ...baseSummary,
+      parameterState: baseSummary.parameterState ?? parameterState,
+      parameterCount: baseSummary.parameterCount ?? Object.keys(parameterState).length,
+    };
 
     if (meta.status === 'error') {
       return {
-        summary: this.toSummary(itemsDir, meta),
+        summary: hydratedSummary,
         entryFile: bundle.entryFile,
         sourceCode: bundle.sourceCode,
         files: bundle.files,
@@ -1474,6 +1524,7 @@ export class IterationStore {
         backend: bundle.backend,
         format: meta.format,
         parameters,
+        parameterState,
         logs: bundle.logs,
         dataText: undefined,
         needsRerender: false,
@@ -1490,7 +1541,7 @@ export class IterationStore {
         if (!st.isSymbolicLink() && st.isFile()) {
           const dataText = gunzipSync(readFileSync(meshPath)).toString('utf8');
           return {
-            summary: this.toSummary(itemsDir, meta),
+            summary: hydratedSummary,
             entryFile: bundle.entryFile,
             sourceCode: bundle.sourceCode,
             files: bundle.files,
@@ -1498,6 +1549,7 @@ export class IterationStore {
             backend: bundle.backend,
             format: meta.format,
             parameters,
+            parameterState,
             logs: bundle.logs,
             dataText,
             needsRerender: false,
@@ -1519,7 +1571,7 @@ export class IterationStore {
     }
 
     return {
-      summary: { ...this.toSummary(itemsDir, meta), hasCachedMesh: false },
+      summary: { ...hydratedSummary, hasCachedMesh: false },
       entryFile: bundle.entryFile,
       sourceCode: bundle.sourceCode,
       files: bundle.files,
@@ -1527,6 +1579,7 @@ export class IterationStore {
       backend: bundle.backend,
       format: meta.format,
       parameters,
+      parameterState,
       logs: bundle.logs,
       dataText: undefined,
       needsRerender: true,

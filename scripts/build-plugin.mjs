@@ -555,7 +555,10 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
 
       <aside id="customizer-drawer" class="side-drawer hidden">
         <div class="drawer-header">
-          <span>Customizer</span>
+          <span class="drawer-title-group">
+            <span>Params</span>
+            <span id="customizer-readonly-badge" class="customizer-readonly-badge hidden">Read-only</span>
+          </span>
           <div class="drawer-actions">
             <button id="btn-customizer-reset" class="btn-mini">Reset</button>
             <button id="btn-customizer-save" class="btn-mini primary hidden">Save to file</button>

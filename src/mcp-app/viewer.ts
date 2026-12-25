@@ -13,14 +13,17 @@ import {
   type ThreeWayDiffStats,
 } from '../shared/geometryDiff.ts';
 import {
+  buildIterationParameterSnapshot,
   canDiffIterationPair,
   clampVerticalCompareDragIndex,
   countDiffableIterations,
   DEFAULT_DIFF_LAYER_VISIBILITY,
+  diffIterationParameters,
   findDistinctComparePairForAnchor,
   findNextDiffableDescIndex,
   formatIterationCardDelta,
   formatIterationTriggerBadge,
+  formatParameterStateValue,
   formatRelativeTimestamp,
   isDiffableIteration,
   normalizeIterationDescription,
@@ -33,6 +36,7 @@ import { parseOffMesh, type ParsedMesh } from '../shared/offParser.ts';
 import {
   applyCustomizerValuesToSource,
   extractOpenScadViewName,
+  parseCustomizerParameters,
 } from '../shared/openscadParser.ts';
 import type {
   BoundingBox,
@@ -43,8 +47,11 @@ import type {
   DiffLayerVisibility,
   DiffViewStyle,
   ExportFormat,
+  IterationParameterEntry,
   IterationSummary,
   LogEntry,
+  ParameterDiffItem,
+  ParameterValue,
   SplitWipeRightMode,
   StandaloneTimelineEntry,
   TimelineMetadata,
@@ -150,8 +157,12 @@ interface RenderPayload {
   toLabel?: string;
   fromDescription?: string;
   toDescription?: string;
+  fromParameters?: CustomizerParameter[];
+  fromOverrides?: Record<string, ParameterValue>;
+  fromParameterState?: Record<string, ParameterValue>;
   parameters?: CustomizerParameter[];
-  overrides?: Record<string, number | boolean | string | number[]>;
+  overrides?: Record<string, ParameterValue>;
+  parameterState?: Record<string, ParameterValue>;
   bounds?: BoundingBox;
   triangleCount?: number;
   diffStats?: ThreeWayDiffStats | DiffStats;
@@ -305,7 +316,11 @@ const btnConsole = document.getElementById('btn-console') as HTMLButtonElement;
 const consoleBadge = document.getElementById('console-badge') as HTMLSpanElement;
 const btnHistory = document.getElementById('btn-history') as HTMLButtonElement | null;
 const historyCountBadge = document.getElementById('history-count-badge') as HTMLSpanElement | null;
+const workspaceEl = document.getElementById('workspace') as HTMLElement | null;
 const customizerDrawer = document.getElementById('customizer-drawer') as HTMLElement;
+const customizerReadonlyBadge = document.getElementById(
+  'customizer-readonly-badge'
+) as HTMLSpanElement | null;
 const customizerReadonlyBanner = document.getElementById(
   'customizer-readonly-banner'
 ) as HTMLDivElement | null;
@@ -485,7 +500,11 @@ let pinRaycastTimer: ReturnType<typeof setTimeout> | undefined;
 let pinLimitNotice: string | null = null;
 let pinLimitTimer: ReturnType<typeof setTimeout> | undefined;
 let pinsSaveTimer: ReturnType<typeof setTimeout> | undefined;
-let customizerOverrides: Record<string, number | boolean | string | number[]> = {};
+let customizerOverrides: Record<string, ParameterValue> = {};
+let liveCustomizerOverrides: Record<string, ParameterValue> = {};
+let customizerOpenedByUser = false;
+let customizerAutoOpenedForHistory = false;
+let customizerUserDismissedWhileHistorical = false;
 let customizerSchemaKey = '';
 let customizerDebounce: ReturnType<typeof setTimeout> | undefined;
 
@@ -2553,9 +2572,41 @@ function renderConsoleLogs(logs: LogEntry[], extraError?: string): void {
   consoleBadge.classList.toggle('hidden', issues === 0);
 }
 
+function syncDrawerWorkspaceLayout(): void {
+  const customizerOpen = !customizerDrawer.classList.contains('hidden');
+  workspaceEl?.classList.toggle('dual-drawers-open', customizerOpen && historyDrawerOpen);
+  renderer3d.resize();
+}
+
+function setCustomizerDrawerOpen(open: boolean, source: 'user' | 'history_auto'): void {
+  customizerDrawer.classList.toggle('hidden', !open);
+  btnCustomizer.classList.toggle('active', open);
+  if (source === 'user') {
+    customizerOpenedByUser = open;
+    customizerAutoOpenedForHistory = false;
+    if (isViewingHistoricalIteration()) {
+      customizerUserDismissedWhileHistorical = !open;
+    }
+  } else {
+    customizerAutoOpenedForHistory = open;
+  }
+  syncDrawerWorkspaceLayout();
+}
+
+interface CustomizerRenderDiffContext {
+  fromLabel: string;
+  toLabel: string;
+  fromParameters?: CustomizerParameter[];
+  fromOverrides?: Record<string, ParameterValue>;
+  fromParameterState?: Record<string, ParameterValue>;
+}
+
 function updateHistoricalCustomizerGuard(): void {
   const historical = isViewingHistoricalIteration();
   customizerDrawer.classList.toggle('customizer-readonly', historical);
+  if (customizerReadonlyBadge) {
+    customizerReadonlyBadge.classList.toggle('hidden', !historical);
+  }
   if (customizerReadonlyBanner) {
     customizerReadonlyBanner.classList.toggle('hidden', !historical);
     if (historical) {
@@ -2563,7 +2614,7 @@ function updateHistoricalCustomizerGuard(): void {
         ? `diff ${activeDiffRangeLabel}`
         : (getActiveIterationSummary()?.label ?? 'historical iteration');
       customizerReadonlyBanner.textContent =
-        `Viewing ${label} — Customizer is read-only. Switch to latest iteration to edit parameters.`;
+        `Viewing ${label} — Params are read-only. Switch to latest iteration to edit parameters.`;
     }
   }
   const controls = customizerBody.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>(
@@ -2572,7 +2623,7 @@ function updateHistoricalCustomizerGuard(): void {
   controls.forEach((ctrl) => {
     ctrl.disabled = historical;
     if (historical) {
-      ctrl.title = 'Customizer is read-only on historical iterations — switch to latest iteration to edit';
+      ctrl.title = 'Params are read-only on historical iterations — switch to latest iteration to edit';
     }
   });
   btnCustomizerReset.disabled = historical;
@@ -2584,32 +2635,143 @@ function updateHistoricalCustomizerGuard(): void {
     ? 'Switch to latest iteration to save parameters to file'
     : 'Save Customizer parameters to .scad file';
   btnCustomizerSave.classList.toggle('hidden', !canWriteFile || !currentFileUri);
+
+  // Automatically display read-only Params side-by-side next to History when navigating old versions
+  if (historical) {
+    if (
+      historyDrawerOpen &&
+      !customizerUserDismissedWhileHistorical &&
+      customizerDrawer.classList.contains('hidden')
+    ) {
+      setCustomizerDrawerOpen(true, 'history_auto');
+    }
+  } else {
+    customizerUserDismissedWhileHistorical = false;
+    if (customizerAutoOpenedForHistory && !customizerOpenedByUser) {
+      setCustomizerDrawerOpen(false, 'history_auto');
+    }
+  }
 }
 
-function renderCustomizerUI(parameters: CustomizerParameter[]): void {
+function buildBaselineParametersForDiff(
+  diffCtx: CustomizerRenderDiffContext
+): { params: CustomizerParameter[]; overrides: Record<string, ParameterValue> } {
+  if (diffCtx.fromParameters && diffCtx.fromParameters.length > 0) {
+    return {
+      params: diffCtx.fromParameters,
+      overrides: diffCtx.fromOverrides ?? {},
+    };
+  }
+  const state = diffCtx.fromParameterState ?? diffCtx.fromOverrides ?? {};
+  const synth: CustomizerParameter[] = Object.keys(state).map((name) => {
+    const val = state[name];
+    const type: CustomizerParameter['type'] =
+      typeof val === 'boolean'
+        ? 'boolean'
+        : typeof val === 'number'
+          ? 'number'
+          : Array.isArray(val)
+            ? 'vector'
+            : 'string';
+    return { name, section: 'Parameters', type, value: val, line: 0 };
+  });
+  return { params: synth, overrides: {} };
+}
+
+function renderCustomizerUI(
+  parameters: CustomizerParameter[],
+  activeOverrides: Record<string, ParameterValue> = customizerOverrides,
+  diffCtx?: CustomizerRenderDiffContext
+): void {
   customizerBody.innerHTML = '';
   btnCustomizerSave.classList.toggle('hidden', !canWriteFile || !currentFileUri);
 
-  if (parameters.length === 0) {
+  const snapshot = buildIterationParameterSnapshot(parameters, activeOverrides);
+  const diffItems: ParameterDiffItem[] | null = diffCtx
+    ? (() => {
+        const baseline = buildBaselineParametersForDiff(diffCtx);
+        return diffIterationParameters(
+          baseline.params,
+          baseline.overrides,
+          parameters,
+          activeOverrides
+        );
+      })()
+    : null;
+  const diffByName = new Map<string, ParameterDiffItem>();
+  if (diffItems) {
+    for (const item of diffItems) {
+      diffByName.set(item.name, item);
+    }
+  }
+
+  const removedItems = diffItems ? diffItems.filter((item) => item.status === 'removed') : [];
+
+  if (snapshot.parameterEntries.length === 0 && removedItems.length === 0) {
     const p = document.createElement('p');
     p.className = 'muted';
     p.textContent = 'No top-level Customizer parameters found in this .scad file.';
     customizerBody.appendChild(p);
     updateHistoricalCustomizerGuard();
+    updateExportStlButtonState();
     return;
   }
 
-  const bySection = new Map<string, CustomizerParameter[]>();
-  for (const param of parameters) {
-    const arr = bySection.get(param.section) ?? [];
-    arr.push(param);
-    bySection.set(param.section, arr);
+  if (diffItems && diffCtx) {
+    const addedCount = diffItems.filter((i) => i.status === 'added').length;
+    const changedCount = diffItems.filter((i) => i.status === 'changed').length;
+    const removedCount = removedItems.length;
+    if (addedCount > 0 || changedCount > 0 || removedCount > 0) {
+      const summaryEl = document.createElement('div');
+      summaryEl.className = 'param-diff-summary';
+      const lbl = document.createElement('span');
+      lbl.className = 'param-diff-summary-label';
+      lbl.textContent = `${diffCtx.fromLabel} → ${diffCtx.toLabel}:`;
+      summaryEl.appendChild(lbl);
+      if (addedCount > 0) {
+        const b = document.createElement('span');
+        b.className = 'param-diff-badge param-diff-badge-added';
+        b.textContent = `+${addedCount} added`;
+        summaryEl.appendChild(b);
+      }
+      if (changedCount > 0) {
+        const b = document.createElement('span');
+        b.className = 'param-diff-badge param-diff-badge-changed';
+        b.textContent = `${changedCount} changed`;
+        summaryEl.appendChild(b);
+      }
+      if (removedCount > 0) {
+        const b = document.createElement('span');
+        b.className = 'param-diff-badge param-diff-badge-removed';
+        b.textContent = `-${removedCount} removed`;
+        summaryEl.appendChild(b);
+      }
+      customizerBody.appendChild(summaryEl);
+    }
+  }
+
+  type RenderRow =
+    | { kind: 'active'; entry: IterationParameterEntry; diff?: ParameterDiffItem }
+    | { kind: 'removed'; diff: ParameterDiffItem };
+
+  const bySection = new Map<string, RenderRow[]>();
+  for (const entry of snapshot.parameterEntries) {
+    const arr = bySection.get(entry.section) ?? [];
+    arr.push({ kind: 'active', entry, diff: diffByName.get(entry.name) });
+    bySection.set(entry.section, arr);
+  }
+  for (const rem of removedItems) {
+    const secName = rem.section || 'Parameters';
+    const arr = bySection.get(secName) ?? [];
+    arr.push({ kind: 'removed', diff: rem });
+    bySection.set(secName, arr);
   }
 
   const scheduleRender = (): void => {
     if (isViewingHistoricalIteration()) {
       return;
     }
+    liveCustomizerOverrides = { ...customizerOverrides };
     if (customizerDebounce) clearTimeout(customizerDebounce);
     customizerDebounce = setTimeout(() => {
       customizerDebounce = undefined;
@@ -2617,6 +2779,15 @@ function renderCustomizerUI(parameters: CustomizerParameter[]): void {
       // Live Customizer slider drags intentionally omit recordTrigger so noisy drags are not recorded
       void requestServerRender(true);
     }, 250);
+  };
+
+  const appendDiffBadge = (parent: HTMLElement, status: ParameterDiffItem['status']): void => {
+    if (status === 'unchanged') return;
+    const badge = document.createElement('span');
+    badge.className = `param-diff-badge param-diff-badge-${status}`;
+    badge.textContent =
+      status === 'added' ? '+ Added' : status === 'removed' ? '− Removed' : 'Changed';
+    parent.appendChild(badge);
   };
 
   for (const [section, list] of bySection.entries()) {
@@ -2627,19 +2798,57 @@ function renderCustomizerUI(parameters: CustomizerParameter[]): void {
     title.textContent = section;
     secEl.appendChild(title);
 
-    for (const param of list) {
-      const val = Object.prototype.hasOwnProperty.call(customizerOverrides, param.name)
-        ? customizerOverrides[param.name]
-        : param.value;
+    for (const row of list) {
+      if (row.kind === 'removed') {
+        const beforeEntry = row.diff.before;
+        const field = document.createElement('div');
+        field.className = 'param-field param-field-removed';
+        field.dataset.paramName = row.diff.name;
+        field.dataset.paramStatus = 'removed';
+        const labelRow = document.createElement('div');
+        labelRow.className = 'param-label-row';
+        const labelLeft = document.createElement('span');
+        labelLeft.className = 'param-label-left';
+        const label = document.createElement('label');
+        label.className = 'param-name';
+        label.textContent = row.diff.name;
+        labelLeft.appendChild(label);
+        appendDiffBadge(labelLeft, 'removed');
+        labelRow.appendChild(labelLeft);
+        field.appendChild(labelRow);
+
+        const prevBox = document.createElement('div');
+        prevBox.className = 'param-removed-value';
+        prevBox.textContent = `${diffCtx?.fromLabel ?? 'Before'}: ${
+          beforeEntry ? formatParameterStateValue(beforeEntry.value) : '—'
+        }`;
+        field.appendChild(prevBox);
+        secEl.appendChild(field);
+        continue;
+      }
+
+      const param = row.entry;
+      const val = param.value;
+      const diffStatus = row.diff?.status ?? 'unchanged';
 
       const field = document.createElement('div');
       field.className = 'param-field';
+      field.dataset.paramName = param.name;
+      field.dataset.paramStatus = diffStatus;
+      if (diffStatus === 'added') field.classList.add('param-field-added');
+      else if (diffStatus === 'changed') field.classList.add('param-field-changed');
+
       const labelRow = document.createElement('div');
       labelRow.className = 'param-label-row';
+      const labelLeft = document.createElement('span');
+      labelLeft.className = 'param-label-left';
       const label = document.createElement('label');
+      label.className = 'param-name';
       label.textContent = param.name;
       if (param.description) label.title = param.description;
-      labelRow.appendChild(label);
+      labelLeft.appendChild(label);
+      appendDiffBadge(labelLeft, diffStatus);
+      labelRow.appendChild(labelLeft);
       field.appendChild(labelRow);
 
       if (param.type === 'boolean') {
@@ -2654,12 +2863,23 @@ function renderCustomizerUI(parameters: CustomizerParameter[]): void {
       } else if (param.type === 'enum' && param.options) {
         const select = document.createElement('select');
         select.className = 'param-input';
+        let matchedOption = false;
         for (const opt of param.options) {
           const optEl = document.createElement('option');
           optEl.value = String(opt.value);
           optEl.textContent = opt.label;
-          if (String(val) === String(opt.value)) optEl.selected = true;
+          if (String(val) === String(opt.value)) {
+            optEl.selected = true;
+            matchedOption = true;
+          }
           select.appendChild(optEl);
+        }
+        if (!matchedOption) {
+          const fallbackOpt = document.createElement('option');
+          fallbackOpt.value = String(val);
+          fallbackOpt.textContent = String(val);
+          fallbackOpt.selected = true;
+          select.appendChild(fallbackOpt);
         }
         select.addEventListener('change', () => {
           const matched = param.options?.find((o) => String(o.value) === select.value);
@@ -2742,6 +2962,13 @@ function renderCustomizerUI(parameters: CustomizerParameter[]): void {
         field.appendChild(input);
       }
 
+      if (diffStatus === 'changed' && row.diff?.before) {
+        const prevLine = document.createElement('div');
+        prevLine.className = 'param-diff-prev';
+        prevLine.textContent = `${diffCtx?.fromLabel ?? 'Before'}: ${formatParameterStateValue(row.diff.before.value)} → ${formatParameterStateValue(val)}`;
+        field.appendChild(prevLine);
+      }
+
       secEl.appendChild(field);
     }
 
@@ -2819,17 +3046,27 @@ function setHistoryDrawerOpen(open: boolean, userAction = false): void {
     historyDrawerUserToggled = true;
   }
   historyDrawerOpen = open;
-  if (open && !customizerDrawer.classList.contains('hidden')) {
-    customizerDrawer.classList.add('hidden');
-    btnCustomizer.classList.remove('active');
-  }
   historyDrawer.classList.toggle('hidden', !open);
   btnHistory?.classList.toggle('active', open);
-  renderer3d.resize();
   if (open) {
+    if (
+      isViewingHistoricalIteration() &&
+      !customizerUserDismissedWhileHistorical &&
+      customizerDrawer.classList.contains('hidden')
+    ) {
+      setCustomizerDrawerOpen(true, 'history_auto');
+    } else {
+      syncDrawerWorkspaceLayout();
+    }
     positionTimelineThumbsAndRange();
     if (typeof requestAnimationFrame === 'function') {
       requestAnimationFrame(() => positionTimelineThumbsAndRange());
+    }
+  } else {
+    if (customizerAutoOpenedForHistory && !customizerOpenedByUser) {
+      setCustomizerDrawerOpen(false, 'history_auto');
+    } else {
+      syncDrawerWorkspaceLayout();
     }
   }
 }
@@ -3636,6 +3873,10 @@ async function loadIterationById(iterId: string, preserveCamera: boolean): Promi
     if (!entry) return;
     activeIterationId = entry.id;
     activeDiffRangeLabel = null;
+    const entryParams =
+      entry.parameters ??
+      (typeof entry.sourceCode === 'string' ? parseCustomizerParameters(entry.sourceCode) : []);
+    const entryOverrides = entry.overrides ?? {};
     if (entry.status === 'error') {
       exitDiffMode(false);
       activeSingleDescription = entry.description ?? null;
@@ -3643,6 +3884,8 @@ async function loadIterationById(iterId: string, preserveCamera: boolean): Promi
       hudFile.textContent = `${currentDisplayName} (${entry.label} · Error)`;
       hudStats.textContent = `Error (${entry.label})`;
       updateHudChangeDescription();
+      customizerSchemaKey = '';
+      renderCustomizerUI(entryParams, entryOverrides, buildPreviousIterationDiffContext(entry.id));
       showEmptyState(`Failed Iteration (${entry.label})`, entry.errorSummary || 'OpenSCAD render failed.');
       rebuildPinMarkers();
       updateHistoricalCustomizerGuard();
@@ -3658,6 +3901,9 @@ async function loadIterationById(iterId: string, preserveCamera: boolean): Promi
           description: entry.description,
           sourceCode: entry.sourceCode,
           dataText: entry.dataText,
+          parameters: entryParams,
+          overrides: entryOverrides,
+          parameterState: entry.parameterState,
           logs: entry.logs ?? [],
           durationMs: 0,
           depsSha256: entry.depsSha256,
@@ -3720,8 +3966,25 @@ async function loadIterationDiff(
   previewInstantDragOverlay(fromId, toId);
 
   if (isStandaloneMode) {
+    const fromEntry = standaloneTimelineMap.get(fromId);
+    const toEntry = standaloneTimelineMap.get(toId);
+    const toParams =
+      toEntry?.parameters ??
+      (typeof toEntry?.sourceCode === 'string' ? parseCustomizerParameters(toEntry.sourceCode) : []);
+    const fromParams =
+      fromEntry?.parameters ??
+      (typeof fromEntry?.sourceCode === 'string' ? parseCustomizerParameters(fromEntry.sourceCode) : undefined);
+    customizerSchemaKey = '';
+    renderCustomizerUI(toParams, toEntry?.overrides ?? {}, {
+      fromLabel: fromIter.label,
+      toLabel: toIter.label,
+      fromParameters: fromParams,
+      fromOverrides: fromEntry?.overrides,
+      fromParameterState: fromEntry?.parameterState ?? fromIter.parameterState,
+    });
     renderTimelineBar(false);
     rebuildPinMarkers();
+    updateHistoricalCustomizerGuard();
     return;
   }
 
@@ -3800,6 +4063,9 @@ async function handleRestoreSelectedIteration(): Promise<void> {
       });
       if (gen !== renderGeneration) return;
       currentSourceCode = iterSc.sourceCode;
+      customizerOverrides = { ...(iterSc.overrides ?? {}) };
+      liveCustomizerOverrides = { ...customizerOverrides };
+      customizerSchemaKey = '';
       setSpinner(false);
       renderConsoleLogs([
         { severity: 'info', message: `Restored ${currentDisplayName} to ${iter.label}.` },
@@ -3837,6 +4103,8 @@ async function handleRestoreSelectedIteration(): Promise<void> {
           driftDetected?: boolean;
           currentDepsSha256?: string;
           sourceCode?: string;
+          overrides?: Record<string, ParameterValue>;
+          parameterState?: Record<string, ParameterValue>;
           message?: string;
         }
       | undefined;
@@ -3866,6 +4134,9 @@ async function handleRestoreSelectedIteration(): Promise<void> {
       if (typeof sc.sourceCode === 'string') {
         currentSourceCode = sc.sourceCode;
       }
+      customizerOverrides = { ...(sc.overrides ?? {}) };
+      liveCustomizerOverrides = { ...customizerOverrides };
+      customizerSchemaKey = '';
       renderConsoleLogs([
         { severity: 'info', message: sc.message || `Restored ${currentDisplayName} to ${iter.label}.` },
       ]);
@@ -4000,7 +4271,6 @@ async function hydrateHistoryForOpenedFile(
 
 function maybeAutoOpenHistoryDrawer(isDiffPayload: boolean): void {
   if (historyDrawerUserToggled || historyDrawerOpen) return;
-  if (!customizerDrawer.classList.contains('hidden')) return;
   if (timelineIterations.length >= 2 || (isDiffPayload && timelineIterations.length > 0)) {
     setHistoryDrawerOpen(true, false);
   }
@@ -4030,6 +4300,7 @@ function syncTimelineFromPayload(
     activeDiffRangeLabel = null;
     restoreDriftPendingIterId = null;
     historyLoadedViaFileOpen = false;
+    customizerUserDismissedWhileHistorical = false;
     clearAllPins(false);
   }
   if (nextModelKey) {
@@ -4160,6 +4431,33 @@ function syncPinsAfterRender(
   }
 }
 
+function buildPreviousIterationDiffContext(
+  iterId: string | null
+): CustomizerRenderDiffContext | undefined {
+  if (!iterId || timelineIterations.length < 2) return undefined;
+  const idx = timelineIterations.findIndex((it) => it.id === iterId);
+  if (idx <= 0) return undefined;
+  const curr = timelineIterations[idx];
+  for (let i = idx - 1; i >= 0; i--) {
+    const prev = timelineIterations[i];
+    const prevEntry = standaloneTimelineMap.get(prev.id);
+    const prevState = prev.parameterState ?? prevEntry?.parameterState;
+    const prevParams =
+      prevEntry?.parameters ??
+      (typeof prevEntry?.sourceCode === 'string' ? parseCustomizerParameters(prevEntry.sourceCode) : undefined);
+    if (prevState || (prevParams && prevParams.length > 0)) {
+      return {
+        fromLabel: prev.label,
+        toLabel: curr.label,
+        fromParameters: prevParams,
+        fromOverrides: prevEntry?.overrides,
+        fromParameterState: prevState,
+      };
+    }
+  }
+  return undefined;
+}
+
 function applyRenderResult(
   payload: RenderPayload,
   preserveCamera: boolean,
@@ -4197,6 +4495,7 @@ function applyRenderResult(
   if (typeof payload.sourceCode === 'string') {
     currentSourceCode = payload.sourceCode;
   }
+  const viewingHistorical = isViewingHistoricalIteration();
   if (isExternalToolResult) {
     currentFileUri = null;
     currentProjectId = payload.projectId ?? null;
@@ -4205,23 +4504,72 @@ function applyRenderResult(
       customizerDebounce = undefined;
     }
     customizerOverrides = { ...(payload.overrides ?? {}) };
+    liveCustomizerOverrides = { ...customizerOverrides };
     customizerSchemaKey = '';
-  } else if (payload.projectId !== undefined) {
-    currentProjectId = payload.projectId;
+  } else {
+    if (payload.projectId !== undefined) {
+      currentProjectId = payload.projectId;
+    }
+    if (!payload.isDiff && !viewingHistorical) {
+      const nextLive =
+        payload.overrides !== undefined ? { ...payload.overrides } : { ...liveCustomizerOverrides };
+      customizerOverrides = nextLive;
+      liveCustomizerOverrides = { ...nextLive };
+    }
   }
 
   btnDiff.classList.toggle('hidden', isStandaloneMode || !currentProjectId);
 
-  if (payload.parameters) {
+  const displayedOverrides: Record<string, ParameterValue> =
+    viewingHistorical || payload.isDiff ? { ...(payload.overrides ?? {}) } : customizerOverrides;
+  const resolvedParams: CustomizerParameter[] | undefined =
+    payload.parameters ??
+    (typeof payload.sourceCode === 'string' ? parseCustomizerParameters(payload.sourceCode) : undefined);
+
+  let customizerDiffCtx: CustomizerRenderDiffContext | undefined;
+  if (payload.isDiff) {
+    const fromIterSummary = payload.fromIterationId
+      ? timelineIterations.find((it) => it.id === payload.fromIterationId)
+      : undefined;
+    const fromEntry = payload.fromIterationId
+      ? standaloneTimelineMap.get(payload.fromIterationId)
+      : undefined;
+    const hasBaseline = Boolean(
+      (payload.fromParameters && payload.fromParameters.length > 0) ||
+        payload.fromParameterState ||
+        fromEntry?.parameters?.length ||
+        fromEntry?.parameterState ||
+        fromIterSummary?.parameterState
+    );
+    if (hasBaseline) {
+      customizerDiffCtx = {
+        fromLabel: payload.fromLabel || payload.headRef || fromIterSummary?.label || 'Before',
+        toLabel: payload.toLabel || getActiveIterationSummary()?.label || 'After',
+        fromParameters: payload.fromParameters ?? fromEntry?.parameters,
+        fromOverrides: payload.fromOverrides ?? fromEntry?.overrides,
+        fromParameterState:
+          payload.fromParameterState ?? fromEntry?.parameterState ?? fromIterSummary?.parameterState,
+      };
+    }
+  } else if (viewingHistorical) {
+    customizerDiffCtx = buildPreviousIterationDiffContext(activeIterationId);
+  }
+
+  if (resolvedParams !== undefined || customizerDiffCtx) {
+    const paramsForUi = resolvedParams ?? [];
     const key = JSON.stringify({
       name: currentDisplayName,
       proj: currentProjectId,
       iter: activeIterationId,
-      params: payload.parameters,
+      isDiff: Boolean(payload.isDiff),
+      fromIter: payload.fromIterationId ?? null,
+      params: paramsForUi,
+      overrides: displayedOverrides,
+      diffCtx: customizerDiffCtx ?? null,
     });
     if (key !== customizerSchemaKey) {
       customizerSchemaKey = key;
-      renderCustomizerUI(payload.parameters);
+      renderCustomizerUI(paramsForUi, displayedOverrides, customizerDiffCtx);
     }
   }
 
@@ -5268,6 +5616,8 @@ async function loadAntigravityFile(name: string, resourceUri: string): Promise<v
       customizerDebounce = undefined;
     }
     customizerOverrides = {};
+    liveCustomizerOverrides = {};
+    customizerUserDismissedWhileHistorical = false;
     customizerSchemaKey = '';
     // Match & hydrate persisted Design History immediately in parallel with WASM render
     void hydrateHistoryForOpenedFile(name, currentSourceCode, resourceUri);
@@ -6653,13 +7003,7 @@ exportSelect.addEventListener('change', () => {
 });
 
 btnCustomizer.addEventListener('click', () => {
-  const hidden = customizerDrawer.classList.toggle('hidden');
-  btnCustomizer.classList.toggle('active', !hidden);
-  if (!hidden && historyDrawerOpen) {
-    setHistoryDrawerOpen(false, true);
-  } else {
-    renderer3d.resize();
-  }
+  setCustomizerDrawerOpen(customizerDrawer.classList.contains('hidden'), 'user');
 });
 btnCustomizerReset.addEventListener('click', () => {
   if (isViewingHistoricalIteration()) return;
@@ -6668,6 +7012,7 @@ btnCustomizerReset.addEventListener('click', () => {
     customizerDebounce = undefined;
   }
   customizerOverrides = {};
+  liveCustomizerOverrides = {};
   customizerSchemaKey = '';
   void requestServerRender(true);
 });
@@ -6693,6 +7038,7 @@ btnCustomizerSave.addEventListener('click', async () => {
     });
     currentSourceCode = updated;
     customizerOverrides = {};
+    liveCustomizerOverrides = {};
     customizerSchemaKey = '';
     await requestServerRender(true, 'customizer_save', customizerDesc);
   } catch (err) {

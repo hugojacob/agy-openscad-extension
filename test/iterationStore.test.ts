@@ -1295,3 +1295,121 @@ test('IterationStore persists explicit (<= 200 char) and auto-generated fallback
     rmSync(rootDir, { recursive: true, force: true });
   }
 });
+
+test('IterationStore persists complete per-iteration parameterState (added/removed/changed variables & overrides) and backfills legacy bundles', () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'openscad-iter-params-'));
+  try {
+    const store1 = new IterationStore({ rootDir });
+
+    const v1Source = [
+      '/* [Layout] */',
+      'view = "assembly"; // [assembly, base, lid]',
+      '/* [Dimensions] */',
+      'width = 40; // [20:100]',
+      'old_hole_d = 6;',
+      'cube([width, 20, 10]);',
+    ].join('\n');
+
+    const v2Source = [
+      '/* [Layout] */',
+      'view = "assembly"; // [assembly, base, lid]',
+      '/* [Dimensions] */',
+      'width = 55; // [20:100]',
+      'chamfer = 2.5;',
+      'enable_ribs = true;',
+      'cube([width, 20, 10]);',
+    ].join('\n');
+
+    const v1 = store1.recordIteration({
+      displayName: 'enclosure.scad',
+      trigger: 'llm',
+      status: 'ok',
+      mode: '3d',
+      format: 'off',
+      backend: 'manifold',
+      depsSha256: 'a'.repeat(64),
+      entryFile: 'enclosure.scad',
+      sourceCode: v1Source,
+      files: [{ path: 'enclosure.scad', content: v1Source, encoding: 'utf8' }],
+      overrides: { view: 'base' },
+      dataText: SAMPLE_OFF,
+      timestamp: 1000,
+    });
+
+    assert.equal(v1.iteration.parameterCount, 3);
+    assert.deepEqual(v1.iteration.parameterState, {
+      view: 'base',
+      width: 40,
+      old_hole_d: 6,
+    });
+
+    const v2 = store1.recordIteration({
+      displayName: 'enclosure.scad',
+      trigger: 'llm',
+      status: 'ok',
+      mode: '3d',
+      format: 'off',
+      backend: 'manifold',
+      depsSha256: 'b'.repeat(64),
+      entryFile: 'enclosure.scad',
+      sourceCode: v2Source,
+      files: [{ path: 'enclosure.scad', content: v2Source, encoding: 'utf8' }],
+      overrides: { view: 'lid', width: 64 },
+      dataText: SAMPLE_OFF,
+      timestamp: 2000,
+    });
+
+    assert.equal(v2.iteration.parameterCount, 4);
+    assert.deepEqual(v2.iteration.parameterState, {
+      view: 'lid',
+      width: 64,
+      chamfer: 2.5,
+      enable_ribs: true,
+    });
+
+    // Reload from disk in a fresh IterationStore instance
+    const store2 = new IterationStore({ rootDir });
+    const listed = store2.listIterations(v1.modelKey);
+    assert.equal(listed.length, 2);
+    assert.deepEqual(listed[0].parameterState, { view: 'base', width: 40, old_hole_d: 6 });
+    assert.deepEqual(listed[1].parameterState, {
+      view: 'lid',
+      width: 64,
+      chamfer: 2.5,
+      enable_ribs: true,
+    });
+
+    const loadedV1 = store2.getIteration(v1.modelKey, v1.iteration.id);
+    const loadedV2 = store2.getIteration(v1.modelKey, v2.iteration.id);
+    assert.ok(loadedV1 && loadedV2);
+    assert.deepEqual(loadedV1.overrides, { view: 'base' });
+    assert.deepEqual(loadedV1.parameterState, { view: 'base', width: 40, old_hole_d: 6 });
+    assert.equal(loadedV1.parameters.length, 3);
+    assert.deepEqual(loadedV2.overrides, { view: 'lid', width: 64 });
+    assert.deepEqual(loadedV2.parameterState, {
+      view: 'lid',
+      width: 64,
+      chamfer: 2.5,
+      enable_ribs: true,
+    });
+    assert.equal(loadedV2.parameters.length, 4);
+
+    // Simulate legacy v1.8.0 manifest/bundle without parameterState -> getIteration backfills from parameters + overrides
+    const manifestPath = join(rootDir, v1.modelKey, 'manifest.json');
+    const rawManifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+      iterations: Array<Record<string, unknown>>;
+    };
+    delete rawManifest.iterations[0].parameterState;
+    delete rawManifest.iterations[0].parameterCount;
+    writeFileSync(manifestPath, JSON.stringify(rawManifest), 'utf8');
+
+    const store3 = new IterationStore({ rootDir });
+    const backfilledV1 = store3.getIteration(v1.modelKey, v1.iteration.id);
+    assert.ok(backfilledV1);
+    assert.deepEqual(backfilledV1.parameterState, { view: 'base', width: 40, old_hole_d: 6 });
+    assert.equal(backfilledV1.summary.parameterCount, 3);
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+

@@ -29,6 +29,7 @@ import {
 } from '../shared/geometryDiff.ts';
 import {
   STANDALONE_MAX_ITERATIONS,
+  buildIterationParameterSnapshot,
   generateFallbackIterationDescription,
   isDiffableIteration,
   normalizeIterationDescription,
@@ -48,6 +49,7 @@ import type {
   DiffComputationMode,
   IterationSummary,
   LogEntry,
+  ParameterValue,
   RenderBackend,
   StandaloneTimelineEntry,
   ThreeWayDiffPayload,
@@ -624,6 +626,8 @@ function serverResolveGitHeadSummary(
 
   const headDescription =
     normalizeIterationDescription(gitRes.commitSubject) ?? `Git ${gitRes.ref === 'HEAD' ? 'HEAD' : gitRes.ref} baseline`;
+  const headParameters = parseCustomizerParameters(gitRes.content);
+  const { parameterState: headParamState } = buildIterationParameterSnapshot(headParameters, {});
 
   return {
     summary: {
@@ -637,6 +641,8 @@ function serverResolveGitHeadSummary(
       depsSha256: headDepsSha256,
       displayName,
       description: headDescription,
+      parameterState: headParamState,
+      parameterCount: Object.keys(headParamState).length,
       hasCachedMesh: false,
     },
     sourceCode: gitRes.content,
@@ -710,10 +716,19 @@ function serverBuildStandaloneTimeline(params: {
         : undefined;
 
     if (summary.id === 'git_head') {
+      const headParams =
+        inlineSource !== undefined ? parseCustomizerParameters(inlineSource) : undefined;
+      const headState = headParams
+        ? buildIterationParameterSnapshot(headParams, {}).parameterState
+        : summary.parameterState;
       return {
         entry: {
           ...summary,
           ...(inlineSource !== undefined ? { sourceCode: inlineSource } : {}),
+          ...(headParams ? { parameters: headParams, overrides: {} } : {}),
+          ...(headState
+            ? { parameterState: headState, parameterCount: Object.keys(headState).length }
+            : {}),
           hasCachedMesh: Boolean(inlineMesh),
         },
         candidateMesh: inlineMesh,
@@ -728,6 +743,10 @@ function serverBuildStandaloneTimeline(params: {
           entry: {
             ...loaded.summary,
             sourceCode: loaded.sourceCode,
+            parameters: loaded.parameters,
+            overrides: loaded.overrides,
+            parameterState: loaded.parameterState,
+            parameterCount: Object.keys(loaded.parameterState).length,
             logs: loaded.logs,
             hasCachedMesh: false,
           },
@@ -1202,6 +1221,7 @@ async function evaluateScad(params: {
           ...(errorTimeline ? { timeline: errorTimeline } : {}),
           parameters,
           overrides,
+          parameterState: buildIterationParameterSnapshot(parameters, overrides).parameterState,
           logs: result.logs,
           durationMs,
           depsSha256: result.depsSha256,
@@ -1318,6 +1338,7 @@ async function evaluateScad(params: {
       ...(activeDescription ? { description: activeDescription } : {}),
       parameters,
       overrides,
+      parameterState: buildIterationParameterSnapshot(parameters, overrides).parameterState,
       bounds,
       triangleCount,
       logs: serverWithRuntimeLogs(result.logs),
@@ -2332,6 +2353,16 @@ async function evaluateScadDiff(params: {
       summary = `Visual 2D SVG Diff (${diffComp.computationMode}) for ${displayName} vs ${headRef} (${durationMs} ms).`;
     }
 
+    const headParameters = parseCustomizerParameters(headSource);
+    const { parameterState: fromParameterState } = buildIterationParameterSnapshot(
+      headParameters,
+      overrides
+    );
+    const { parameterState: toParameterState } = buildIterationParameterSnapshot(
+      parameters,
+      overrides
+    );
+
     const payload: ThreeWayDiffPayload = {
       ok: true,
       isDiff: true,
@@ -2346,8 +2377,12 @@ async function evaluateScadDiff(params: {
       ...(readOnlyTimeline ? { modelKey: modelIdentity.modelKey } : {}),
       sourceCode: currentSource,
       projectId,
+      fromParameters: headParameters,
+      fromOverrides: overrides,
+      fromParameterState,
       parameters,
       overrides,
+      parameterState: toParameterState,
       ...(diffComp.diffStats ? { bounds: diffComp.diffStats.combinedBounds } : {}),
       ...(diffComp.diffStats ? { triangleCount: diffComp.diffStats.currentTriangles } : {}),
       ...(diffComp.diffStats ? { diffStats: diffComp.diffStats } : {}),
@@ -2463,6 +2498,7 @@ interface ResolvedDiffOperand {
   sourceCode: string;
   parameters: CustomizerParameter[];
   overrides: Record<string, CustomizerOverrideValue>;
+  parameterState: Record<string, ParameterValue>;
   bounds?: BoundingBox;
   triangleCount?: number;
   logs: LogEntry[];
@@ -2522,6 +2558,7 @@ async function serverLoadIterationOperand(params: {
     });
 
     const parameters = parseCustomizerParameters(gitRes.content);
+    const { parameterState: headParameterState } = buildIterationParameterSnapshot(parameters, {});
     const label = gitRes.ref === 'HEAD' ? 'HEAD' : gitRes.ref;
     const headDescription = gitRes.commitSubject ?? `Git ${label} baseline`;
 
@@ -2547,6 +2584,7 @@ async function serverLoadIterationOperand(params: {
         sourceCode: gitRes.content,
         parameters,
         overrides: {},
+        parameterState: headParameterState,
         logs: rendered.result.logs,
         errorSummary: errText,
         depsSha256: rendered.result.depsSha256,
@@ -2578,6 +2616,7 @@ async function serverLoadIterationOperand(params: {
       sourceCode: gitRes.content,
       parameters,
       overrides: {},
+      parameterState: headParameterState,
       bounds,
       triangleCount,
       logs: rendered.result.logs,
@@ -2611,6 +2650,7 @@ async function serverLoadIterationOperand(params: {
       sourceCode: loaded.sourceCode,
       parameters: loaded.parameters,
       overrides: loaded.overrides,
+      parameterState: loaded.parameterState,
       logs: loaded.logs,
       errorSummary: loaded.summary.errorSummary,
       depsSha256: loaded.summary.depsSha256,
@@ -2634,6 +2674,7 @@ async function serverLoadIterationOperand(params: {
       sourceCode: loaded.sourceCode,
       parameters: loaded.parameters,
       overrides: loaded.overrides,
+      parameterState: loaded.parameterState,
       bounds: loaded.summary.bounds,
       triangleCount: loaded.summary.triangleCount,
       logs: loaded.logs,
@@ -2682,6 +2723,7 @@ async function serverLoadIterationOperand(params: {
       sourceCode: loaded.sourceCode,
       parameters: loaded.parameters,
       overrides: loaded.overrides,
+      parameterState: loaded.parameterState,
       logs: rendered.result.logs,
       errorSummary: errText,
       depsSha256: loaded.summary.depsSha256,
@@ -2721,6 +2763,7 @@ async function serverLoadIterationOperand(params: {
     sourceCode: loaded.sourceCode,
     parameters: loaded.parameters,
     overrides: loaded.overrides,
+    parameterState: loaded.parameterState,
     bounds,
     triangleCount,
     logs: rendered.result.logs,
@@ -4360,6 +4403,7 @@ async function handleRenderScadAction(
               sourceCode: loaded.sourceCode,
               parameters: loaded.parameters,
               overrides: loaded.overrides,
+              parameterState: loaded.parameterState,
               logs: loaded.logs,
               errorSummary: loaded.errorSummary,
               depsSha256: loaded.depsSha256,
@@ -4409,6 +4453,7 @@ async function handleRenderScadAction(
             sourceCode: loaded.sourceCode,
             parameters: loaded.parameters,
             overrides: loaded.overrides,
+            parameterState: loaded.parameterState,
             ...(loaded.bounds ? { bounds: loaded.bounds } : {}),
             ...(loaded.triangleCount !== undefined ? { triangleCount: loaded.triangleCount } : {}),
             logs: loaded.logs,
@@ -4627,8 +4672,12 @@ async function handleRenderScadAction(
         toLabel: toOp.label,
         ...(fromOp.description ? { fromDescription: fromOp.description } : {}),
         ...(toOp.description ? { toDescription: toOp.description } : {}),
+        fromParameters: fromOp.parameters,
+        fromOverrides: fromOp.overrides,
+        fromParameterState: fromOp.parameterState,
         parameters: toOp.parameters,
         overrides: toOp.overrides,
+        parameterState: toOp.parameterState,
         ...(diffComp.diffStats ? { bounds: diffComp.diffStats.combinedBounds } : {}),
         ...(diffComp.diffStats ? { triangleCount: diffComp.diffStats.currentTriangles } : {}),
         ...(diffComp.diffStats ? { diffStats: diffComp.diffStats } : {}),
@@ -4723,6 +4772,8 @@ async function handleRenderScadAction(
       let targetSource = '';
       let targetLabel = iterationId;
       let targetDepsSha256 = '';
+      let targetOverrides: Record<string, ParameterValue> = {};
+      let targetParameterState: Record<string, ParameterValue> = {};
 
       if (iterationId === 'git_head') {
         if (!absEntry) {
@@ -4738,6 +4789,10 @@ async function handleRenderScadAction(
           entryFile: basename(absEntry),
           files: [{ path: basename(absEntry), content: targetSource, encoding: 'utf8' }],
         });
+        targetParameterState = buildIterationParameterSnapshot(
+          parseCustomizerParameters(targetSource),
+          {}
+        ).parameterState;
       } else {
         const loaded = store.getIteration(modelKey, iterationId);
         if (!loaded) {
@@ -4746,6 +4801,8 @@ async function handleRenderScadAction(
         targetSource = loaded.sourceCode;
         targetLabel = loaded.summary.label;
         targetDepsSha256 = loaded.summary.depsSha256;
+        targetOverrides = { ...loaded.overrides };
+        targetParameterState = { ...loaded.parameterState };
       }
 
       if (!absEntry) {
@@ -4763,6 +4820,8 @@ async function handleRenderScadAction(
               driftDetected: false,
               currentDepsSha256: targetDepsSha256,
               sourceCode: targetSource,
+              overrides: targetOverrides,
+              parameterState: targetParameterState,
               iterationId,
               label: targetLabel,
               message,
@@ -4817,6 +4876,8 @@ async function handleRenderScadAction(
               driftDetected: true,
               currentDepsSha256: currentDiskDepsSha256,
               sourceCode: targetSource,
+              overrides: targetOverrides,
+              parameterState: targetParameterState,
               iterationId,
               label: targetLabel,
               message,
@@ -4831,7 +4892,7 @@ async function handleRenderScadAction(
       const restoredDepsSha256 = computeDepsSha256({
         entryFile: restoredBundle.entryFile,
         files: restoredBundle.files,
-        overrides: {},
+        overrides: targetOverrides,
       });
       const message = `Restored ${basename(absEntry)} to ${targetLabel}.`;
 
@@ -4847,6 +4908,8 @@ async function handleRenderScadAction(
             driftDetected: false,
             currentDepsSha256: restoredDepsSha256,
             sourceCode: targetSource,
+            overrides: targetOverrides,
+            parameterState: targetParameterState,
             iterationId,
             label: targetLabel,
             message,

@@ -5,16 +5,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  areParameterValuesEqual,
+  buildIterationParameterSnapshot,
   canDiffIterationPair,
   clampVerticalCompareDragIndex,
   computeCompactUnifiedDiff,
   countDiffableIterations,
   DEFAULT_DIFF_LAYER_VISIBILITY,
+  diffIterationParameters,
   findDistinctComparePairForAnchor,
   findNextDiffableDescIndex,
   findPreviousDiffableIteration,
   formatIterationCardDelta,
   formatIterationTriggerBadge,
+  formatParameterStateValue,
   formatRelativeTimestamp,
   generateFallbackIterationDescription,
   isDiffableIteration,
@@ -26,6 +30,7 @@ import {
   STANDALONE_MAX_ITERATIONS,
   toDisplayDescendingIterations,
 } from '../src/shared/iterationHistory.ts';
+import { parseCustomizerParameters } from '../src/shared/openscadParser.ts';
 import type { IterationSummary } from '../src/shared/protocol.ts';
 
 function makeIter(
@@ -1117,3 +1122,92 @@ test('generateFallbackIterationDescription derives concise <= 200 char summaries
   });
   assert.ok(manyDesc.length <= 200, `Expected <= 200 chars, got ${manyDesc.length}`);
 });
+
+test('buildIterationParameterSnapshot and diffIterationParameters track full configurable model state with added, removed, and changed variables', () => {
+  const v1Src = [
+    '/* [Layout] */',
+    'view = "assembly"; // [assembly, base, lid]',
+    '/* [Dimensions] */',
+    'width = 40; // [20:100]',
+    'old_hole_d = 6;',
+    'offset = [0, 0, 0];',
+    'show_logo = true;',
+  ].join('\n');
+
+  const v2Src = [
+    '/* [Layout] */',
+    'view = "assembly"; // [assembly, base, lid]',
+    '/* [Dimensions] */',
+    'width = 56; // [20:100]',
+    'offset = [2, 0, 0];',
+    'show_logo = true;',
+    'chamfer = 2.5;',
+    'label_text = "REV-B";',
+  ].join('\n');
+
+  const v1Params = parseCustomizerParameters(v1Src);
+  const v2Params = parseCustomizerParameters(v2Src);
+
+  const snap1 = buildIterationParameterSnapshot(v1Params, { view: 'base', custom_extra: 99 });
+  assert.deepEqual(snap1.parameterState, {
+    view: 'base',
+    width: 40,
+    old_hole_d: 6,
+    offset: [0, 0, 0],
+    show_logo: true,
+    custom_extra: 99,
+  });
+  const viewEntry = snap1.parameterEntries.find((e) => e.name === 'view');
+  assert.equal(viewEntry?.overridden, true);
+  assert.equal(viewEntry?.defaultValue, 'assembly');
+  assert.equal(viewEntry?.value, 'base');
+
+  // Vector values are deep-cloned so external mutation does not corrupt snapshot
+  (snap1.parameterState.offset as number[])[0] = 999;
+  assert.deepEqual(
+    snap1.parameterEntries.find((e) => e.name === 'offset')?.value,
+    [0, 0, 0]
+  );
+
+  const diff = diffIterationParameters(
+    v1Params,
+    { view: 'base' },
+    v2Params,
+    { view: 'lid' }
+  );
+  const byName = new Map(diff.map((d) => [d.name, d]));
+
+  assert.equal(byName.get('view')?.status, 'changed');
+  assert.equal(byName.get('view')?.before?.value, 'base');
+  assert.equal(byName.get('view')?.after?.value, 'lid');
+
+  assert.equal(byName.get('width')?.status, 'changed');
+  assert.equal(byName.get('width')?.before?.value, 40);
+  assert.equal(byName.get('width')?.after?.value, 56);
+
+  assert.equal(byName.get('offset')?.status, 'changed');
+  assert.deepEqual(byName.get('offset')?.before?.value, [0, 0, 0]);
+  assert.deepEqual(byName.get('offset')?.after?.value, [2, 0, 0]);
+
+  assert.equal(byName.get('show_logo')?.status, 'unchanged');
+
+  assert.equal(byName.get('old_hole_d')?.status, 'removed');
+  assert.equal(byName.get('old_hole_d')?.before?.value, 6);
+  assert.equal(byName.get('old_hole_d')?.after, undefined);
+
+  assert.equal(byName.get('chamfer')?.status, 'added');
+  assert.equal(byName.get('chamfer')?.before, undefined);
+  assert.equal(byName.get('chamfer')?.after?.value, 2.5);
+
+  assert.equal(byName.get('label_text')?.status, 'added');
+  assert.equal(byName.get('label_text')?.after?.value, 'REV-B');
+
+  assert.equal(areParameterValuesEqual([1, 2, 3], [1, 2, 3]), true);
+  assert.equal(areParameterValuesEqual([1, 2, 3], [1, 2, 4]), false);
+  assert.equal(areParameterValuesEqual('lid', 'base'), false);
+  assert.equal(formatParameterStateValue('lid'), 'lid');
+  assert.equal(formatParameterStateValue([1, 2.5, 3]), '[1, 2.5, 3]');
+  assert.equal(formatParameterStateValue(true), 'true');
+  assert.equal(formatParameterStateValue(42), '42');
+});
+
