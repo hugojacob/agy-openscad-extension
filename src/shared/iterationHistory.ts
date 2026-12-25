@@ -1294,7 +1294,7 @@ export function buildIterationParameterSnapshot(
   const seen = new Set<string>();
   const safeOverrides = overrides ?? {};
 
-  if (Array.isArray(parameters)) {
+  if (parameters && parameters.length > 0) {
     for (const p of parameters) {
       if (!p || typeof p.name !== 'string' || !p.name) continue;
       if (seen.has(p.name)) continue;

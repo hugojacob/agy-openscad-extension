@@ -2673,7 +2673,7 @@ function buildBaselineParametersForDiff(
           : Array.isArray(val)
             ? 'vector'
             : 'string';
-    return { name, section: 'Parameters', type, value: val, line: 0 };
+    return { name, section: 'Parameters', description: '', type, value: val, line: 0 };
   });
   return { params: synth, overrides: {} };
 }
