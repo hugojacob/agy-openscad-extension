@@ -3,12 +3,12 @@
   "name": "openscad-preview",
   "displayName": "OpenSCAD 3D Preview",
   "version": "1.8.0",
-  "description": "Interactive 3D/2D OpenSCAD file viewer, visual Git 3D diff overlay, Customizer, measurement tool, and Manifold WASM renderer for Antigravity.",
+  "description": "Interactive 3D/2D OpenSCAD file viewer, visual Git 3D diff overlay, Customizer, measurement tool, and direct STL/3MF/SVG/DXF WASM exporter for Antigravity.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Preview the current .scad model in the side panel",
-    "Show a visual 3D diff of my .scad changes against Git HEAD",
-    "Create a parametric enclosure in OpenSCAD and preview it in 3D"
+    "Export the current .scad model to STL or 3MF using OpenSCAD WASM",
+    "Show a visual 3D diff of my .scad changes against Git HEAD"
   ],
   "author": {
     "name": "Hugo Drumond Jacob",

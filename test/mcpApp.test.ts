@@ -1404,17 +1404,17 @@ function openMcpSession(serverPath: string, extraEnv: NodeJS.ProcessEnv = {}) {
   return { call, callTool, close };
 }
 
-test('mcp-server exposes strictly 4 tools with all 10 consolidated render_scad actions and parameter schemas', async () => {
+test('mcp-server exposes strictly 5 tools with all 10 consolidated render_scad actions and parameter schemas', async () => {
   const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
   const session = openMcpSession(serverPath);
   try {
     await session.call('initialize', { protocolVersion: '2025-03-26' });
     const listResp = await session.call('tools/list', {});
     const tools = (listResp.result as { tools: Array<Record<string, unknown>> }).tools;
-    assert.equal(tools.length, 4, 'Strictly 4 tools must be exposed (zero new visibility:app tools)');
+    assert.equal(tools.length, 5, 'Strictly 5 tools must be exposed (zero new visibility:app tools)');
     assert.deepEqual(
       tools.map((t) => t.name),
-      ['preview_openscad', 'diff_openscad', 'view_scad_file', 'render_scad']
+      ['preview_openscad', 'diff_openscad', 'export_openscad', 'view_scad_file', 'render_scad']
     );
 
     const renderTool = tools.find((t) => t.name === 'render_scad')!;
@@ -2315,3 +2315,247 @@ test('mcp-server revision changeDescription: schema maxLength=200, clamping, aut
     rmSync(tmpRepo, { recursive: true, force: true });
   }
 });
+
+test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/OBJ/OFF/CSG/SVG/DXF), enforces containment & non-overwrite, and SKILL/rules mandate WASM-first export', async (t) => {
+  // 1. Verify SKILL.md and rules/openscad-authoring.md both mandate WASM-first export unless user explicitly requests local OpenSCAD
+  const skillText = readFileSync(
+    join(PLUGIN_DIR, 'skills', 'openscad-preview', 'SKILL.md'),
+    'utf8'
+  );
+  const ruleText = readFileSync(join(PLUGIN_DIR, 'rules', 'openscad-authoring.md'), 'utf8');
+  assert.match(skillText, /export_openscad/);
+  assert.match(skillText, /WebAssembly|WASM/i);
+  assert.match(skillText, /local.*openscad|local installation of OpenSCAD/i);
+  assert.match(ruleText, /export_openscad/);
+  assert.match(ruleText, /WebAssembly|WASM/i);
+  assert.match(ruleText, /local.*openscad|local installation of OpenSCAD/i);
+
+  const serverPath = join(PLUGIN_DIR, 'scripts', 'mcp-server.mjs');
+  const wasmBinary = join(PLUGIN_DIR, 'wasm', 'openscad.wasm');
+  if (!existsSync(serverPath) || !existsSync(wasmBinary)) {
+    t.skip('Skipping live export_openscad test because antigravity-plugin/wasm/ is not populated');
+    return;
+  }
+
+  const tmpWork = mkdtempSync(join(tmpdir(), 'openscad-export-work-'));
+  const tmpPluginData = mkdtempSync(join(tmpdir(), 'openscad-export-data-'));
+  const tmpOutside = mkdtempSync(join(tmpdir(), 'openscad-export-outside-'));
+  try {
+    const modelPath = join(tmpWork, 'bracket.scad');
+    writeFileSync(
+      modelPath,
+      [
+        'view = "print_plate"; // [print_plate:Print Plate, assembled:Assembled]',
+        'height = (view == "print_plate") ? 6 : 14;',
+        'color("steelblue") cube([20, 12, height]);',
+      ].join('\n'),
+      'utf8'
+    );
+    const model2dPath = join(tmpWork, 'plate2d.scad');
+    writeFileSync(model2dPath, 'difference() { square([30, 15]); translate([5, 5]) circle(r=3); }', 'utf8');
+
+    const session = openMcpSession(serverPath, { PLUGIN_DATA: tmpPluginData });
+    try {
+      await session.call('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: { extensions: { 'io.modelcontextprotocol/ui': {} } },
+      });
+
+      // 2. Verify tools/list exposes export_openscad with WASM-first description
+      const listResp = await session.call('tools/list', {});
+      const listRes = listResp.result as {
+        tools: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }>;
+      };
+      const exportTool = listRes.tools.find((tool) => tool.name === 'export_openscad');
+      assert.ok(exportTool, 'tools/list must expose export_openscad');
+      assert.match(exportTool.description ?? '', /WebAssembly/i);
+      assert.match(exportTool.description ?? '', /explicitly asks to use a local OpenSCAD/i);
+
+      const textOf = (r: { content: Array<{ type: string; text: string }> }): string =>
+        r.content[0]?.text ?? '';
+
+      // 3. Default binary STL export next to bracket.scad (with Customizer override)
+      const stlRes = await session.callTool('export_openscad', {
+        filePath: modelPath,
+        format: 'stl',
+        overrides: { view: 'print_plate' },
+      });
+      assert.equal(stlRes.isError, false, `STL export failed: ${textOf(stlRes)}`);
+      assert.equal(stlRes.structuredContent.engine, 'wasm');
+      assert.equal(stlRes.structuredContent.format, 'stl');
+      assert.equal(stlRes.structuredContent.exportFormat, 'binstl');
+      const defaultStlPath = stlRes.structuredContent.outputPath as string;
+      assert.equal(defaultStlPath, join(realpathSync(tmpWork), 'bracket.stl'));
+      assert.ok(existsSync(defaultStlPath));
+      assert.ok((stlRes.structuredContent.byteSize as number) > 84);
+      const stlBounds = stlRes.structuredContent.bounds as { size: [number, number, number] };
+      assert.deepEqual(stlBounds.size, [20, 12, 6]);
+      assert.match(textOf(stlRes), /OpenSCAD WASM \(manifold\)/);
+
+      // 4. Non-overwrite default refuses clobbering existing bracket.stl; overwrite: true succeeds
+      const clobberRes = await session.callTool('export_openscad', {
+        filePath: modelPath,
+        format: 'stl',
+      });
+      assert.equal(clobberRes.isError, true);
+      assert.match(textOf(clobberRes), /Refusing to overwrite existing file/);
+
+      const overwriteRes = await session.callTool('export_openscad', {
+        filePath: modelPath,
+        format: 'stl',
+        overwrite: true,
+        overrides: { view: 'assembled' },
+      });
+      assert.equal(overwriteRes.isError, false, `Overwrite STL failed: ${textOf(overwriteRes)}`);
+      const assembledBounds = overwriteRes.structuredContent.bounds as { size: [number, number, number] };
+      assert.deepEqual(assembledBounds.size, [20, 12, 14]);
+
+      // 5. Nested workspace exports: ASCII STL, 3MF (with -O exportOptions), OBJ, OFF, CSG
+      const asciiRes = await session.callTool('export_openscad', {
+        filePath: modelPath,
+        format: 'asciistl',
+        outputPath: 'exports/v1/bracket_ascii.stl',
+      });
+      assert.equal(asciiRes.isError, false, `ASCII STL failed: ${textOf(asciiRes)}`);
+      const asciiText = readFileSync(asciiRes.structuredContent.outputPath as string, 'utf8');
+      assert.ok(asciiText.startsWith('solid '), 'ASCII STL must begin with "solid "');
+
+      const threeMfRes = await session.callTool('export_openscad', {
+        filePath: modelPath,
+        format: '3mf',
+        outputPath: 'exports/v1/bracket.3mf',
+        exportOptions: {
+          unit: 'millimeter',
+          colorMode: 'model',
+          decimalPrecision: 6,
+          addMetaData: true,
+          title: 'Bracket V1',
+          designer: 'Hugo',
+        },
+      });
+      assert.equal(threeMfRes.isError, false, `3MF failed: ${textOf(threeMfRes)}`);
+      const threeMfBytes = readFileSync(threeMfRes.structuredContent.outputPath as string);
+      assert.equal(threeMfBytes[0], 0x50, '3MF must be a ZIP archive (PK header)');
+      assert.equal(threeMfBytes[1], 0x4b);
+
+      const objRes = await session.callTool('export_openscad', {
+        filePath: modelPath,
+        format: 'obj',
+        outputPath: 'exports/v1/bracket.obj',
+      });
+      assert.equal(objRes.isError, false);
+      assert.ok((objRes.structuredContent.byteSize as number) > 20);
+
+      const offRes = await session.callTool('export_openscad', {
+        filePath: modelPath,
+        format: 'off',
+        outputPath: 'exports/v1/bracket.off',
+      });
+      assert.equal(offRes.isError, false);
+      assert.ok(readFileSync(offRes.structuredContent.outputPath as string, 'utf8').includes('OFF'));
+
+      const csgRes = await session.callTool('export_openscad', {
+        filePath: modelPath,
+        format: 'csg',
+        outputPath: 'exports/v1/bracket.csg',
+      });
+      assert.equal(csgRes.isError, false);
+      assert.ok(readFileSync(csgRes.structuredContent.outputPath as string, 'utf8').includes('cube('));
+
+      // 6. 2D exports: SVG (with -O exportOptions) and DXF
+      const svgRes = await session.callTool('export_openscad', {
+        filePath: model2dPath,
+        format: 'svg',
+        outputPath: 'exports/plate2d.svg',
+        exportOptions: { fill: true, fillColor: '#2563eb', stroke: true, strokeWidth: 0.5 },
+      });
+      assert.equal(svgRes.isError, false, `SVG failed: ${textOf(svgRes)}`);
+      assert.ok(readFileSync(svgRes.structuredContent.outputPath as string, 'utf8').includes('<svg'));
+
+      const dxfRes = await session.callTool('export_openscad', {
+        filePath: model2dPath,
+        format: 'dxf',
+        outputPath: 'exports/plate2d.dxf',
+      });
+      assert.equal(dxfRes.isError, false, `DXF failed: ${textOf(dxfRes)}`);
+      assert.ok(readFileSync(dxfRes.structuredContent.outputPath as string, 'utf8').includes('SECTION'));
+
+      // 7. Inline code exports strictly into ${PLUGIN_DATA}/exports (never process.cwd())
+      const inlineRes = await session.callTool('export_openscad', {
+        code: 'sphere(r=5, $fn=24);',
+        displayName: 'inline_ball.scad',
+        format: 'stl',
+      });
+      assert.equal(inlineRes.isError, false, `Inline STL failed: ${textOf(inlineRes)}`);
+      const inlinePath = inlineRes.structuredContent.outputPath as string;
+      assert.ok(
+        inlinePath.startsWith(join(realpathSync(tmpPluginData), 'exports')),
+        `Inline export must stay under PLUGIN_DATA/exports, got ${inlinePath}`
+      );
+
+      // 8. Security guards: traversal, mismatched extension, symlink target, symlink ancestor, inline outside write
+      const traversalRes = await session.callTool('export_openscad', {
+        filePath: modelPath,
+        format: 'stl',
+        outputPath: join(tmpOutside, 'escape.stl'),
+      });
+      assert.equal(traversalRes.isError, true);
+      assert.match(textOf(traversalRes), /outside the authorized workspace/i);
+
+      const badExtRes = await session.callTool('export_openscad', {
+        filePath: modelPath,
+        format: 'stl',
+        outputPath: 'wrong.txt',
+      });
+      assert.equal(badExtRes.isError, true);
+      assert.match(textOf(badExtRes), /does not match requested format/i);
+
+      const symlinkTarget = join(tmpWork, 'sym_target.stl');
+      symlinkSync(join(tmpOutside, 'real.stl'), symlinkTarget);
+      const symTargetRes = await session.callTool('export_openscad', {
+        filePath: modelPath,
+        format: 'stl',
+        outputPath: symlinkTarget,
+        overwrite: true,
+      });
+      assert.equal(symTargetRes.isError, true);
+      assert.match(textOf(symTargetRes), /symlink/i);
+
+      const symlinkDir = join(tmpWork, 'sym_dir');
+      symlinkSync(tmpOutside, symlinkDir);
+      const symDirRes = await session.callTool('export_openscad', {
+        filePath: modelPath,
+        format: 'stl',
+        outputPath: join(symlinkDir, 'nested.stl'),
+      });
+      assert.equal(symDirRes.isError, true);
+      assert.match(textOf(symDirRes), /symlink|outside/i);
+
+      const inlineOutsideRes = await session.callTool('export_openscad', {
+        code: 'cube(5);',
+        format: 'stl',
+        outputPath: join(tmpWork, 'sneak.stl'),
+      });
+      assert.equal(inlineOutsideRes.isError, true);
+      assert.match(textOf(inlineOutsideRes), /outside the plugin exports directory/i);
+
+      // 9. Syntax error refuses to write any file
+      const failPath = join(tmpWork, 'broken.stl');
+      const errRes = await session.callTool('export_openscad', {
+        code: 'cube(10',
+        format: 'stl',
+        outputPath: join(tmpPluginData, 'exports', 'broken.stl'),
+      });
+      assert.equal(errRes.isError, true);
+      assert.equal(existsSync(failPath), false);
+      assert.equal(existsSync(join(tmpPluginData, 'exports', 'broken.stl')), false);
+    } finally {
+      await session.close();
+    }
+  } finally {
+    rmSync(tmpWork, { recursive: true, force: true });
+    rmSync(tmpPluginData, { recursive: true, force: true });
+    rmSync(tmpOutside, { recursive: true, force: true });
+  }
+});
+
