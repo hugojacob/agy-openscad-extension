@@ -2421,7 +2421,7 @@ function getSupersedeKey(prefix = 'render'): string {
   return `${prefix}:${identity}`;
 }
 
-let isViewerBusy = false;
+let isExportingStl = false;
 
 function updateExportStlButtonState(): void {
   if (!btnExportStl) return;
@@ -2431,18 +2431,34 @@ function updateExportStlButtonState(): void {
   btnExportStl.classList.toggle('hidden', shouldHide);
   if (shouldHide) {
     btnExportStl.disabled = true;
+    btnExportStl.classList.remove('exporting');
+    btnExportStl.removeAttribute('aria-busy');
     return;
   }
   const is2d = currentMode === '2d';
-  btnExportStl.disabled = isViewerBusy || is2d;
+  btnExportStl.disabled = isExportingStl || is2d;
+  btnExportStl.classList.toggle('exporting', isExportingStl);
+  btnExportStl.setAttribute('aria-busy', String(isExportingStl));
+
   const stem =
     (currentDisplayName || 'model.scad')
       .replace(/\.scad$/i, '')
       .replace(/[^A-Za-z0-9._-]+/g, '_')
       .replace(/^\.+/, '') || 'model';
-  btnExportStl.title = is2d
-    ? 'STL export is only available for 3D models'
-    : `Export ${stem}.stl to workspace (OpenSCAD WASM)`;
+
+  if (isExportingStl) {
+    btnExportStl.textContent = '';
+    const spin = document.createElement('span');
+    spin.className = 'btn-inline-spinner';
+    spin.setAttribute('aria-hidden', 'true');
+    btnExportStl.append(spin, document.createTextNode('Exporting…'));
+    btnExportStl.title = `Exporting ${stem}.stl in background via OpenSCAD WASM…`;
+  } else {
+    btnExportStl.textContent = '\u21E9 Export STL';
+    btnExportStl.title = is2d
+      ? 'STL export is only available for 3D models'
+      : `Export ${stem}.stl to workspace (OpenSCAD WASM)`;
+  }
 }
 
 function setSpinner(
@@ -2450,7 +2466,6 @@ function setSpinner(
   text = 'Rendering with OpenSCAD WASM...',
   cancellable = false
 ): void {
-  isViewerBusy = visible;
   spinnerText.textContent = text;
   spinner.classList.toggle('hidden', !visible);
   btnRender.disabled = visible;
@@ -4707,7 +4722,7 @@ async function requestServerRender(
 }
 
 async function exportStlToWorkspace(): Promise<void> {
-  if (isStandaloneMode || currentMode === '2d') return;
+  if (isStandaloneMode || currentMode === '2d' || isExportingStl) return;
   if (!currentProjectId && !currentFileUri && !currentSourceCode.trim()) return;
 
   const baseName =
@@ -4719,7 +4734,10 @@ async function exportStlToWorkspace(): Promise<void> {
     !currentProjectId && currentFileUri && canSendMessage && !isGlobalHostView
   );
 
-  setSpinner(true, `Exporting ${baseName}.stl with OpenSCAD WASM...`);
+  // Run completely non-blocking in background WASM worker: never cover the 3D viewport with #spinner
+  isExportingStl = true;
+  updateExportStlButtonState();
+  showActionToast(`Exporting ${baseName}.stl…`);
   try {
     const args: Record<string, unknown> = {
       action: 'export',
@@ -4746,7 +4764,6 @@ async function exportStlToWorkspace(): Promise<void> {
       name: 'render_scad',
       arguments: args,
     });
-    setSpinner(false);
 
     const sc = (res.structuredContent ?? {}) as {
       ok?: boolean;
@@ -4803,10 +4820,12 @@ async function exportStlToWorkspace(): Promise<void> {
       sizeText ? `Saved ${savedFileName} (${sizeText})` : `Saved ${savedFileName}`
     );
   } catch (err) {
-    setSpinner(false);
     const errMsg = err instanceof Error ? err.message : String(err);
     renderConsoleLogs([], `STL export failed: ${errMsg}`);
     showActionToast('STL export failed — see Console');
+  } finally {
+    isExportingStl = false;
+    updateExportStlButtonState();
   }
 }
 

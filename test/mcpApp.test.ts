@@ -2554,6 +2554,17 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
       // 10. Viewer Export STL button (#btn-export-stl) + render_scad({ action: 'export' })
       const viewerHtml = readFileSync(join(PLUGIN_DIR, 'scripts', 'viewer.html'), 'utf8');
       assert.ok(viewerHtml.includes('id="btn-export-stl"'), 'viewer.html must include #btn-export-stl');
+      assert.ok(
+        viewerHtml.includes('btn-inline-spinner'),
+        'viewer.html must style non-blocking inline export spinner'
+      );
+      const exportFnMatch = viewerHtml.match(/async function exportStlToWorkspace[\s\S]*?async function triggerExport/);
+      assert.ok(exportFnMatch, 'exportStlToWorkspace must be bundled in viewer.html');
+      assert.equal(
+        exportFnMatch[0].includes('setSpinner('),
+        false,
+        'exportStlToWorkspace must NOT block the viewport UI with the modal #spinner overlay'
+      );
 
       // Preview bracket.scad first to obtain authorized projectId + persisted modelKey
       const previewRes = await session.callTool('preview_openscad', { filePath: modelPath });
