@@ -2558,8 +2558,11 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
         viewerHtml.includes('btn-inline-spinner'),
         'viewer.html must style non-blocking inline export spinner'
       );
-      const exportFnMatch = viewerHtml.match(/async function exportStlToWorkspace[\s\S]*?async function triggerExport/);
-      assert.ok(exportFnMatch, 'exportStlToWorkspace must be bundled in viewer.html');
+      const viewerSrc = readFileSync(join(ROOT, 'src', 'mcp-app', 'viewer.ts'), 'utf8');
+      const exportFnMatch = viewerSrc.match(
+        /async function exportStlToWorkspace[\s\S]*?async function triggerExport/
+      );
+      assert.ok(exportFnMatch, 'exportStlToWorkspace must exist in src/mcp-app/viewer.ts');
       assert.equal(
         exportFnMatch[0].includes('setSpinner('),
         false,
