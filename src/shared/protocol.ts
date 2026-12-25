@@ -129,6 +129,7 @@ export type SplitWipeRightMode = 'csg' | 'after';
 
 export type RenderScadAction =
   | 'render'
+  | 'export'
   | 'cancel'
   | 'save_snapshot'
   | 'list_iterations'

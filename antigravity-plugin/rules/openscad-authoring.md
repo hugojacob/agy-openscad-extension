@@ -1,7 +1,7 @@
 ---
 trigger: glob
 globs: "*.scad, **/*.scad"
-description: "OpenSCAD 2026.11 WASM (Manifold) authoring guardrails and preview verification workflow."
+description: "OpenSCAD 2026.11 WASM (Manifold) authoring guardrails, preview verification, and WASM-first export workflow."
 ---
 
 <!--
@@ -12,7 +12,7 @@ description: "OpenSCAD 2026.11 WASM (Manifold) authoring guardrails and preview 
 
 # OpenSCAD 2026.11 WASM (Manifold) Authoring Rules
 
-Apply these guardrails whenever creating or editing `.scad` files:
+Apply these guardrails whenever creating, editing, or exporting `.scad` files:
 
 1. **Mandatory View Modes (`print_plate`, `assembled`, `exploded`)**:
    - Always expose a top-level `/* [View] */` Customizer selector so every model has a ready-to-slice **`print_plate`** view, and any multi-part or mechanical design also provides **`assembled`** and **`exploded`** views (plus individual part options when helpful):
@@ -42,4 +42,9 @@ Apply these guardrails whenever creating or editing `.scad` files:
 12. **Visual Verification Workflow**:
     - After editing a `.scad` file, call `preview_openscad` with `filePath` and a concise `changeDescription` (200 chars max) to verify bounding-box dimensions (`X × Y × Z` mm), triangle count, and compiler warnings/errors.
     - When modifying a Git-tracked `.scad` file, call `diff_openscad` to visually verify added (green), removed (ghost red), and unchanged geometry against `HEAD`.
+13. **WASM-First Model Export (`export_openscad` + `export-wasm.ts` fallback)**:
+    - Whenever the user asks to export a `.scad` model (to `stl` / `binstl`, `asciistl`, `3mf`, `obj`, `off`, `svg`, `dxf`, or `csg`), immediately call the `export_openscad` MCP tool to export via the plugin's bundled OpenSCAD WebAssembly engine right away (default filenames include the Design History version and active `view` name when present: `<stem>_v<N>[_<view>].<ext>`, e.g. `file.scad` → `file_v1_print_plate.stl`, automatically appending `_YYYYMMDD_hhmmss` if the destination file already exists unless `overwrite: true` is passed).
+    - If exporting inside the Antigravity MCP sandbox is disallowed or blocked, run the plugin's bundled standalone TypeScript script `skills/openscad-preview/scripts/export-wasm.ts` directly with `node` (`node "<plugin_root>/skills/openscad-preview/scripts/export-wasm.ts" "<input.scad>" --format stl`), which executes the exact same bundled OpenSCAD WASM binary with zero extra dependencies.
+    - **Never** check for, search for, install, or invoke a local `openscad` CLI binary unless the user **explicitly asks** to use a local installation of OpenSCAD.
+
 

@@ -646,3 +646,83 @@ export function parseOpenScadLogLine(rawLine: string): LogEntry | null {
     line: lineNum,
   };
 }
+
+const OPENSCAD_VIEW_PARAM_NAMES = ['view', 'view_mode'] as const;
+
+/**
+ * Sanitizes an arbitrary token (such as a view name or version label) for safe
+ * inclusion in an exported filename.
+ */
+export function sanitizeExportFilenameToken(raw?: string): string {
+  return (raw ?? '')
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+/**
+ * Extracts the active OpenSCAD view name (e.g. `view = "print_plate"` or
+ * `-D view="assembled"`) from explicit overrides or top-level `.scad` source.
+ * Checks `view` first, then `view_mode`. Returns `undefined` when no view name
+ * is declared or overridden.
+ */
+export function extractOpenScadViewName(
+  source?: string,
+  overrides?: Record<string, unknown>
+): string | undefined {
+  if (overrides && typeof overrides === 'object') {
+    for (const key of OPENSCAD_VIEW_PARAM_NAMES) {
+      const val = overrides[key];
+      if (typeof val === 'string') {
+        const cleaned = sanitizeExportFilenameToken(val);
+        if (cleaned) {
+          return cleaned;
+        }
+      }
+    }
+  }
+
+  if (!source || !source.trim()) {
+    return undefined;
+  }
+
+  const params = parseCustomizerParameters(source);
+  for (const key of OPENSCAD_VIEW_PARAM_NAMES) {
+    const match = params.find(
+      (p) => p.name.toLowerCase() === key && typeof p.value === 'string'
+    );
+    if (match && typeof match.value === 'string') {
+      const cleaned = sanitizeExportFilenameToken(match.value);
+      if (cleaned) {
+        return cleaned;
+      }
+    }
+  }
+
+  // Fallback for top-level `view = "...";` declared after a module/function or /* [Hidden] */
+  const stripped = stripCommentsPreservingStrings(source, false);
+  const lines = stripped.split(/\r?\n/);
+  const state = { inBlockComment: false, braceDepth: 0 };
+  const found = new Map<string, string>();
+  for (const rawLine of lines) {
+    if (state.braceDepth === 0) {
+      const m = rawLine.match(/^\s*(view|view_mode)\s*=\s*"([^"\r\n]+)"\s*;/);
+      if (m && m[1] && m[2] && !found.has(m[1])) {
+        const cleaned = sanitizeExportFilenameToken(m[2]);
+        if (cleaned) {
+          found.set(m[1], cleaned);
+        }
+      }
+    }
+    scanLineStructure(rawLine, state);
+  }
+  for (const key of OPENSCAD_VIEW_PARAM_NAMES) {
+    const val = found.get(key);
+    if (val) {
+      return val;
+    }
+  }
+
+  return undefined;
+}
+
