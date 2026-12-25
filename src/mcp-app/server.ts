@@ -3927,7 +3927,7 @@ async function handleRenderScadAction(
             typeof args.ref === 'string' && args.ref.trim() ? args.ref.trim() : 'HEAD';
           const gitRes = readFileAtGitRefNode(absEntry, gitRef);
           if (!gitRes.ok) {
-            throw new Error(gitRes.error);
+            throw new Error(gitRes.reason);
           }
           let entryFile = basename(absEntry) || 'main.scad';
           let headFiles: WorkspaceFilePayload[];
