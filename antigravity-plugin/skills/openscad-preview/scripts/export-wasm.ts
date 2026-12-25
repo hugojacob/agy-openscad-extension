@@ -160,7 +160,7 @@ function printUsage(): void {
       '(no local OpenSCAD installation required).',
       '',
       'Options:',
-      '  -o, --output <path>       Destination file path (default: <inputStem>_<version>.<ext>)',
+      '  -o, --output <path>       Destination file path (default: <inputStem>_<version>[_<view>].<ext>)',
       '  --version <label>         Version suffix for default filename (e.g. v1, v2, 3; default: v1)',
       '  -f, --format <fmt>        stl (default), binstl, asciistl, 3mf, obj, off, svg, dxf, csg',
       '  --backend <name>          manifold (default) or cgal',
@@ -532,6 +532,63 @@ function writeAtomic(targetPath: string, bytes: Uint8Array, overwrite: boolean):
   }
 }
 
+function sanitizeFilenameToken(raw?: string): string {
+  return (raw ?? '')
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+function extractCliViewName(source: string | undefined, defines: string[]): string | undefined {
+  const keys = ['view', 'view_mode'];
+  const defined = new Map<string, string>();
+  for (const def of defines) {
+    const eq = def.indexOf('=');
+    if (eq <= 0) continue;
+    const key = def.slice(0, eq).trim();
+    if (!keys.includes(key)) continue;
+    let val = def.slice(eq + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+      (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+    ) {
+      val = val.slice(1, -1);
+    }
+    const cleaned = sanitizeFilenameToken(val);
+    if (cleaned) defined.set(key, cleaned);
+  }
+  for (const key of keys) {
+    const val = defined.get(key);
+    if (val) return val;
+  }
+
+  if (!source) return undefined;
+  // Strip block and line comments while keeping string literals intact
+  const stripped = source
+    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '))
+    .replace(/\/\/[^\r\n]*/g, '');
+  let braceDepth = 0;
+  const found = new Map<string, string>();
+  for (const line of stripped.split(/\r?\n/)) {
+    if (braceDepth === 0) {
+      const m = line.match(/^\s*(view|view_mode)\s*=\s*"([^"\r\n]+)"\s*;/);
+      if (m && m[1] && m[2] && !found.has(m[1])) {
+        const cleaned = sanitizeFilenameToken(m[2]);
+        if (cleaned) found.set(m[1], cleaned);
+      }
+    }
+    for (let i = 0; i < line.length; i++) {
+      if (line[i] === '{') braceDepth++;
+      else if (line[i] === '}' && braceDepth > 0) braceDepth--;
+    }
+  }
+  for (const key of keys) {
+    const val = found.get(key);
+    if (val) return val;
+  }
+  return undefined;
+}
+
 function formatByteSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
@@ -558,9 +615,15 @@ async function main(): Promise<void> {
   const versionSuffix = stem.toLowerCase().endsWith(`_${versionLabel.toLowerCase()}`)
     ? ''
     : `_${versionLabel}`;
+  const entryFileObj = bundle.files.find((f) => f.relPath === bundle.entryRel);
+  const entrySource =
+    entryFileObj && typeof entryFileObj.content === 'string' ? entryFileObj.content : undefined;
+  const viewName = extractCliViewName(entrySource, opts.defines);
+  const viewSuffix =
+    viewName && !stem.toLowerCase().endsWith(`_${viewName.toLowerCase()}`) ? `_${viewName}` : '';
   const requestedTargetPath = opts.outputPath
     ? resolve(opts.outputPath)
-    : join(dirname(bundle.realEntry), `${stem}${versionSuffix}${meta.ext}`);
+    : join(dirname(bundle.realEntry), `${stem}${versionSuffix}${viewSuffix}${meta.ext}`);
   const outExt = extname(requestedTargetPath).toLowerCase();
   if (outExt !== meta.ext) {
     throw new Error(
@@ -711,6 +774,7 @@ async function main(): Promise<void> {
         format,
         exportFormat: meta.flag,
         versionLabel,
+        ...(viewName ? { viewName } : {}),
         outputPath: finalTargetPath,
         byteSize: outBytes.byteLength,
         durationMs,

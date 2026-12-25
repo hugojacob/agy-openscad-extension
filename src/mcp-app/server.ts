@@ -37,8 +37,10 @@ import {
 import { parseOffMesh, type ParsedMesh } from '../shared/offParser.ts';
 import {
   extractDependencies,
+  extractOpenScadViewName,
   formatOpenScadValue,
   parseCustomizerParameters,
+  sanitizeExportFilenameToken,
 } from '../shared/openscadParser.ts';
 import type {
   BoundingBox,
@@ -3003,6 +3005,7 @@ function serverResolveSafeExportPath(params: {
   requestedPath?: string;
   realEntryFile?: string;
   versionLabel?: string;
+  viewName?: string;
   overwrite: boolean;
 }): { targetPath: string; matchedRealRoot: string } {
   const realInlineRoot = serverResolveExportInlineRoot();
@@ -3045,7 +3048,15 @@ function serverResolveSafeExportPath(params: {
     const versionSuffix = safeStem.toLowerCase().endsWith(`_${safeVersion.toLowerCase()}`)
       ? ''
       : `_${safeVersion}`;
-    candidateRaw = join(defaultBaseDir, `${safeStem}${versionSuffix}${params.formatMeta.ext}`);
+    const safeView = sanitizeExportFilenameToken(params.viewName);
+    const viewSuffix =
+      safeView && !safeStem.toLowerCase().endsWith(`_${safeView.toLowerCase()}`)
+        ? `_${safeView}`
+        : '';
+    candidateRaw = join(
+      defaultBaseDir,
+      `${safeStem}${versionSuffix}${viewSuffix}${params.formatMeta.ext}`
+    );
   }
 
   const missingSegments: string[] = [];
@@ -3309,6 +3320,14 @@ async function evaluateScadExport(params: {
       displayName,
       explicitVersion: params.versionLabel,
     });
+    const entryPayload = files.find((f) => f.path === entryFile);
+    const entrySource =
+      entryPayload && typeof entryPayload.content === 'string'
+        ? entryPayload.content
+        : typeof params.code === 'string'
+          ? params.code
+          : undefined;
+    const viewName = extractOpenScadViewName(entrySource, params.overrides);
 
     const { targetPath, matchedRealRoot } = serverResolveSafeExportPath({
       displayName,
@@ -3316,6 +3335,7 @@ async function evaluateScadExport(params: {
       requestedPath: params.outputPath,
       realEntryFile,
       versionLabel,
+      viewName,
       overwrite: Boolean(params.overwrite),
     });
 
@@ -3359,6 +3379,7 @@ async function evaluateScadExport(params: {
           exportFormat: meta.flag,
           displayName,
           versionLabel,
+          ...(viewName ? { viewName } : {}),
           durationMs,
           error: errSummary,
           logs,
@@ -3380,6 +3401,7 @@ async function evaluateScadExport(params: {
           exportFormat: meta.flag,
           displayName,
           versionLabel,
+          ...(viewName ? { viewName } : {}),
           durationMs,
           error: msg,
           logs,
@@ -3429,6 +3451,7 @@ async function evaluateScadExport(params: {
         exportFormat: meta.flag,
         displayName,
         versionLabel,
+        ...(viewName ? { viewName } : {}),
         outputPath: finalTargetPath,
         byteSize: outBytes.byteLength,
         durationMs,
@@ -3644,7 +3667,7 @@ const TOOLS = [
         outputPath: {
           type: 'string',
           description:
-            'Optional destination file path with an extension matching format. Relative paths resolve next to filePath (within the workspace/Git root) or inside the plugin exports directory for inline code. Defaults to <modelStem>_<version>.<ext> (for example, file_v1.stl or file_v2.stl).',
+            'Optional destination file path with an extension matching format. Relative paths resolve next to filePath (within the workspace/Git root) or inside the plugin exports directory for inline code. Defaults to <modelStem>_<version>[_<view>].<ext> (for example, file_v1.stl or file_v1_print_plate.stl when a view parameter is present).',
         },
         versionLabel: {
           type: 'string',

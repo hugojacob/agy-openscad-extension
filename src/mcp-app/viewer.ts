@@ -30,7 +30,10 @@ import {
   type TimelineSelection,
 } from '../shared/iterationHistory.ts';
 import { parseOffMesh, type ParsedMesh } from '../shared/offParser.ts';
-import { applyCustomizerValuesToSource } from '../shared/openscadParser.ts';
+import {
+  applyCustomizerValuesToSource,
+  extractOpenScadViewName,
+} from '../shared/openscadParser.ts';
 import type {
   BoundingBox,
   CameraPreset,
@@ -2456,8 +2459,16 @@ function getDefaultExportStlFilename(): string {
     getActiveExportVersionLabel()
       .replace(/[^A-Za-z0-9._-]+/g, '_')
       .replace(/^_+|_+$/g, '') || 'v1';
-  const suffix = stem.toLowerCase().endsWith(`_${ver.toLowerCase()}`) ? '' : `_${ver}`;
-  return `${stem}${suffix}.stl`;
+  const versionSuffix = stem.toLowerCase().endsWith(`_${ver.toLowerCase()}`) ? '' : `_${ver}`;
+  const viewName = extractOpenScadViewName(
+    currentSourceCode,
+    getActiveExportIterationId() ? undefined : customizerOverrides
+  );
+  const viewSuffix =
+    viewName && !stem.toLowerCase().endsWith(`_${viewName.toLowerCase()}`)
+      ? `_${viewName}`
+      : '';
+  return `${stem}${versionSuffix}${viewSuffix}.stl`;
 }
 
 function updateExportStlButtonState(): void {
@@ -2653,6 +2664,7 @@ function renderCustomizerUI(parameters: CustomizerParameter[]): void {
         select.addEventListener('change', () => {
           const matched = param.options?.find((o) => String(o.value) === select.value);
           customizerOverrides[param.name] = matched ? matched.value : select.value;
+          updateExportStlButtonState();
           scheduleRender();
         });
         field.appendChild(select);
@@ -2724,6 +2736,7 @@ function renderCustomizerUI(parameters: CustomizerParameter[]): void {
         input.value = String(val);
         input.addEventListener('change', () => {
           customizerOverrides[param.name] = input.value;
+          updateExportStlButtonState();
           scheduleRender();
         });
         field.appendChild(input);
@@ -2736,6 +2749,7 @@ function renderCustomizerUI(parameters: CustomizerParameter[]): void {
   }
 
   updateHistoricalCustomizerGuard();
+  updateExportStlButtonState();
 }
 
 function cacheViewerMesh(modelKey: string | null, iterId: string | undefined, mode: '3d' | '2d', dataText: string): void {

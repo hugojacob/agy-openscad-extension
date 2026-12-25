@@ -7,6 +7,7 @@ import test from 'node:test';
 import {
   applyCustomizerValuesToSource,
   extractDependencies,
+  extractOpenScadViewName,
   formatOpenScadValue,
   normalizeVirtualPath,
   parseCustomizerParameters,
@@ -167,3 +168,34 @@ test('parseOpenScadLogLine extracts severity, normalized file path, and 1-based 
   assert.equal(echo?.severity, 'echo');
   assert.equal(echo?.line, undefined);
 });
+
+test('extractOpenScadViewName extracts active view from overrides, Customizer params, or top-level source while ignoring comments and locals', () => {
+  const src = `
+    /* [View] */
+    // view = "commented_out";
+    view = "print_plate"; // [print_plate:Print Plate, assembled:Assembled]
+    module helper() {
+      view = "local_ignored";
+    }
+  `;
+  assert.equal(extractOpenScadViewName(src), 'print_plate');
+  assert.equal(extractOpenScadViewName(src, { view: 'assembled' }), 'assembled');
+  assert.equal(extractOpenScadViewName(src, { view: 'lid / top!' }), 'lid_top');
+
+  // Fallback to view_mode when view is absent
+  assert.equal(extractOpenScadViewName('view_mode = "exploded";\ncube(10);'), 'exploded');
+
+  // Top-level view declared after module/Hidden is still detected, but module-local is ignored
+  assert.equal(
+    extractOpenScadViewName('module a() { view = "inner"; }\nview = "outer_view";\ncube(1);'),
+    'outer_view'
+  );
+  assert.equal(
+    extractOpenScadViewName('module a() { view = "inner"; }\ncube(1);'),
+    undefined
+  );
+
+  // Model without any view variable returns undefined
+  assert.equal(extractOpenScadViewName('cube([10, 20, 30]);'), undefined);
+});
+

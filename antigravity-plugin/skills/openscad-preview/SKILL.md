@@ -21,11 +21,13 @@ description: >-
      `asciistl`, `3mf`, `obj`, `off`, `svg`, `dxf`, or `csg`), immediately call
      the `export_openscad` MCP tool, which uses the plugin's bundled OpenSCAD
      2026.11 WebAssembly (Manifold) engine directly. Default filenames include
-     the active Design History version suffix (`<stem>_v<N>.<ext>`, e.g.
-     `file.scad` → `file_v1.stl`, `file_v2.stl`; customizable via `versionLabel`
-     or explicit `outputPath`). If the target file already exists and
-     `overwrite` is not `true`, `_YYYYMMDD_hhmmss` is appended automatically
-     before the extension (e.g. `file_v1_20261225_211652.stl`). When exporting a
+     the active Design History version and (when the model declares or overrides
+     a `view` / `view_mode` variable) the active view name
+     (`<stem>_v<N>[_<view>].<ext>`, e.g. `file.scad` → `file_v1.stl` or
+     `file_v1_print_plate.stl`; customizable via `versionLabel` or explicit
+     `outputPath`). If the target file already exists and `overwrite` is not
+     `true`, `_YYYYMMDD_hhmmss` is appended automatically before the extension
+     (e.g. `file_v1_print_plate_20261225_211652.stl`). When exporting a
      multi-view model for 3D printing, pass `overrides: { view: "print_plate" }`
      (unless the user requests another view).
    - **Sandbox fallback (`scripts/export-wasm.ts`)**: If exporting inside the
@@ -38,9 +40,9 @@ description: >-
      node "<path/to/this/skill>/scripts/export-wasm.ts" "<input.scad>" --format stl -D 'view="print_plate"'
      ```
      Supported flags: `-o/--output <path>` (defaults to
-     `<inputStem>_<version>.<ext>`, e.g. `file_v1.stl`; appends
-     `_YYYYMMDD_hhmmss` if the file already exists unless `--overwrite` is
-     passed), `--version <label>` (e.g. `v1`, `v2`, `3`; default `v1`),
+     `<inputStem>_<version>[_<view>].<ext>`, e.g. `file_v1_print_plate.stl`;
+     appends `_YYYYMMDD_hhmmss` if the file already exists unless `--overwrite`
+     is passed), `--version <label>` (e.g. `v1`, `v2`, `3`; default `v1`),
      `-f/--format <stl|binstl|asciistl|3mf|obj|off|svg|dxf|csg>`,
      `--backend <manifold|cgal>`, repeatable `-D <key=value>` and `-O <key=value>`,
      `--overwrite`, and `--json`.
