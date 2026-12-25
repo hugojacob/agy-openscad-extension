@@ -2899,11 +2899,47 @@ function serverResolveExportWorkspaceRoot(realEntryFile: string): string {
   return entryDir;
 }
 
+function serverNormalizeExportVersionLabel(raw?: string): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return 'v1';
+  if (trimmed.toLowerCase() === 'git_head' || trimmed.toUpperCase() === 'HEAD') {
+    return 'HEAD';
+  }
+  if (/^\d+$/.test(trimmed)) {
+    return `v${trimmed}`;
+  }
+  if (/^[vV]\d+$/.test(trimmed)) {
+    return `v${trimmed.slice(1)}`;
+  }
+  const cleaned = trimmed.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '');
+  return cleaned || 'v1';
+}
+
+function serverResolveExportVersionLabel(params: {
+  realEntryFile?: string;
+  displayName: string;
+  explicitVersion?: string;
+}): string {
+  if (params.explicitVersion && params.explicitVersion.trim()) {
+    return serverNormalizeExportVersionLabel(params.explicitVersion);
+  }
+  const identity = computeModelKey({
+    filePath: params.realEntryFile,
+    displayName: params.displayName,
+  });
+  const iters = getIterationStore().listIterations(identity.modelKey);
+  if (iters.length > 0) {
+    return serverNormalizeExportVersionLabel(iters[iters.length - 1].label);
+  }
+  return 'v1';
+}
+
 function serverResolveSafeExportPath(params: {
   displayName: string;
   formatMeta: ServerExportFormatMeta;
   requestedPath?: string;
   realEntryFile?: string;
+  versionLabel?: string;
   overwrite: boolean;
 }): { targetPath: string; matchedRealRoot: string } {
   const realInlineRoot = serverResolveExportInlineRoot();
@@ -2942,7 +2978,11 @@ function serverResolveSafeExportPath(params: {
         .replace(/\.scad$/i, '')
         .replace(/[^A-Za-z0-9._-]+/g, '_')
         .replace(/^\.+/, '') || 'model';
-    candidateRaw = join(defaultBaseDir, `${safeStem}${params.formatMeta.ext}`);
+    const safeVersion = serverNormalizeExportVersionLabel(params.versionLabel);
+    const versionSuffix = safeStem.toLowerCase().endsWith(`_${safeVersion.toLowerCase()}`)
+      ? ''
+      : `_${safeVersion}`;
+    candidateRaw = join(defaultBaseDir, `${safeStem}${versionSuffix}${params.formatMeta.ext}`);
   }
 
   const missingSegments: string[] = [];
@@ -3163,6 +3203,8 @@ async function evaluateScadExport(params: {
   displayName?: string;
   format?: unknown;
   outputPath?: string;
+  versionLabel?: string;
+  overrideFiles?: { entryFile: string; files: WorkspaceFilePayload[] };
   overwrite?: boolean;
   backend: RenderBackend;
   overrides: Record<string, CustomizerOverrideValue>;
@@ -3191,11 +3233,15 @@ async function evaluateScadExport(params: {
   try {
     if (params.filePath && params.filePath.trim()) {
       const bundle = collectLocalFileBundle(params.filePath);
-      files = bundle.files;
-      entryFile = bundle.entryFile;
+      files = params.overrideFiles ? params.overrideFiles.files : bundle.files;
+      entryFile = params.overrideFiles ? params.overrideFiles.entryFile : bundle.entryFile;
       displayName = params.displayName?.trim() || basename(bundle.absEntry);
       realEntryFile = bundle.absEntry;
       registerAuthorizedProject(bundle.absEntry);
+    } else if (params.overrideFiles) {
+      files = params.overrideFiles.files;
+      entryFile = params.overrideFiles.entryFile;
+      displayName = params.displayName?.trim() || 'model.scad';
     } else if (typeof params.code === 'string' && params.code.trim().length > 0) {
       entryFile = 'model.scad';
       displayName = params.displayName?.trim() || 'model.scad';
@@ -3209,11 +3255,18 @@ async function evaluateScadExport(params: {
       };
     }
 
+    const versionLabel = serverResolveExportVersionLabel({
+      realEntryFile,
+      displayName,
+      explicitVersion: params.versionLabel,
+    });
+
     const { targetPath, matchedRealRoot } = serverResolveSafeExportPath({
       displayName,
       formatMeta: meta,
       requestedPath: params.outputPath,
       realEntryFile,
+      versionLabel,
       overwrite: Boolean(params.overwrite),
     });
 
@@ -3256,6 +3309,7 @@ async function evaluateScadExport(params: {
           format,
           exportFormat: meta.flag,
           displayName,
+          versionLabel,
           durationMs,
           error: errSummary,
           logs,
@@ -3276,6 +3330,7 @@ async function evaluateScadExport(params: {
           format,
           exportFormat: meta.flag,
           displayName,
+          versionLabel,
           durationMs,
           error: msg,
           logs,
@@ -3319,6 +3374,7 @@ async function evaluateScadExport(params: {
         format,
         exportFormat: meta.flag,
         displayName,
+        versionLabel,
         outputPath: targetPath,
         byteSize: outBytes.byteLength,
         durationMs,
@@ -3534,7 +3590,12 @@ const TOOLS = [
         outputPath: {
           type: 'string',
           description:
-            'Optional destination file path with an extension matching format. Relative paths resolve next to filePath (within the workspace/Git root) or inside the plugin exports directory for inline code. Defaults to <modelStem>.<ext>.',
+            'Optional destination file path with an extension matching format. Relative paths resolve next to filePath (within the workspace/Git root) or inside the plugin exports directory for inline code. Defaults to <modelStem>_<version>.<ext> (for example, file_v1.stl or file_v2.stl).',
+        },
+        versionLabel: {
+          type: 'string',
+          description:
+            'Optional version suffix (for example, "v1", "v2", "3", or "HEAD") appended to the default filename <modelStem>_<version>.<ext> when outputPath is omitted. Defaults to the latest recorded Design History version (or "v1" if unrecorded).',
         },
         overwrite: {
           type: 'boolean',
@@ -3648,6 +3709,11 @@ const TOOLS = [
         backend: { type: 'string', enum: ['manifold', 'cgal'] },
         overrides: { type: 'object' },
         exportFormat: { type: 'string', enum: ['off', 'stl', 'binstl', 'asciistl', '3mf', 'obj', 'svg', 'dxf', 'csg'] },
+        versionLabel: {
+          type: 'string',
+          description:
+            'When action is export, optional version suffix (e.g. "v1", "v2", "HEAD") for the derived filename <modelStem>_<version>.<ext>.',
+        },
         overwrite: {
           type: 'boolean',
           description: 'When action is export, whether to replace an existing sibling export file (default: false).',
@@ -3682,7 +3748,7 @@ const TOOLS = [
         iterationId: {
           type: 'string',
           description:
-            'Iteration identifier (e.g. "iter_0001_..." or "git_head") for get_iteration or restore_iteration.',
+            'Iteration identifier (e.g. "iter_0001_..." or "git_head") for get_iteration, restore_iteration, or export.',
         },
         fromIterationId: {
           type: 'string',
@@ -3822,30 +3888,96 @@ async function handleRenderScadAction(
       const rawModelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
       const rawDisplayName = typeof args.displayName === 'string' ? args.displayName.trim() : '';
       const rawCode = typeof args.code === 'string' ? args.code : undefined;
+      const rawIterationId = typeof args.iterationId === 'string' ? args.iterationId.trim() : '';
+      const rawVersionLabel =
+        typeof args.versionLabel === 'string' ? args.versionLabel.trim() : '';
 
       let absEntry: string | undefined;
+      let resolvedModelKey = rawModelKey && isValidModelKey(rawModelKey) ? rawModelKey : '';
       if (projectId || rawModelKey) {
         absEntry = serverResolveAuthorizedFileForModel(rawModelKey, projectId);
+        if (!resolvedModelKey && absEntry) {
+          resolvedModelKey = computeModelKey({ filePath: absEntry }).modelKey;
+        }
       } else if (rawDisplayName) {
         const matched = getIterationStore().findModelByDisplayName(rawDisplayName, rawCode);
         if (matched) {
+          resolvedModelKey = matched.modelKey;
           absEntry = serverResolveAuthorizedFileForModel(matched.modelKey);
         }
       }
 
       const requestedFormat = args.exportFormat ?? args.format ?? 'stl';
       const backend: RenderBackend = args.backend === 'cgal' ? 'cgal' : 'manifold';
-      const overrides = sanitizeOverrides(args.overrides);
+      let effectiveOverrides = sanitizeOverrides(args.overrides);
       const overwrite = args.overwrite === true;
       const timeoutMs = typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined;
+
+      let overrideFiles: { entryFile: string; files: WorkspaceFilePayload[] } | undefined;
+      let exportVersionLabel: string | undefined = rawVersionLabel || undefined;
+
+      if (rawIterationId) {
+        if (rawIterationId === 'git_head') {
+          if (!absEntry) {
+            throw new Error(
+              'Cannot export Git HEAD without an authorized workspace .scad file.'
+            );
+          }
+          const gitRef =
+            typeof args.ref === 'string' && args.ref.trim() ? args.ref.trim() : 'HEAD';
+          const gitRes = readFileAtGitRefNode(absEntry, gitRef);
+          if (!gitRes.ok) {
+            throw new Error(gitRes.error);
+          }
+          let entryFile = basename(absEntry) || 'main.scad';
+          let headFiles: WorkspaceFilePayload[];
+          try {
+            const bundle = collectLocalFileBundle(absEntry);
+            entryFile = bundle.entryFile;
+            headFiles = bundle.files.map((f) =>
+              f.path === entryFile ? { ...f, content: gitRes.content, encoding: 'utf8' as const } : f
+            );
+          } catch {
+            headFiles = [{ path: entryFile, content: gitRes.content, encoding: 'utf8' }];
+          }
+          overrideFiles = { entryFile, files: headFiles };
+          exportVersionLabel = rawVersionLabel || (gitRes.ref === 'HEAD' ? 'HEAD' : gitRes.ref);
+        } else {
+          if (!isValidIterationId(rawIterationId)) {
+            throw new Error(`Invalid iterationId: "${rawIterationId}"`);
+          }
+          if (!resolvedModelKey) {
+            throw new Error(
+              `Cannot resolve iteration "${rawIterationId}" without a valid modelKey or authorized projectId.`
+            );
+          }
+          const loaded = getIterationStore().getIteration(resolvedModelKey, rawIterationId);
+          if (!loaded) {
+            throw new Error(
+              `Iteration "${rawIterationId}" not found for model "${resolvedModelKey}".`
+            );
+          }
+          overrideFiles = { entryFile: loaded.entryFile, files: loaded.files };
+          exportVersionLabel = rawVersionLabel || loaded.summary.label;
+          if (
+            Object.keys(effectiveOverrides).length === 0 &&
+            loaded.overrides &&
+            Object.keys(loaded.overrides).length > 0
+          ) {
+            effectiveOverrides = loaded.overrides;
+          }
+        }
+      }
 
       if (absEntry) {
         const exportResult = await evaluateScadExport({
           filePath: absEntry,
           format: requestedFormat,
+          versionLabel: exportVersionLabel,
+          overrideFiles,
           overwrite,
           backend,
-          overrides,
+          overrides: effectiveOverrides,
           timeoutMs,
           rpcRequestId: id,
         });
@@ -3886,14 +4018,16 @@ async function handleRenderScadAction(
         return true;
       }
 
-      if (rawCode && rawCode.trim().length > 0) {
+      if (overrideFiles || (rawCode && rawCode.trim().length > 0)) {
         const exportResult = await evaluateScadExport({
           code: rawCode,
           displayName: rawDisplayName || 'model.scad',
           format: requestedFormat,
+          versionLabel: exportVersionLabel,
+          overrideFiles,
           overwrite,
           backend,
-          overrides,
+          overrides: effectiveOverrides,
           timeoutMs,
           rpcRequestId: id,
         });
@@ -5088,6 +5222,7 @@ async function handleRequest(req: JsonRpcRequest): Promise<void> {
             displayName: typeof args.displayName === 'string' ? args.displayName : undefined,
             format: args.format,
             outputPath: typeof args.outputPath === 'string' ? args.outputPath : undefined,
+            versionLabel: typeof args.versionLabel === 'string' ? args.versionLabel : undefined,
             overwrite: args.overwrite === true,
             backend: args.backend === 'cgal' ? 'cgal' : 'manifold',
             overrides: sanitizeOverrides(args.overrides),

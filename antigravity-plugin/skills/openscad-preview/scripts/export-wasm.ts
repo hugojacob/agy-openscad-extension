@@ -75,6 +75,7 @@ type OpenScadFactory = (options: {
 interface ParsedCliOptions {
   inputPath: string;
   outputPath?: string;
+  versionLabel?: string;
   format?: CliExportFormat;
   backend: 'manifold' | 'cgal';
   defines: string[];
@@ -134,6 +135,22 @@ const FONTS_CONF_XML = `<?xml version="1.0"?>
 </fontconfig>
 `;
 
+function normalizeVersionLabel(raw?: string): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return 'v1';
+  if (trimmed.toLowerCase() === 'git_head' || trimmed.toUpperCase() === 'HEAD') {
+    return 'HEAD';
+  }
+  if (/^\d+$/.test(trimmed)) {
+    return `v${trimmed}`;
+  }
+  if (/^[vV]\d+$/.test(trimmed)) {
+    return `v${trimmed.slice(1)}`;
+  }
+  const cleaned = trimmed.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '');
+  return cleaned || 'v1';
+}
+
 function printUsage(): void {
   process.stdout.write(
     [
@@ -143,7 +160,8 @@ function printUsage(): void {
       '(no local OpenSCAD installation required).',
       '',
       'Options:',
-      '  -o, --output <path>       Destination file path (default: <inputStem>.<ext>)',
+      '  -o, --output <path>       Destination file path (default: <inputStem>_<version>.<ext>)',
+      '  --version <label>         Version suffix for default filename (e.g. v1, v2, 3; default: v1)',
       '  -f, --format <fmt>        stl (default), binstl, asciistl, 3mf, obj, off, svg, dxf, csg',
       '  --backend <name>          manifold (default) or cgal',
       '  -D <key=value>            OpenSCAD variable override (repeatable)',
@@ -200,6 +218,16 @@ function parseArgs(argv: string[]): ParsedCliOptions {
     }
     if (arg.startsWith('--output=')) {
       opts.outputPath = arg.slice('--output='.length);
+      continue;
+    }
+    if (arg === '--version') {
+      const val = argv[++i];
+      if (!val) throw new Error('Missing value after --version');
+      opts.versionLabel = val;
+      continue;
+    }
+    if (arg.startsWith('--version=')) {
+      opts.versionLabel = arg.slice('--version='.length);
       continue;
     }
     if (arg === '-f' || arg === '--format') {
@@ -490,9 +518,13 @@ async function main(): Promise<void> {
   const meta = FORMAT_META[format];
 
   const stem = basename(bundle.realEntry).replace(/\.scad$/i, '') || 'model';
+  const versionLabel = normalizeVersionLabel(opts.versionLabel);
+  const versionSuffix = stem.toLowerCase().endsWith(`_${versionLabel.toLowerCase()}`)
+    ? ''
+    : `_${versionLabel}`;
   const targetPath = opts.outputPath
     ? resolve(opts.outputPath)
-    : join(dirname(bundle.realEntry), `${stem}${meta.ext}`);
+    : join(dirname(bundle.realEntry), `${stem}${versionSuffix}${meta.ext}`);
   const outExt = extname(targetPath).toLowerCase();
   if (outExt !== meta.ext) {
     throw new Error(
@@ -658,6 +690,7 @@ async function main(): Promise<void> {
         backend: opts.backend,
         format,
         exportFormat: meta.flag,
+        versionLabel,
         outputPath: targetPath,
         byteSize: outBytes.byteLength,
         durationMs,

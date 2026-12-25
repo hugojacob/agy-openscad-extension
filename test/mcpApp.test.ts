@@ -2375,7 +2375,7 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
       const textOf = (r: { content: Array<{ type: string; text: string }> }): string =>
         r.content[0]?.text ?? '';
 
-      // 3. Default binary STL export next to bracket.scad (with Customizer override)
+      // 3. Default binary STL export next to bracket.scad (unrecorded -> bracket_v1.stl, with Customizer override)
       const stlRes = await session.callTool('export_openscad', {
         filePath: modelPath,
         format: 'stl',
@@ -2385,15 +2385,16 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
       assert.equal(stlRes.structuredContent.engine, 'wasm');
       assert.equal(stlRes.structuredContent.format, 'stl');
       assert.equal(stlRes.structuredContent.exportFormat, 'binstl');
+      assert.equal(stlRes.structuredContent.versionLabel, 'v1');
       const defaultStlPath = stlRes.structuredContent.outputPath as string;
-      assert.equal(defaultStlPath, join(realpathSync(tmpWork), 'bracket.stl'));
+      assert.equal(defaultStlPath, join(realpathSync(tmpWork), 'bracket_v1.stl'));
       assert.ok(existsSync(defaultStlPath));
       assert.ok((stlRes.structuredContent.byteSize as number) > 84);
       const stlBounds = stlRes.structuredContent.bounds as { size: [number, number, number] };
       assert.deepEqual(stlBounds.size, [20, 12, 6]);
       assert.match(textOf(stlRes), /OpenSCAD WASM \(manifold\)/);
 
-      // 4. Non-overwrite default refuses clobbering existing bracket.stl; overwrite: true succeeds
+      // 4. Non-overwrite default refuses clobbering existing bracket_v1.stl; overwrite: true succeeds; explicit versionLabel works
       const clobberRes = await session.callTool('export_openscad', {
         filePath: modelPath,
         format: 'stl',
@@ -2410,6 +2411,18 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
       assert.equal(overwriteRes.isError, false, `Overwrite STL failed: ${textOf(overwriteRes)}`);
       const assembledBounds = overwriteRes.structuredContent.bounds as { size: [number, number, number] };
       assert.deepEqual(assembledBounds.size, [20, 12, 14]);
+
+      const explicitVerRes = await session.callTool('export_openscad', {
+        filePath: modelPath,
+        format: 'stl',
+        versionLabel: '3',
+      });
+      assert.equal(explicitVerRes.isError, false, `Explicit versionLabel STL failed: ${textOf(explicitVerRes)}`);
+      assert.equal(explicitVerRes.structuredContent.versionLabel, 'v3');
+      assert.equal(
+        explicitVerRes.structuredContent.outputPath,
+        join(realpathSync(tmpWork), 'bracket_v3.stl')
+      );
 
       // 5. Nested workspace exports: ASCII STL, 3MF (with -O exportOptions), OBJ, OFF, CSG
       const asciiRes = await session.callTool('export_openscad', {
@@ -2481,7 +2494,7 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
       assert.equal(dxfRes.isError, false, `DXF failed: ${textOf(dxfRes)}`);
       assert.ok(readFileSync(dxfRes.structuredContent.outputPath as string, 'utf8').includes('SECTION'));
 
-      // 7. Inline code exports strictly into ${PLUGIN_DATA}/exports (never process.cwd())
+      // 7. Inline code exports strictly into ${PLUGIN_DATA}/exports with versioned filename (inline_ball_v1.stl)
       const inlineRes = await session.callTool('export_openscad', {
         code: 'sphere(r=5, $fn=24);',
         displayName: 'inline_ball.scad',
@@ -2489,10 +2502,7 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
       });
       assert.equal(inlineRes.isError, false, `Inline STL failed: ${textOf(inlineRes)}`);
       const inlinePath = inlineRes.structuredContent.outputPath as string;
-      assert.ok(
-        inlinePath.startsWith(join(realpathSync(tmpPluginData), 'exports')),
-        `Inline export must stay under PLUGIN_DATA/exports, got ${inlinePath}`
-      );
+      assert.equal(inlinePath, join(realpathSync(tmpPluginData), 'exports', 'inline_ball_v1.stl'));
 
       // 8. Security guards: traversal, mismatched extension, symlink target, symlink ancestor, inline outside write
       const traversalRes = await session.callTool('export_openscad', {
@@ -2551,7 +2561,7 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
       assert.equal(existsSync(failPath), false);
       assert.equal(existsSync(join(tmpPluginData, 'exports', 'broken.stl')), false);
 
-      // 10. Viewer Export STL button (#btn-export-stl) + render_scad({ action: 'export' })
+      // 10. Viewer Export STL button (#btn-export-stl) + render_scad({ action: 'export' }) with version tracking
       const viewerHtml = readFileSync(join(PLUGIN_DIR, 'scripts', 'viewer.html'), 'utf8');
       assert.ok(viewerHtml.includes('id="btn-export-stl"'), 'viewer.html must include #btn-export-stl');
       assert.ok(
@@ -2569,14 +2579,15 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
         'exportStlToWorkspace must NOT block the viewport UI with the modal #spinner overlay'
       );
 
-      // Preview bracket.scad first to obtain authorized projectId + persisted modelKey
+      // Preview bracket.scad first to record v1 and obtain authorized projectId + persisted modelKey
       const previewRes = await session.callTool('preview_openscad', { filePath: modelPath });
       assert.equal(previewRes.isError, false);
       const projectId = previewRes.structuredContent.projectId as string;
       const modelKey = previewRes.structuredContent.modelKey as string;
-      assert.ok(projectId && modelKey);
+      const v1IterId = previewRes.structuredContent.iterationId as string;
+      assert.ok(projectId && modelKey && v1IterId);
 
-      // Clicking Export STL saves bracket.stl right next to bracket.scad in the workspace
+      // Clicking Export STL saves bracket_v1.stl right next to bracket.scad in the workspace
       const viewerExportRes = await session.callTool('render_scad', {
         action: 'export',
         projectId,
@@ -2586,12 +2597,13 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
       });
       assert.equal(viewerExportRes.isError, false, `Viewer export failed: ${textOf(viewerExportRes)}`);
       assert.equal(viewerExportRes.structuredContent.savedToWorkspace, true);
+      assert.equal(viewerExportRes.structuredContent.versionLabel, 'v1');
       assert.equal(
         viewerExportRes.structuredContent.outputPath,
-        join(realpathSync(tmpWork), 'bracket.stl')
+        join(realpathSync(tmpWork), 'bracket_v1.stl')
       );
 
-      // view_scad_file (via persisted modelKey without projectId) also saves bracket.stl into workspace
+      // view_scad_file (via persisted modelKey without projectId) also saves bracket_v1.stl into workspace
       const byKeyExportRes = await session.callTool('render_scad', {
         action: 'export',
         modelKey,
@@ -2602,7 +2614,59 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
       assert.equal(byKeyExportRes.structuredContent.savedToWorkspace, true);
       assert.equal(
         byKeyExportRes.structuredContent.outputPath,
-        join(realpathSync(tmpWork), 'bracket.stl')
+        join(realpathSync(tmpWork), 'bracket_v1.stl')
+      );
+
+      // Record v2 (wider 30 mm bracket) -> exports automatically advance to bracket_v2.stl
+      writeFileSync(
+        modelPath,
+        [
+          'view = "print_plate";',
+          'h = (view == "print_plate") ? 6 : 14;',
+          'cube([30, 12, h]);',
+        ].join('\n'),
+        'utf8'
+      );
+      const previewV2Res = await session.callTool('preview_openscad', {
+        filePath: modelPath,
+        changeDescription: 'Widened bracket to 30 mm',
+      });
+      assert.equal(previewV2Res.isError, false);
+
+      const v2ExportRes = await session.callTool('render_scad', {
+        action: 'export',
+        projectId,
+        exportFormat: 'stl',
+        overwrite: true,
+      });
+      assert.equal(v2ExportRes.isError, false, `v2 viewer export failed: ${textOf(v2ExportRes)}`);
+      assert.equal(v2ExportRes.structuredContent.versionLabel, 'v2');
+      assert.equal(
+        v2ExportRes.structuredContent.outputPath,
+        join(realpathSync(tmpWork), 'bracket_v2.stl')
+      );
+      assert.deepEqual(
+        (v2ExportRes.structuredContent.bounds as { size: [number, number, number] }).size,
+        [30, 12, 6]
+      );
+
+      // Historical export: exporting v1 via iterationId writes bracket_v1.stl with v1 geometry (20 mm wide)
+      const histExportRes = await session.callTool('render_scad', {
+        action: 'export',
+        projectId,
+        iterationId: v1IterId,
+        exportFormat: 'stl',
+        overwrite: true,
+      });
+      assert.equal(histExportRes.isError, false, `Historical v1 export failed: ${textOf(histExportRes)}`);
+      assert.equal(histExportRes.structuredContent.versionLabel, 'v1');
+      assert.equal(
+        histExportRes.structuredContent.outputPath,
+        join(realpathSync(tmpWork), 'bracket_v1.stl')
+      );
+      assert.deepEqual(
+        (histExportRes.structuredContent.bounds as { size: [number, number, number] }).size,
+        [20, 12, 6]
       );
 
       // Security: render_scad export MUST reject iframe-supplied outputPath and raw filePath
@@ -2644,7 +2708,7 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
         'utf8'
       );
 
-      // Default sibling .stl export with --json and -D override
+      // Default sibling .stl export uses versioned filename cli_part_v1.stl
       const cliOutJson = execFileSync(
         'node',
         [exportScriptPath, cliModelPath, '-D', 'view="assembled"', '--json'],
@@ -2653,18 +2717,20 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
       const cliParsed = JSON.parse(cliOutJson.trim()) as {
         ok: boolean;
         engine: string;
+        versionLabel: string;
         outputPath: string;
         byteSize: number;
         size: number[];
       };
       assert.equal(cliParsed.ok, true);
       assert.equal(cliParsed.engine, 'wasm');
-      assert.equal(cliParsed.outputPath, join(realpathSync(tmpWork), 'cli_part.stl'));
+      assert.equal(cliParsed.versionLabel, 'v1');
+      assert.equal(cliParsed.outputPath, join(realpathSync(tmpWork), 'cli_part_v1.stl'));
       assert.ok(existsSync(cliParsed.outputPath));
       assert.ok(cliParsed.byteSize > 84);
       assert.deepEqual(cliParsed.size, [24, 10, 12]);
 
-      // Refuses overwrite without --overwrite, succeeds with --overwrite
+      // Refuses overwrite without --overwrite
       assert.throws(() => {
         execFileSync('node', [exportScriptPath, cliModelPath], {
           encoding: 'utf8',
@@ -2672,6 +2738,21 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
           env: { ...process.env, PLUGIN_ROOT: PLUGIN_DIR },
         });
       }, /already exists/i);
+
+      // --version 3 normalizes to v3 -> cli_part_v3.stl
+      const cliV3Json = execFileSync(
+        'node',
+        [exportScriptPath, cliModelPath, '--version', '3', '--json'],
+        { encoding: 'utf8', env: { ...process.env, PLUGIN_ROOT: PLUGIN_DIR } }
+      );
+      const cliV3Parsed = JSON.parse(cliV3Json.trim()) as {
+        ok: boolean;
+        versionLabel: string;
+        outputPath: string;
+      };
+      assert.equal(cliV3Parsed.ok, true);
+      assert.equal(cliV3Parsed.versionLabel, 'v3');
+      assert.equal(cliV3Parsed.outputPath, join(realpathSync(tmpWork), 'cli_part_v3.stl'));
 
       const cli3mfPath = join(tmpWork, 'cli_part.3mf');
       const cli3mfOut = execFileSync(

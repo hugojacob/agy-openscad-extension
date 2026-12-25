@@ -2423,6 +2423,43 @@ function getSupersedeKey(prefix = 'render'): string {
 
 let isExportingStl = false;
 
+function getActiveExportIterationId(): string | null {
+  const targetId = timelineSelection?.toId || activeIterationId;
+  if (!targetId) return null;
+  if (targetId === 'git_head') return 'git_head';
+  const latest = getLatestTimelineIteration();
+  if (latest && targetId === latest.id) return null;
+  return targetId;
+}
+
+function getActiveExportVersionLabel(): string {
+  const targetId = timelineSelection?.toId || activeIterationId;
+  if (targetId === 'git_head') return 'HEAD';
+  if (targetId) {
+    const matched = timelineIterations.find((it) => it.id === targetId);
+    if (matched?.label) return matched.label;
+  }
+  const active = getActiveIterationSummary();
+  if (active?.label) return active.label;
+  const latest = getLatestTimelineIteration();
+  if (latest?.label) return latest.label;
+  return 'v1';
+}
+
+function getDefaultExportStlFilename(): string {
+  const stem =
+    (currentDisplayName || 'model.scad')
+      .replace(/\.scad$/i, '')
+      .replace(/[^A-Za-z0-9._-]+/g, '_')
+      .replace(/^\.+/, '') || 'model';
+  const ver =
+    getActiveExportVersionLabel()
+      .replace(/[^A-Za-z0-9._-]+/g, '_')
+      .replace(/^_+|_+$/g, '') || 'v1';
+  const suffix = stem.toLowerCase().endsWith(`_${ver.toLowerCase()}`) ? '' : `_${ver}`;
+  return `${stem}${suffix}.stl`;
+}
+
 function updateExportStlButtonState(): void {
   if (!btnExportStl) return;
   const hasModel = Boolean(currentProjectId || currentFileUri || currentSourceCode.trim().length > 0);
@@ -2440,11 +2477,7 @@ function updateExportStlButtonState(): void {
   btnExportStl.classList.toggle('exporting', isExportingStl);
   btnExportStl.setAttribute('aria-busy', String(isExportingStl));
 
-  const stem =
-    (currentDisplayName || 'model.scad')
-      .replace(/\.scad$/i, '')
-      .replace(/[^A-Za-z0-9._-]+/g, '_')
-      .replace(/^\.+/, '') || 'model';
+  const targetFileName = getDefaultExportStlFilename();
 
   if (isExportingStl) {
     btnExportStl.textContent = '';
@@ -2452,12 +2485,12 @@ function updateExportStlButtonState(): void {
     spin.className = 'btn-inline-spinner';
     spin.setAttribute('aria-hidden', 'true');
     btnExportStl.append(spin, document.createTextNode('Exporting…'));
-    btnExportStl.title = `Exporting ${stem}.stl in background via OpenSCAD WASM…`;
+    btnExportStl.title = `Exporting ${targetFileName} in background via OpenSCAD WASM…`;
   } else {
     btnExportStl.textContent = '\u21E9 Export STL';
     btnExportStl.title = is2d
       ? 'STL export is only available for 3D models'
-      : `Export ${stem}.stl to workspace (OpenSCAD WASM)`;
+      : `Export ${targetFileName} to workspace (OpenSCAD WASM)`;
   }
 }
 
@@ -3218,6 +3251,7 @@ function renderTimelineBar(scrollToActive = false): void {
 
   if (!timelineTicksEl) {
     updateHistoricalCustomizerGuard();
+    updateExportStlButtonState();
     return;
   }
 
@@ -3244,6 +3278,7 @@ function renderTimelineBar(scrollToActive = false): void {
     timelineTicksEl.innerHTML = '';
     positionTimelineThumbsAndRange();
     updateHistoricalCustomizerGuard();
+    updateExportStlButtonState();
     return;
   }
 
@@ -3408,6 +3443,7 @@ function renderTimelineBar(scrollToActive = false): void {
   positionTimelineThumbsAndRange();
   syncSplitWipeUi();
   updateHistoricalCustomizerGuard();
+  updateExportStlButtonState();
   if (scrollToActive && toIter) {
     scrollTimelineToTick(toIter.id);
   }
@@ -4730,6 +4766,9 @@ async function exportStlToWorkspace(): Promise<void> {
       .replace(/\.scad$/i, '')
       .replace(/[^A-Za-z0-9._-]+/g, '_')
       .replace(/^\.+/, '') || 'model';
+  const targetFileName = getDefaultExportStlFilename();
+  const exportVersionLabel = getActiveExportVersionLabel();
+  const exportIterationId = getActiveExportIterationId();
   const canAskAgentForWorkspace = Boolean(
     !currentProjectId && currentFileUri && canSendMessage && !isGlobalHostView
   );
@@ -4737,7 +4776,7 @@ async function exportStlToWorkspace(): Promise<void> {
   // Run completely non-blocking in background WASM worker: never cover the 3D viewport with #spinner
   isExportingStl = true;
   updateExportStlButtonState();
-  showActionToast(`Exporting ${baseName}.stl…`);
+  showActionToast(`Exporting ${targetFileName}…`);
   try {
     const args: Record<string, unknown> = {
       action: 'export',
@@ -4745,6 +4784,12 @@ async function exportStlToWorkspace(): Promise<void> {
       displayName: currentDisplayName || `${baseName}.scad`,
       overwrite: true,
     };
+    if (exportIterationId || timelineIterations.length > 0) {
+      args.versionLabel = exportVersionLabel;
+    }
+    if (exportIterationId) {
+      args.iterationId = exportIterationId;
+    }
     if (currentProjectId) {
       args.projectId = currentProjectId;
     } else if (currentSourceCode) {
@@ -4753,7 +4798,7 @@ async function exportStlToWorkspace(): Promise<void> {
     if (currentModelKey) {
       args.modelKey = currentModelKey;
     }
-    if (Object.keys(customizerOverrides).length > 0) {
+    if (!exportIterationId && Object.keys(customizerOverrides).length > 0) {
       args.overrides = customizerOverrides;
     }
     if (canAskAgentForWorkspace) {
@@ -4782,11 +4827,11 @@ async function exportStlToWorkspace(): Promise<void> {
           content: [
             {
               type: 'text',
-              text: `Export ${currentDisplayName || `${baseName}.scad`} to ${baseName}.stl in the workspace using export_openscad (OpenSCAD WASM).`,
+              text: `Export ${currentDisplayName || `${baseName}.scad`} to ${targetFileName} in the workspace using export_openscad (OpenSCAD WASM).`,
             },
           ],
         });
-        showActionToast(`Requested ${baseName}.stl export via OpenSCAD WASM`);
+        showActionToast(`Requested ${targetFileName} export via OpenSCAD WASM`);
       } catch (msgErr) {
         const msg = msgErr instanceof Error ? msgErr.message : String(msgErr);
         renderConsoleLogs([], `STL export request failed: ${msg}`);
@@ -4802,7 +4847,7 @@ async function exportStlToWorkspace(): Promise<void> {
       return;
     }
 
-    const savedFileName = sc.outputPath.split(/[\\/]/).pop() || `${baseName}.stl`;
+    const savedFileName = sc.outputPath.split(/[\\/]/).pop() || targetFileName;
     const sizeText =
       typeof sc.byteSize === 'number'
         ? sc.byteSize < 1024

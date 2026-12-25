@@ -20,9 +20,12 @@ description: >-
    - Whenever the user asks to export a `.scad` model (to `stl` / `binstl`,
      `asciistl`, `3mf`, `obj`, `off`, `svg`, `dxf`, or `csg`), immediately call
      the `export_openscad` MCP tool, which uses the plugin's bundled OpenSCAD
-     2026.11 WebAssembly (Manifold) engine directly. When exporting a multi-view
-     model for 3D printing, pass `overrides: { view: "print_plate" }` (unless
-     the user requests another view).
+     2026.11 WebAssembly (Manifold) engine directly. Default filenames include
+     the active Design History version suffix (`<stem>_v<N>.<ext>`, e.g.
+     `file.scad` → `file_v1.stl`, `file_v2.stl`; customizable via `versionLabel`
+     or explicit `outputPath`). When exporting a multi-view model for 3D
+     printing, pass `overrides: { view: "print_plate" }` (unless the user
+     requests another view).
    - **Sandbox fallback (`scripts/export-wasm.ts`)**: If exporting inside the
      Antigravity MCP sandbox is blocked or disallowed (for example, permission
      or read-only filesystem errors when writing to the workspace), immediately
@@ -32,7 +35,9 @@ description: >-
      ```bash
      node "<path/to/this/skill>/scripts/export-wasm.ts" "<input.scad>" --format stl -D 'view="print_plate"' --overwrite
      ```
-     Supported flags: `-o/--output <path>` (defaults to `<inputStem>.<ext>`),
+     Supported flags: `-o/--output <path>` (defaults to
+     `<inputStem>_<version>.<ext>`, e.g. `file_v1.stl`), `--version <label>`
+     (e.g. `v1`, `v2`, `3`; default `v1`),
      `-f/--format <stl|binstl|asciistl|3mf|obj|off|svg|dxf|csg>`,
      `--backend <manifold|cgal>`, repeatable `-D <key=value>` and `-O <key=value>`,
      `--overwrite`, and `--json`.
