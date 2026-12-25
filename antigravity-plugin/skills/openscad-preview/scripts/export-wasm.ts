@@ -166,7 +166,7 @@ function printUsage(): void {
       '  --backend <name>          manifold (default) or cgal',
       '  -D <key=value>            OpenSCAD variable override (repeatable)',
       '  -O <key=value>            OpenSCAD export option (repeatable)',
-      '  --overwrite               Replace existing file (default: append _<unixTimestamp> if file exists)',
+      '  --overwrite               Replace existing file (default: append _YYYYMMDD_hhmmss if file exists)',
       '  --wasm-dir <dir>          Directory containing openscad.js and openscad.wasm',
       '  --json                    Print structured JSON output',
       '  -h, --help                Show this help message',
@@ -448,13 +448,25 @@ function collectProjectFiles(entryFilePath: string): {
   };
 }
 
+function formatExportTimestamp(date: Date): string {
+  const pad2 = (n: number): string => String(n).padStart(2, '0');
+  const yyyy = String(date.getFullYear()).padStart(4, '0');
+  const mm = pad2(date.getMonth() + 1);
+  const dd = pad2(date.getDate());
+  const hh = pad2(date.getHours());
+  const min = pad2(date.getMinutes());
+  const ss = pad2(date.getSeconds());
+  return `${yyyy}${mm}${dd}_${hh}${min}${ss}`;
+}
+
 function pickUniqueTimestampedPath(targetPath: string): string {
   const dir = dirname(targetPath);
   const ext = extname(targetPath);
   const stem = basename(targetPath, ext);
-  const baseTs = Math.floor(Date.now() / 1000);
+  const baseMs = Date.now();
   for (let offset = 0; offset < 1000; offset++) {
-    const candidate = join(dir, `${stem}_${baseTs + offset}${ext}`);
+    const stamp = formatExportTimestamp(new Date(baseMs + offset * 1000));
+    const candidate = join(dir, `${stem}_${stamp}${ext}`);
     try {
       lstatSync(candidate);
     } catch (err) {

@@ -2394,7 +2394,7 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
       assert.deepEqual(stlBounds.size, [20, 12, 6]);
       assert.match(textOf(stlRes), /OpenSCAD WASM \(manifold\)/);
 
-      // 4. Existing file appends _<unixTimestamp> when overwrite is false; overwrite: true replaces in place; explicit versionLabel works
+      // 4. Existing file appends _YYYYMMDD_hhmmss when overwrite is false; overwrite: true replaces in place; explicit versionLabel works
       const secondExportRes = await session.callTool('export_openscad', {
         filePath: modelPath,
         format: 'stl',
@@ -2404,12 +2404,12 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
       assert.notEqual(tsPath1, defaultStlPath);
       assert.match(
         tsPath1,
-        new RegExp(`^${realpathSync(tmpWork).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[/\\\\]bracket_v1_\\d{10}\\.stl$`)
+        new RegExp(`^${realpathSync(tmpWork).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[/\\\\]bracket_v1_\\d{8}_\\d{6}\\.stl$`)
       );
       assert.ok(existsSync(tsPath1));
       assert.ok(existsSync(defaultStlPath));
 
-      // Explicit outputPath collision: custom.stl -> custom_<unixTimestamp>.stl
+      // Explicit outputPath collision: custom.stl -> custom_YYYYMMDD_hhmmss.stl
       const custom1Res = await session.callTool('export_openscad', {
         filePath: modelPath,
         format: 'stl',
@@ -2425,7 +2425,7 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
       assert.equal(custom2Res.isError, false);
       assert.match(
         custom2Res.structuredContent.outputPath as string,
-        /[/\\]custom_\d{10}\.stl$/
+        /[/\\]custom_\d{8}_\d{6}\.stl$/
       );
 
       const overwriteRes = await session.callTool('export_openscad', {
@@ -2677,7 +2677,7 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
         [30, 12, 6]
       );
 
-      // Historical export: exporting v1 via iterationId writes bracket_v1.stl (or bracket_v1_<ts>.stl when overwrite is false) with v1 geometry (20 mm wide)
+      // Historical export: exporting v1 via iterationId writes bracket_v1.stl (or bracket_v1_YYYYMMDD_hhmmss.stl when overwrite is false) with v1 geometry (20 mm wide)
       const histExportRes = await session.callTool('render_scad', {
         action: 'export',
         projectId,
@@ -2688,7 +2688,7 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
       assert.equal(histExportRes.structuredContent.versionLabel, 'v1');
       assert.match(
         histExportRes.structuredContent.outputPath as string,
-        /[/\\]bracket_v1_\d{10}\.stl$/
+        /[/\\]bracket_v1_\d{8}_\d{6}\.stl$/
       );
       assert.deepEqual(
         (histExportRes.structuredContent.bounds as { size: [number, number, number] }).size,
@@ -2756,7 +2756,7 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
       assert.ok(cliParsed.byteSize > 84);
       assert.deepEqual(cliParsed.size, [24, 10, 12]);
 
-      // Repeating export without --overwrite appends _<unixTimestamp> instead of failing or clobbering
+      // Repeating export without --overwrite appends _YYYYMMDD_hhmmss instead of failing or clobbering
       const cliSecondJson = execFileSync(
         'node',
         [exportScriptPath, cliModelPath, '--json'],
@@ -2768,7 +2768,7 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
       };
       assert.equal(cliSecondParsed.ok, true);
       assert.notEqual(cliSecondParsed.outputPath, cliParsed.outputPath);
-      assert.match(cliSecondParsed.outputPath, /[/\\]cli_part_v1_\d{10}\.stl$/);
+      assert.match(cliSecondParsed.outputPath, /[/\\]cli_part_v1_\d{8}_\d{6}\.stl$/);
       assert.ok(existsSync(cliSecondParsed.outputPath));
 
       // --version 3 normalizes to v3 -> cli_part_v3.stl

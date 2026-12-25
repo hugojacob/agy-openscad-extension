@@ -2934,6 +2934,17 @@ function serverResolveExportVersionLabel(params: {
   return 'v1';
 }
 
+function serverFormatExportTimestamp(date: Date): string {
+  const pad2 = (n: number): string => String(n).padStart(2, '0');
+  const yyyy = String(date.getFullYear()).padStart(4, '0');
+  const mm = pad2(date.getMonth() + 1);
+  const dd = pad2(date.getDate());
+  const hh = pad2(date.getHours());
+  const min = pad2(date.getMinutes());
+  const ss = pad2(date.getSeconds());
+  return `${yyyy}${mm}${dd}_${hh}${min}${ss}`;
+}
+
 function serverPickUniqueTimestampedExportPath(
   canonicalTarget: string,
   matchedRealRoot: string
@@ -2941,9 +2952,10 @@ function serverPickUniqueTimestampedExportPath(
   const dir = dirname(canonicalTarget);
   const ext = extname(canonicalTarget);
   const stem = basename(canonicalTarget, ext);
-  const baseTs = Math.floor(Date.now() / 1000);
+  const baseMs = Date.now();
   for (let offset = 0; offset < 1000; offset++) {
-    const candidate = join(dir, `${stem}_${baseTs + offset}${ext}`);
+    const stamp = serverFormatExportTimestamp(new Date(baseMs + offset * 1000));
+    const candidate = join(dir, `${stem}_${stamp}${ext}`);
     try {
       lstatSync(candidate);
     } catch (err) {
@@ -3643,7 +3655,7 @@ const TOOLS = [
           type: 'boolean',
           default: false,
           description:
-            'Whether to replace an existing file at outputPath (default: false; when false and the destination file already exists, appends _<unixTimestamp> before the extension, e.g. file_v1_1798232737.stl).',
+            'Whether to replace an existing file at outputPath (default: false; when false and the destination file already exists, appends _YYYYMMDD_hhmmss before the extension, e.g. file_v1_20261225_211652.stl).',
         },
         backend: {
           type: 'string',
@@ -3759,7 +3771,7 @@ const TOOLS = [
         overwrite: {
           type: 'boolean',
           description:
-            'When action is export, whether to replace an existing sibling export file (default: false; appends _<unixTimestamp> before the extension if the file already exists).',
+            'When action is export, whether to replace an existing sibling export file (default: false; appends _YYYYMMDD_hhmmss before the extension if the file already exists).',
         },
         requireWorkspace: {
           type: 'boolean',
