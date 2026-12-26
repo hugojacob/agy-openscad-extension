@@ -539,6 +539,7 @@ async function handleRenderGetIterationAction(
       supersedeKey,
       requestKey,
       rpcRequestId: ctx.id,
+      serverContext: sctx,
     });
 
     const durationMs = Math.round(performance.now() - start);
@@ -700,7 +701,7 @@ async function handleRenderDiffIterationsAction(
     const absEntry = sctx.authorizedProjects.resolveForModel(modelKey, projectId, store);
     const resolvedProjectId = projectId;
 
-    ctx.onProgress?.(0, 3, `Loading iterations ${fromIterationId} and ${toIterationId}`);
+    ctx.onProgress?.(0, 3, `Checking out ${fromIterationId} and ${toIterationId} for diff`);
     const pool = sctx.getWasmPool();
     const loadGroupId = pool.createSupersedeGroupId();
     if (supersedeKey) {
@@ -719,6 +720,7 @@ async function handleRenderDiffIterationsAction(
         supersedeGroupId: loadGroupId,
         requestKey,
         rpcRequestId: ctx.id,
+        serverContext: sctx,
       }),
       serverLoadIterationOperand({
         modelKey,
@@ -731,6 +733,7 @@ async function handleRenderDiffIterationsAction(
         supersedeGroupId: loadGroupId,
         requestKey,
         rpcRequestId: ctx.id,
+        serverContext: sctx,
       }),
     ]);
 
@@ -789,6 +792,8 @@ async function handleRenderDiffIterationsAction(
               files: fromOp.files,
               entryFile: fromOp.entryFile,
               overrides: fromOp.overrides,
+              ...(fromOp.libraryFiles ? { libraryFiles: fromOp.libraryFiles } : {}),
+              ...(fromOp.projectFonts ? { projectFonts: fromOp.projectFonts } : {}),
             },
           }
         : {}),
@@ -798,6 +803,8 @@ async function handleRenderDiffIterationsAction(
               files: toOp.files,
               entryFile: toOp.entryFile,
               overrides: toOp.overrides,
+              ...(toOp.libraryFiles ? { libraryFiles: toOp.libraryFiles } : {}),
+              ...(toOp.projectFonts ? { projectFonts: toOp.projectFonts } : {}),
             },
           }
         : {}),

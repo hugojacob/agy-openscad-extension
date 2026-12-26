@@ -47,7 +47,6 @@ import {
 import type { CustomizerOverrideValue } from './wasmEngine.ts';
 import {
   NODE_RUNTIME_INFO,
-  getIterationStore,
   getWasmPool,
   runOpenScad,
   serverBuildDefineArgs,
@@ -115,8 +114,11 @@ export interface ResolvedDiffOperand {
   dataText?: string;
   files?: WorkspaceFilePayload[];
   entryFile?: string;
+  libraryFiles?: WorkspaceFilePayload[];
+  projectFonts?: WorkspaceFilePayload[];
   hasCachedMesh: boolean;
   cacheHit: boolean;
+  gitBundleCacheHit?: boolean;
   persisted: boolean;
 }
 
@@ -930,6 +932,7 @@ export async function serverLoadIterationOperand(params: {
   supersedeGroupId?: string;
   requestKey?: string;
   rpcRequestId?: string | number;
+  serverContext?: ServerContext;
 }): Promise<ResolvedDiffOperand> {
   if (params.iterationId === 'git_head') {
     if (!params.absEntry) {
@@ -1026,13 +1029,16 @@ export async function serverLoadIterationOperand(params: {
       dataText,
       files: gitBundle.files,
       entryFile: gitBundle.entryFile,
-      hasCachedMesh: false,
+      libraryFiles: gitBundle.libraryFiles,
+      projectFonts: gitBundle.projectFonts,
+      hasCachedMesh: rendered.result.cacheHit,
       cacheHit: rendered.result.cacheHit,
+      gitBundleCacheHit: gitBundle.cacheHit,
       persisted: false,
     };
   }
 
-  const store = getIterationStore();
+  const store = (params.serverContext ?? getDefaultServerContext()).getIterationStore();
   const loaded = store.getIteration(params.modelKey, params.iterationId);
   if (!loaded) {
     throw new Error(`Iteration "${params.iterationId}" not found for model "${params.modelKey}".`);
@@ -1189,6 +1195,8 @@ export async function serverLoadIterationOperand(params: {
     dataText,
     files: loaded.files,
     entryFile: loaded.entryFile,
+    libraryFiles: iterExtLibs.libraryFiles,
+    projectFonts: iterProjectFonts,
     hasCachedMesh: true,
     cacheHit: rendered.result.cacheHit,
     persisted: true,

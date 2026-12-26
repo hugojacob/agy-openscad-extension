@@ -24,7 +24,12 @@ import {
   parseOpenScadLogLine,
 } from '../src/shared/openscadParser.ts';
 import { evaluateScadDiff } from '../src/mcp-app/diffService.ts';
-import { loadGitRefBundleAsync } from '../src/mcp-app/gitSource.ts';
+import {
+  clearGitRefBundleCache,
+  getGitRefBundleCacheStats,
+  loadGitRefBundleAsync,
+  resolveGitHeadSummaryAsync,
+} from '../src/mcp-app/gitSource.ts';
 import { IterationStore } from '../src/mcp-app/iterationStore.ts';
 import { ServerLogger } from '../src/mcp-app/logger.ts';
 import { evaluateScad } from '../src/mcp-app/previewService.ts';
@@ -757,22 +762,264 @@ test('version history restore_iteration checks out all dependencies (text + bina
   transport.dispose();
 });
 
-test('viewer.ts handleRestoreSelectedIteration uses non-blocking checkout banner and never blocks viewport with setSpinner(true)', () => {
+test('lazy revision checkout: checks out ONLY revisions being diffed (never all revisions) and caches already-checked-out revisions', async (t) => {
+  if (!HAS_WASM) {
+    t.skip('OpenSCAD WASM binary not present');
+    return;
+  }
+
+  clearWorkspaceDepsCaches();
+  clearGitRefBundleCache();
+
+  const tempRoot = mkdtempSync(join(tmpdir(), 'openscad-lazy-checkout-'));
+  t.after(() => {
+    clearWorkspaceDepsCaches();
+    clearGitRefBundleCache();
+    rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  const repoDir = join(tempRoot, 'repo');
+  const dataDir = join(tempRoot, 'plugin-data');
+  mkdirSync(join(repoDir, 'parts'), { recursive: true });
+  mkdirSync(join(repoDir, 'common'), { recursive: true });
+  mkdirSync(join(repoDir, 'assets'), { recursive: true });
+
+  const git = (args: string[]) =>
+    execFileSync('git', args, { cwd: repoDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  git(['init']);
+  git(['config', 'user.email', 'test@example.com']);
+  git(['config', 'user.name', 'Test User']);
+
+  const entryPath = join(repoDir, 'parts', 'assembly.scad');
+  const dimsPath = join(repoDir, 'common', 'dims.scad');
+  const stlPath = join(repoDir, 'assets', 'peg.stl');
+
+  // Commit 1 (HEAD~2)
+  writeFileSync(dimsPath, 'h = 10;\n', 'utf8');
+  writeFileSync(stlPath, buildBinaryStlCube(4, 10));
+  writeFileSync(entryPath, 'include <../common/dims.scad>\ncube([10, 10, h]);\nimport("../assets/peg.stl");\n', 'utf8');
+  git(['add', '.']);
+  git(['commit', '-m', 'Rev 1']);
+
+  // Commit 2 (HEAD~1)
+  writeFileSync(dimsPath, 'h = 16;\n', 'utf8');
+  writeFileSync(stlPath, buildBinaryStlCube(5, 16));
+  git(['add', '.']);
+  git(['commit', '-m', 'Rev 2']);
+
+  // Commit 3 (HEAD)
+  writeFileSync(dimsPath, 'h = 22;\n', 'utf8');
+  writeFileSync(stlPath, buildBinaryStlCube(6, 22));
+  git(['add', '.']);
+  git(['commit', '-m', 'Rev 3']);
+
+  // 1. Listing/previewing Git HEAD timeline summary must NOT eagerly check out transitive dependencies
+  const headSummary = await resolveGitHeadSummaryAsync(entryPath, 'assembly.scad', '3d', 'HEAD');
+  assert.ok(headSummary);
+  assert.equal(headSummary.summary.id, 'git_head');
+  assert.equal(
+    getGitRefBundleCacheStats().bundleEntries,
+    0,
+    'resolveGitHeadSummaryAsync must stay lazy and not eagerly check out transitive dependency bundles'
+  );
+  assert.equal(getGitRefBundleCacheStats().misses, 0);
+
+  // 2. Checking out HEAD for diff checks out ONLY HEAD (never HEAD~1 or HEAD~2) and caches it
+  const headFirst = await loadGitRefBundleAsync(entryPath, 'HEAD');
+  assert.equal(headFirst.ok, true);
+  if (headFirst.ok) {
+    assert.equal(headFirst.cacheHit, false, 'first HEAD checkout must be a cache miss');
+    assert.ok(headFirst.commitSha && /^[0-9a-f]{40}$/.test(headFirst.commitSha));
+    assert.equal(headFirst.files.length, 3, 'HEAD bundle must include entry + dims.scad + binary peg.stl');
+  }
+  assert.equal(getGitRefBundleCacheStats().bundleEntries, 1);
+  assert.equal(getGitRefBundleCacheStats().misses, 1);
+  assert.equal(getGitRefBundleCacheStats().hits, 0);
+
+  // Second checkout of HEAD hits cache (0 new checkouts)
+  const headSecond = await loadGitRefBundleAsync(entryPath, 'HEAD');
+  assert.equal(headSecond.ok, true);
+  if (headSecond.ok) {
+    assert.equal(headSecond.cacheHit, true, 'already checked-out HEAD revision must be served from cache');
+    assert.equal(headSecond.files.length, 3);
+  }
+  assert.equal(getGitRefBundleCacheStats().bundleEntries, 1);
+  assert.equal(getGitRefBundleCacheStats().misses, 1);
+  assert.equal(getGitRefBundleCacheStats().hits, 1);
+
+  // Checking out HEAD~1 adds ONLY HEAD~1 (still never HEAD~2), then hits cache on repeat
+  const prevFirst = await loadGitRefBundleAsync(entryPath, 'HEAD~1');
+  assert.equal(prevFirst.ok, true);
+  if (prevFirst.ok) {
+    assert.equal(prevFirst.cacheHit, false);
+    assert.ok(prevFirst.files.some((f) => f.path === 'common/dims.scad' && f.content.includes('h = 16')));
+  }
+  assert.equal(getGitRefBundleCacheStats().bundleEntries, 2, 'only HEAD and HEAD~1 should be cached (never HEAD~2)');
+  const prevSecond = await loadGitRefBundleAsync(entryPath, 'HEAD~1');
+  assert.equal(prevSecond.ok, true);
+  if (prevSecond.ok) {
+    assert.equal(prevSecond.cacheHit, true);
+  }
+  assert.equal(getGitRefBundleCacheStats().hits, 2);
+  assert.equal(getGitRefBundleCacheStats().misses, 2);
+
+  // 3. Stored iteration selective checkout & caching: diffing v1 vs v3 must NOT re-render untouched v2
+  const out = new PassThrough();
+  const messages: Array<Record<string, unknown>> = [];
+  let outBuf = '';
+  out.on('data', (chunk: Buffer) => {
+    outBuf += chunk.toString('utf8');
+    let nl: number;
+    while ((nl = outBuf.indexOf('\n')) >= 0) {
+      const line = outBuf.slice(0, nl).trim();
+      outBuf = outBuf.slice(nl + 1);
+      if (line) messages.push(JSON.parse(line));
+    }
+  });
+  const store = new IterationStore({ rootDir: dataDir });
+  const transport = new JsonRpcTransport({ output: out });
+  const sctx = createServerContext({
+    iterationStore: store,
+    logger: new ServerLogger({ stderrMinLevel: null }),
+  });
+  const router = createMcpServerHandler({ transport, serverContext: sctx });
+  const send = async (req: JsonRpcRequest) => router.handleRequest(req);
+
+  await send({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2025-06-18', capabilities: {} },
+  });
+
+  // Record 3 local iterations (v1, v2, v3)
+  writeFileSync(dimsPath, 'h = 12;\n', 'utf8');
+  await send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'preview_openscad', arguments: { filePath: entryPath } } });
+  const r1 = messages.find((m) => m.id === 2)?.result as { structuredContent: { modelKey: string; projectId: string; iterationId: string } };
+
+  writeFileSync(dimsPath, 'h = 18;\n', 'utf8');
+  await send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'preview_openscad', arguments: { filePath: entryPath } } });
+  const r2 = messages.find((m) => m.id === 3)?.result as { structuredContent: { iterationId: string } };
+
+  writeFileSync(dimsPath, 'h = 28;\n', 'utf8');
+  await send({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'preview_openscad', arguments: { filePath: entryPath } } });
+  const r3 = messages.find((m) => m.id === 4)?.result as { structuredContent: { iterationId: string } };
+
+  const modelKey = r1.structuredContent.modelKey;
+  const projectId = r1.structuredContent.projectId;
+
+  // Simulate evicted mesh cache for all 3 stored iterations by removing their .off.gz files
+  for (const iterId of [r1.structuredContent.iterationId, r2.structuredContent.iterationId, r3.structuredContent.iterationId]) {
+    const meshGzPath = join(dataDir, modelKey, 'items', `${iterId}.off.gz`);
+    assert.equal(existsSync(meshGzPath), true, `expected persisted mesh ${meshGzPath}`);
+    unlinkSync(meshGzPath);
+  }
+  assert.equal(store.getIteration(modelKey, r1.structuredContent.iterationId)?.needsRerender, true);
+  assert.equal(store.getIteration(modelKey, r2.structuredContent.iterationId)?.needsRerender, true);
+  assert.equal(store.getIteration(modelKey, r3.structuredContent.iterationId)?.needsRerender, true);
+
+  // Diff v1 -> v3: must check out & re-cache ONLY v1 and v3, leaving v2 untouched!
+  await send({
+    jsonrpc: '2.0',
+    id: 5,
+    method: 'tools/call',
+    params: {
+      name: 'render_scad',
+      arguments: {
+        action: 'diff_iterations',
+        modelKey,
+        projectId,
+        fromIterationId: r1.structuredContent.iterationId,
+        toIterationId: r3.structuredContent.iterationId,
+      },
+    },
+  });
+  const diff1 = messages.find((m) => m.id === 5)?.result as { isError: boolean; structuredContent: { ok: boolean } };
+  assert.equal(diff1.isError, false);
+  assert.equal(diff1.structuredContent.ok, true);
+
+  assert.equal(
+    store.getIteration(modelKey, r1.structuredContent.iterationId)?.needsRerender,
+    false,
+    'diffed operand v1 must be re-cached after checkout'
+  );
+  assert.equal(
+    store.getIteration(modelKey, r3.structuredContent.iterationId)?.needsRerender,
+    false,
+    'diffed operand v3 must be re-cached after checkout'
+  );
+  assert.equal(
+    store.getIteration(modelKey, r2.structuredContent.iterationId)?.needsRerender,
+    true,
+    'non-diffed revision v2 must NOT be checked out or re-rendered'
+  );
+
+  // Second diff v1 -> v3 must hit cache for both operands & CSG diff
+  await send({
+    jsonrpc: '2.0',
+    id: 6,
+    method: 'tools/call',
+    params: {
+      name: 'render_scad',
+      arguments: {
+        action: 'diff_iterations',
+        modelKey,
+        projectId,
+        fromIterationId: r1.structuredContent.iterationId,
+        toIterationId: r3.structuredContent.iterationId,
+      },
+    },
+  });
+  const diff2 = messages.find((m) => m.id === 6)?.result as {
+    isError: boolean;
+    structuredContent: { ok: boolean; cacheHit: boolean; headCacheHit: boolean };
+  };
+  assert.equal(diff2.isError, false);
+  assert.equal(diff2.structuredContent.headCacheHit, true, 'cached v1 operand must report headCacheHit: true');
+  assert.equal(diff2.structuredContent.cacheHit, true, 'repeat diff of cached revisions must report cacheHit: true');
+
+  transport.dispose();
+});
+
+test('viewer.ts revision checkout, diff, and restore flows stay non-blocking and cache checked-out revisions client-side', () => {
   const viewerSrc = readFileSync(resolve(REPO_ROOT, 'src/mcp-app/viewer.ts'), 'utf8');
-  const restoreFnMatch = viewerSrc.match(
-    /async function handleRestoreSelectedIteration\b[\s\S]{0,6500}\n\}/
-  );
-  assert.ok(restoreFnMatch, 'src/mcp-app/viewer.ts must define handleRestoreSelectedIteration');
+
+  const extractFn = (name: string): string => {
+    const m = viewerSrc.match(new RegExp(`async function ${name}\\b[\\s\\S]{0,7000}?\\n\\}`));
+    assert.ok(m, `src/mcp-app/viewer.ts must define ${name}`);
+    return m[0];
+  };
+
+  for (const fnName of [
+    'loadIterationById',
+    'loadIterationDiff',
+    'handleRestoreSelectedIteration',
+    'requestServerDiff',
+  ]) {
+    const body = extractFn(fnName);
+    assert.ok(
+      !body.includes('setSpinner(true'),
+      `${fnName} must never block the 3D/2D viewport with setSpinner(true)`
+    );
+    assert.match(
+      body,
+      /setCheckoutProgressBanner\(\s*true/,
+      `${fnName} must show non-blocking checkout status to the user`
+    );
+  }
+
+  const loadSingleBody = extractFn('loadIterationById');
+  assert.ok(loadSingleBody.includes('getCachedViewerIterationPayload('), 'loadIterationById must reuse cached checked-out revisions');
+  assert.ok(loadSingleBody.includes('cacheViewerIterationPayload('), 'loadIterationById must cache checked-out revisions');
+
+  const loadDiffBody = extractFn('loadIterationDiff');
+  assert.ok(loadDiffBody.includes('getCachedViewerDiffPayload('), 'loadIterationDiff must reuse cached diff results');
+  assert.ok(loadDiffBody.includes('cacheViewerDiffPayload('), 'loadIterationDiff must cache diff results');
+  assert.ok(loadDiffBody.includes('cacheViewerMesh('), 'loadIterationDiff must cache checked-out diff operand meshes');
+
+  const restoreBody = extractFn('handleRestoreSelectedIteration');
   assert.ok(
-    !restoreFnMatch[0].includes('setSpinner(true'),
-    'handleRestoreSelectedIteration must never block the 3D/2D viewport with setSpinner(true)'
-  );
-  assert.ok(
-    restoreFnMatch[0].includes('setCheckoutProgressBanner(true'),
-    'handleRestoreSelectedIteration must display non-blocking checkout progress banner'
-  );
-  assert.ok(
-    restoreFnMatch[0].includes("requestServerRender(true, 'manual', restoreDesc, true)"),
+    restoreBody.includes("requestServerRender(true, 'manual', restoreDesc, true)"),
     'post-checkout re-render must stay non-blocking'
   );
 });

@@ -39,12 +39,126 @@ const execFileAsync = promisify(execFile);
 
 export const GIT_DEFAULT_TIMEOUT_MS = 5000;
 export const GIT_SHOW_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
+export const MAX_GIT_FILE_CACHE_ENTRIES = 64;
+export const MAX_GIT_FILE_CACHE_BYTES = 8 * 1024 * 1024;
+export const MAX_GIT_BUNDLE_CACHE_ENTRIES = 32;
+export const MAX_GIT_BUNDLE_CACHE_BYTES = 32 * 1024 * 1024;
+
+interface CachedGitRefFile {
+  content: string;
+  commitSubject?: string;
+  byteLength: number;
+}
+
+interface CachedGitRefBundle {
+  entryFile: string;
+  content: string;
+  commitSubject?: string;
+  files: WorkspaceFilePayload[];
+  byteLength: number;
+}
+
+const gitRefFileCache = new Map<string, CachedGitRefFile>();
+let gitRefFileCacheBytes = 0;
+
+const gitRefBundleCache = new Map<string, CachedGitRefBundle>();
+let gitRefBundleCacheBytes = 0;
+
+let gitBundleCacheHits = 0;
+let gitBundleCacheMisses = 0;
+
+export function clearGitRefBundleCache(): void {
+  gitRefFileCache.clear();
+  gitRefFileCacheBytes = 0;
+  gitRefBundleCache.clear();
+  gitRefBundleCacheBytes = 0;
+  gitBundleCacheHits = 0;
+  gitBundleCacheMisses = 0;
+}
+
+export function getGitRefBundleCacheStats(): {
+  bundleEntries: number;
+  bundleBytes: number;
+  fileEntries: number;
+  fileBytes: number;
+  hits: number;
+  misses: number;
+} {
+  return {
+    bundleEntries: gitRefBundleCache.size,
+    bundleBytes: gitRefBundleCacheBytes,
+    fileEntries: gitRefFileCache.size,
+    fileBytes: gitRefFileCacheBytes,
+    hits: gitBundleCacheHits,
+    misses: gitBundleCacheMisses,
+  };
+}
+
+function getCachedGitRefFile(key: string): CachedGitRefFile | undefined {
+  const existing = gitRefFileCache.get(key);
+  if (!existing) return undefined;
+  gitRefFileCache.delete(key);
+  gitRefFileCache.set(key, existing);
+  return existing;
+}
+
+function putCachedGitRefFile(key: string, entry: CachedGitRefFile): void {
+  if (entry.byteLength > MAX_GIT_FILE_CACHE_BYTES) return;
+  const prev = gitRefFileCache.get(key);
+  if (prev) {
+    gitRefFileCacheBytes -= prev.byteLength;
+    gitRefFileCache.delete(key);
+  }
+  while (
+    gitRefFileCache.size >= MAX_GIT_FILE_CACHE_ENTRIES ||
+    gitRefFileCacheBytes + entry.byteLength > MAX_GIT_FILE_CACHE_BYTES
+  ) {
+    const oldestKey = gitRefFileCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = gitRefFileCache.get(oldestKey);
+    if (oldest) gitRefFileCacheBytes -= oldest.byteLength;
+    gitRefFileCache.delete(oldestKey);
+  }
+  gitRefFileCache.set(key, entry);
+  gitRefFileCacheBytes += entry.byteLength;
+}
+
+function getCachedGitRefBundle(key: string): CachedGitRefBundle | undefined {
+  const existing = gitRefBundleCache.get(key);
+  if (!existing) return undefined;
+  gitRefBundleCache.delete(key);
+  gitRefBundleCache.set(key, existing);
+  return existing;
+}
+
+function putCachedGitRefBundle(key: string, entry: CachedGitRefBundle): void {
+  if (entry.byteLength > MAX_GIT_BUNDLE_CACHE_BYTES) return;
+  const prev = gitRefBundleCache.get(key);
+  if (prev) {
+    gitRefBundleCacheBytes -= prev.byteLength;
+    gitRefBundleCache.delete(key);
+  }
+  while (
+    gitRefBundleCache.size >= MAX_GIT_BUNDLE_CACHE_ENTRIES ||
+    gitRefBundleCacheBytes + entry.byteLength > MAX_GIT_BUNDLE_CACHE_BYTES
+  ) {
+    const oldestKey = gitRefBundleCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = gitRefBundleCache.get(oldestKey);
+    if (oldest) gitRefBundleCacheBytes -= oldest.byteLength;
+    gitRefBundleCache.delete(oldestKey);
+  }
+  gitRefBundleCache.set(key, entry);
+  gitRefBundleCacheBytes += entry.byteLength;
+}
 
 export type GitRefReadResult =
   | {
       ok: true;
       content: string;
       ref: string;
+      commitSha?: string;
+      cacheHit?: boolean;
       commitSubject?: string;
       repoRoot: string;
       repoRelPath: string;
@@ -54,6 +168,8 @@ export type GitRefReadResult =
 export interface GitRefBundleResult {
   ok: true;
   ref: string;
+  commitSha?: string;
+  cacheHit: boolean;
   label: string;
   content: string;
   commitSubject?: string;
@@ -71,6 +187,7 @@ export interface ResolvedGitHeadSummary {
   summary: IterationSummary;
   sourceCode: string;
   ref: string;
+  commitSha?: string;
   workspaceRoot: string;
   entryFile: string;
   files: WorkspaceFilePayload[];
@@ -87,6 +204,32 @@ function gitIsTextExtension(filePath: string): boolean {
     }
   }
   return false;
+}
+
+/**
+ * Resolves a Git ref (e.g. HEAD, HEAD~1, branch, tag, SHA) to its immutable 40-char commit SHA.
+ */
+export async function resolveGitCommitShaAsync(
+  repoRoot: string,
+  ref = 'HEAD',
+  timeoutMs = GIT_DEFAULT_TIMEOUT_MS
+): Promise<string | null> {
+  const safeRef = ref.trim() || 'HEAD';
+  if (!isValidGitRef(safeRef)) {
+    return null;
+  }
+  try {
+    const { stdout } = await execFileAsync('git', ['rev-parse', '--verify', `${safeRef}^{commit}`], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      maxBuffer: 64 * 1024,
+    });
+    const sha = stdout.trim();
+    return /^[0-9a-f]{40}$/i.test(sha) ? sha.toLowerCase() : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -131,7 +274,8 @@ export async function readBufferAtGitRefAsync(
 }
 
 /**
- * Non-blocking async Git file reader for a validated Git ref (default: HEAD).
+ * Non-blocking async Git file reader for a validated Git ref (default: HEAD),
+ * cached by immutable commit SHA so repeat lookups avoid redundant `git show` / `git log` calls.
  */
 export async function readFileAtGitRefAsync(
   absFilePath: string,
@@ -161,7 +305,27 @@ export async function readFileAtGitRefAsync(
     return { ok: false, reason: 'File path could not be resolved inside the Git repository.' };
   }
 
-  const rawBuf = await readBufferAtGitRefAsync(repoRoot, relPosix, safeRef, timeoutMs);
+  const commitSha = await resolveGitCommitShaAsync(repoRoot, safeRef, timeoutMs);
+  const gitObjectRef = commitSha ?? safeRef;
+  const fileCacheKey = commitSha ? `${repoRoot}\0${commitSha}\0${relPosix}` : null;
+
+  if (fileCacheKey) {
+    const cachedFile = getCachedGitRefFile(fileCacheKey);
+    if (cachedFile) {
+      return {
+        ok: true,
+        content: cachedFile.content,
+        ref: safeRef,
+        commitSha: commitSha ?? undefined,
+        cacheHit: true,
+        repoRoot,
+        repoRelPath: relPosix,
+        ...(cachedFile.commitSubject ? { commitSubject: cachedFile.commitSubject } : {}),
+      };
+    }
+  }
+
+  const rawBuf = await readBufferAtGitRefAsync(repoRoot, relPosix, gitObjectRef, timeoutMs);
   if (!rawBuf) {
     return {
       ok: false,
@@ -172,12 +336,16 @@ export async function readFileAtGitRefAsync(
 
   let commitSubject: string | undefined;
   try {
-    const { stdout: subj } = await execFileAsync('git', ['log', '-1', '--format=%s', safeRef], {
-      cwd: repoRoot,
-      encoding: 'utf8',
-      timeout: timeoutMs,
-      maxBuffer: 256 * 1024,
-    });
+    const { stdout: subj } = await execFileAsync(
+      'git',
+      ['log', '-1', '--format=%s', gitObjectRef],
+      {
+        cwd: repoRoot,
+        encoding: 'utf8',
+        timeout: timeoutMs,
+        maxBuffer: 256 * 1024,
+      }
+    );
     commitSubject = normalizeIterationDescription(subj.trim());
   } catch (err) {
     defaultServerLogger.debug('Optional Git commit subject lookup skipped', {
@@ -187,10 +355,20 @@ export async function readFileAtGitRefAsync(
     });
   }
 
+  if (fileCacheKey) {
+    putCachedGitRefFile(fileCacheKey, {
+      content,
+      commitSubject,
+      byteLength: Buffer.byteLength(content, 'utf8'),
+    });
+  }
+
   return {
     ok: true,
     content,
     ref: safeRef,
+    ...(commitSha ? { commitSha } : {}),
+    cacheHit: false,
     repoRoot,
     repoRelPath: relPosix,
     ...(commitSubject ? { commitSubject } : {}),
@@ -198,34 +376,84 @@ export async function readFileAtGitRefAsync(
 }
 
 /**
- * Binary-safe transitive Git-ref bundle loader:
- * Recursively walks `extractDependencies()` starting from the entry `.scad` file at `<ref>`,
- * reading every referenced dependency (including binary `.stl`/`.3mf`/`.png`/`.dxf` assets)
- * via raw `Buffer` from `git show <ref>:<repoRelPath>` with clear notices for untracked deps.
+ * Binary-safe transitive Git-ref bundle loader with immutable commit-SHA LRU caching:
+ * Checks out ONLY the requested revision and its transitive dependencies on demand,
+ * caching pure-Git bundles by `(repoRoot, commitSha, workspaceRoot, entryFile)` so
+ * already-checked-out revisions are served immediately without re-running `git show`.
  */
 export async function loadGitRefBundleAsync(
   absFilePath: string,
   ref = 'HEAD',
   preloadedLocalBundle?: Pick<LocalFileBundle, 'entryFile' | 'files'> & { workspaceRoot?: string }
 ): Promise<GitRefBundleOutcome> {
-  const gitRes = await readFileAtGitRefAsync(absFilePath, ref);
+  const safeRef = ref.trim() || 'HEAD';
+  if (!isValidGitRef(safeRef)) {
+    return { ok: false, reason: `Invalid Git ref: "${safeRef}"` };
+  }
+
+  let realFile: string;
+  try {
+    realFile = await realpath(absFilePath);
+  } catch {
+    return { ok: false, reason: `OpenSCAD file not found: "${absFilePath}"` };
+  }
+
+  const workspaceRoot =
+    preloadedLocalBundle?.workspaceRoot ?? (await resolveWorkspaceRootAsync(realFile));
+  const entryFile = normalizeVirtualPath(relative(workspaceRoot, realFile).replace(/\\/g, '/'));
+  if (!entryFile) {
+    return { ok: false, reason: 'Entry file could not be resolved inside workspace root.' };
+  }
+
+  const repoRoot = await resolveCachedGitTopLevelAsync(dirname(realFile), GIT_DEFAULT_TIMEOUT_MS);
+  if (!repoRoot) {
+    return { ok: false, reason: 'This .scad file is not inside a Git repository.' };
+  }
+
+  const commitSha = await resolveGitCommitShaAsync(repoRoot, safeRef, GIT_DEFAULT_TIMEOUT_MS);
+  const bundleCacheKey = commitSha
+    ? `${repoRoot}\0${commitSha}\0${workspaceRoot}\0${entryFile}`
+    : null;
+
+  if (bundleCacheKey) {
+    const cachedBundle = getCachedGitRefBundle(bundleCacheKey);
+    if (cachedBundle) {
+      gitBundleCacheHits += 1;
+      const clonedFiles: WorkspaceFilePayload[] = cachedBundle.files.map((f) => ({ ...f }));
+      const [extLibs, projectFonts] = await Promise.all([
+        collectExternalLibraryFilesAsync(clonedFiles, workspaceRoot),
+        collectProjectFontsAsync(workspaceRoot, dirname(realFile)),
+      ]);
+      return {
+        ok: true,
+        ref: safeRef,
+        commitSha: commitSha ?? undefined,
+        cacheHit: true,
+        label: safeRef === 'HEAD' ? 'HEAD' : safeRef,
+        content: cachedBundle.content,
+        ...(cachedBundle.commitSubject ? { commitSubject: cachedBundle.commitSubject } : {}),
+        workspaceRoot,
+        entryFile: cachedBundle.entryFile,
+        files: clonedFiles,
+        libraryFiles: extLibs.libraryFiles,
+        projectFonts,
+        warnings: [...extLibs.warnings],
+      };
+    }
+  }
+
+  gitBundleCacheMisses += 1;
+  const gitRes = await readFileAtGitRefAsync(absFilePath, safeRef);
   if (!gitRes.ok) {
     return gitRes;
   }
 
-  const realFile = await realpath(absFilePath);
-  const workspaceRoot =
-    preloadedLocalBundle?.workspaceRoot ?? (await resolveWorkspaceRootAsync(realFile));
+  const gitObjectRef = gitRes.commitSha ?? commitSha ?? gitRes.ref;
 
   // Determine how workspaceRoot relates to repoRoot (normally identical, or workspaceRoot is inside repoRoot)
   const wsInRepoRel = relative(gitRes.repoRoot, workspaceRoot).replace(/\\/g, '/');
   const workspaceInsideRepo =
     wsInRepoRel === '' || (!wsInRepoRel.startsWith('..') && !wsInRepoRel.startsWith('/'));
-
-  const entryFile = normalizeVirtualPath(relative(workspaceRoot, realFile).replace(/\\/g, '/'));
-  if (!entryFile) {
-    return { ok: false, reason: 'Entry file could not be resolved inside workspace root.' };
-  }
 
   const toRepoRel = (virtualWorkspaceRel: string): string | null => {
     const safeVirtual = normalizeVirtualPath(virtualWorkspaceRel);
@@ -277,7 +505,7 @@ export async function loadGitRefBundleAsync(
         item.prefetchedBuf !== undefined
           ? item.prefetchedBuf
           : item.repoRelPath
-            ? await readBufferAtGitRefAsync(gitRes.repoRoot, item.repoRelPath, gitRes.ref)
+            ? await readBufferAtGitRefAsync(gitRes.repoRoot, item.repoRelPath, gitObjectRef)
             : null;
 
       if (buf !== null) {
@@ -373,7 +601,7 @@ export async function loadGitRefBundleAsync(
           }
           const candRepoRel = toRepoRel(candVirtual);
           if (candRepoRel) {
-            const probe = await readBufferAtGitRefAsync(gitRes.repoRoot, candRepoRel, gitRes.ref);
+            const probe = await readBufferAtGitRefAsync(gitRes.repoRoot, candRepoRel, gitObjectRef);
             if (probe !== null) {
               queue.push({
                 virtualPath: candVirtual,
@@ -411,6 +639,18 @@ export async function loadGitRefBundleAsync(
     }
   }
 
+  // Cache pure-Git bundles by immutable commit SHA (skip caching if mutable untracked fallbacks were used)
+  const resolvedSha = gitRes.commitSha ?? commitSha ?? undefined;
+  if (resolvedSha && bundleCacheKey && warnedUntracked.size === 0 && warnings.length === 0) {
+    putCachedGitRefBundle(bundleCacheKey, {
+      entryFile,
+      content: gitRes.content,
+      commitSubject: gitRes.commitSubject,
+      files: files.map((f) => ({ ...f })),
+      byteLength: totalBytes,
+    });
+  }
+
   const [extLibs, projectFonts] = await Promise.all([
     collectExternalLibraryFilesAsync(files, workspaceRoot),
     collectProjectFontsAsync(workspaceRoot, dirname(realFile)),
@@ -422,6 +662,8 @@ export async function loadGitRefBundleAsync(
   return {
     ok: true,
     ref: gitRes.ref,
+    ...(resolvedSha ? { commitSha: resolvedSha } : {}),
+    cacheHit: false,
     label: gitRes.ref === 'HEAD' ? 'HEAD' : gitRes.ref,
     content: gitRes.content,
     ...(gitRes.commitSubject ? { commitSubject: gitRes.commitSubject } : {}),
@@ -435,7 +677,9 @@ export async function loadGitRefBundleAsync(
 }
 
 /**
- * Resolves the synthetic Git HEAD timeline baseline summary using the unified async Git bundle loader.
+ * Resolves the lightweight synthetic Git HEAD timeline baseline summary WITHOUT eagerly checking out
+ * all transitive dependencies. Full dependency checkout happens strictly on demand when HEAD is
+ * actually diffed, inspected, or restored (and is then cached by immutable commit SHA).
  */
 export async function resolveGitHeadSummaryAsync(
   absFilePath: string | undefined,
@@ -447,30 +691,43 @@ export async function resolveGitHeadSummaryAsync(
   if (!absFilePath || !existsSync(absFilePath)) {
     return null;
   }
-  const gitBundle = await loadGitRefBundleAsync(absFilePath, ref, preloadedLocalBundle);
-  if (!gitBundle.ok) {
+  const gitRes = await readFileAtGitRefAsync(absFilePath, ref);
+  if (!gitRes.ok) {
     return null;
   }
 
+  const realFile = await realpath(absFilePath);
+  const workspaceRoot =
+    preloadedLocalBundle?.workspaceRoot ?? (await resolveWorkspaceRootAsync(realFile));
+  const entryFile =
+    normalizeVirtualPath(relative(workspaceRoot, realFile).replace(/\\/g, '/')) || displayName;
+
+  // Reuse cached full bundle if HEAD was already checked out earlier, otherwise keep lightweight entry-only summary
+  const bundleCacheKey = gitRes.commitSha
+    ? `${gitRes.repoRoot}\0${gitRes.commitSha}\0${workspaceRoot}\0${entryFile}`
+    : null;
+  const cachedFullBundle = bundleCacheKey ? getCachedGitRefBundle(bundleCacheKey) : undefined;
+  const summaryFiles: WorkspaceFilePayload[] = cachedFullBundle
+    ? cachedFullBundle.files.map((f) => ({ ...f }))
+    : [{ path: entryFile, content: gitRes.content, encoding: 'utf8' }];
+
   const headDepsSha256 = computeDepsSha256({
-    entryFile: gitBundle.entryFile,
-    files: gitBundle.files,
-    libraryFiles: gitBundle.libraryFiles,
-    projectFonts: gitBundle.projectFonts,
+    entryFile,
+    files: summaryFiles,
     overrides: {},
   });
 
   const headDescription =
-    normalizeIterationDescription(gitBundle.commitSubject) ??
-    `Git ${gitBundle.ref === 'HEAD' ? 'HEAD' : gitBundle.ref} baseline`;
-  const headParameters = parseCustomizerParameters(gitBundle.content);
+    normalizeIterationDescription(gitRes.commitSubject) ??
+    `Git ${gitRes.ref === 'HEAD' ? 'HEAD' : gitRes.ref} baseline`;
+  const headParameters = parseCustomizerParameters(gitRes.content);
   const { parameterState: headParamState } = buildIterationParameterSnapshot(headParameters, {});
 
   return {
     summary: {
       id: 'git_head',
       index: 0,
-      label: gitBundle.ref === 'HEAD' ? 'HEAD' : gitBundle.ref,
+      label: gitRes.ref === 'HEAD' ? 'HEAD' : gitRes.ref,
       timestamp: 0,
       trigger: 'git_head',
       status: 'ok',
@@ -480,15 +737,16 @@ export async function resolveGitHeadSummaryAsync(
       description: headDescription,
       parameterState: headParamState,
       parameterCount: Object.keys(headParamState).length,
-      hasCachedMesh: false,
+      hasCachedMesh: Boolean(cachedFullBundle),
     },
-    sourceCode: gitBundle.content,
-    ref: gitBundle.ref,
-    workspaceRoot: gitBundle.workspaceRoot,
-    entryFile: gitBundle.entryFile,
-    files: gitBundle.files,
-    libraryFiles: gitBundle.libraryFiles,
-    projectFonts: gitBundle.projectFonts,
-    warnings: gitBundle.warnings,
+    sourceCode: gitRes.content,
+    ref: gitRes.ref,
+    ...(gitRes.commitSha ? { commitSha: gitRes.commitSha } : {}),
+    workspaceRoot,
+    entryFile,
+    files: summaryFiles,
+    libraryFiles: [],
+    projectFonts: [],
+    warnings: [],
   };
 }
