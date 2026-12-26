@@ -342,6 +342,61 @@ export const MCP_TOOLS: readonly ToolDefinition[] = [
     },
   },
   {
+    name: 'list_openscad_libraries',
+    description:
+      'Discover locally installed OpenSCAD libraries (BOSL2, MCAD, OPENSCADPATH, workspace libraries/vendor, .openscad-libs.json, and OS default library folders) and inspect real top-level module/function signatures with file:line references instead of guessing imports.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspacePath: {
+          type: 'string',
+          description:
+            'Optional path to a workspace .scad file or directory so workspace-local libraries/, vendor/, and .openscad-libs.json are included.',
+        },
+        library: {
+          type: 'string',
+          description:
+            'Optional library name filter (e.g. "BOSL2", "MCAD"). When provided, scans top-level module/function signatures in matching libraries.',
+        },
+        query: {
+          type: 'string',
+          description:
+            'Optional case-insensitive substring query matching library names, file paths, or module/function signatures (e.g. "cuboid", "gear").',
+        },
+        includeSymbols: {
+          type: 'boolean',
+          description:
+            'Whether to scan and return top-level module/function signatures with file:line (defaults to true when library or query is provided, false otherwise).',
+        },
+        maxSymbols: {
+          type: 'number',
+          minimum: 1,
+          maximum: 500,
+          description: 'Maximum number of module/function signatures to return (default: 100, max: 500).',
+        },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        searchRoots: { type: 'array' },
+        libraries: { type: 'array' },
+        symbols: { type: 'array' },
+        truncatedSymbols: { type: 'boolean' },
+        durationMs: { type: 'number' },
+      },
+      required: ['ok', 'libraries', 'symbols'],
+      additionalProperties: true,
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
     name: 'view_scad_file',
     description:
       '[Internal MCP App viewer helper — agents should call preview_openscad] Custom Antigravity file viewer for .scad files.',

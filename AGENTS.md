@@ -64,7 +64,8 @@ agy-openscad-extension/
 │   │   ├── exportService.ts         # Modular evaluateScadExport (WASM-first STL/3MF/OBJ/OFF/SVG/DXF/CSG, async Git root, progress & async atomic writes)
 │   │   ├── atomicFs.ts              # Leaf single-source-of-truth for lstat symlink checks, cryptographic-nonce atomic writes (sync/async) & advisory lockfiles
 │   │   ├── pathSecurity.ts          # Unified containment verification, bounded sanitizeOverrides, async bundle caps & true-LRU AuthorizedProjectRegistry
-│   │   ├── gitSource.ts             # Non-blocking async Git subprocess helpers & unified loadGitRefBundleAsync
+│   │   ├── workspaceDeps.ts         # Workspace/Git-root containment, project-local fonts, zero-config OPENSCADPATH discovery/lazy mounting & library symbol scanner
+│   │   ├── gitSource.ts             # Non-blocking async Git subprocess helpers & binary-safe transitive loadGitRefBundleAsync
 │   │   ├── deferredAssets.ts        # Bounded LRU deferred mesh cache & inline 750 KiB diff budget
 │   │   ├── wasmRuntime.ts           # WASM pool/store factories, font loader, 2D fallback & async timeline metadata builder
 │   │   ├── standaloneHtml.ts        # In-memory cached viewer.html loader & sync/async atomic standalone HTML writer
@@ -84,7 +85,7 @@ agy-openscad-extension/
 │       ├── bvh.ts                   # Lazy flat binary midpoint BVH (maxDepth=32, optional clipPlane & in-loop hit filter)
 │       ├── cadMeasure.ts            # Precision 3D CAD measurement (dihedral-filtered snap, circle fit, axis lock, wall thickness, 2-face angle)
 │       ├── protocol.ts              # Shared domain types (Backend, CameraPreset, DiffViewStyle, IterationSummary, LogEntry, etc.)
-│       ├── openscadParser.ts        # Dependency extractor, Customizer parser/updater, log parser
+│       ├── openscadParser.ts        # Dependency extractor, Customizer parser/updater, top-level symbol scanner & log parser
 │       ├── offParser.ts             # ASCII OFF/COFF/NOFF parser, normals, edges, indexed vertices & bounds
 │       ├── math3d.ts                # Z-up Mat4/Vec3 math, OrbitCamera, zero-reset reframe, Möller–Trumbore raycast
 │       ├── geometryDiff.ts          # 3-way CSG & overlay diff tinting, union bounds, Git ref validation, HUD stats
@@ -116,6 +117,7 @@ agy-openscad-extension/
 │   ├── viewerTheme.test.ts          # 13-token Light/Dark bridge, edge contrast & 3-channel clamped Fresnel tests
 │   ├── viewportShortcuts.test.ts    # CAD keyboard shortcuts, strict Numpad isolation, 2D filter & input target guard tests
 │   ├── wasmEngine.test.ts           # SHA-256 LRU cache, key invalidation & live 3-worker CSG/SVG diff pool tests
+│   ├── workspaceDeps.test.ts        # Workspace/Git-root containment, project fonts, OPENSCADPATH lazy mounting, binary Git diffs & list_openscad_libraries tests
 │   └── e2e/                         # Opaque-box 4-tier E2E suite (0 src/* imports; tests built plugin over stdio MCP)
 │       ├── e2eHarness.ts
 │       ├── tier1Features.test.ts
@@ -146,7 +148,7 @@ agy-openscad-extension/
   - 3D renders invoke `--backend=manifold --export-format=off -o /out/model.off /work/<entry>` (preserving per-face `color()` calls).
   - If OpenSCAD reports a 2D top-level object (`Current top level object is not a 3D object`), the server automatically retries with `--export-format=svg -o /out/model.svg` and remembers the 2D hash for direct cache hits.
   - 3-way 3D diffs (`computeThreeWayMeshDiff`) run `intersection()` (`unchanged`), `difference() { B; A; }` (`added`), and `difference() { A; B; }` (`removed`) in parallel across the 3-worker pool via separate `.off` imports, auto-falling back to 2-mesh overlay on non-manifold/degenerate meshes. 2D diffs (`computeTwoWaySvgDiff`) compute 3-channel SVG booleans using `translate([vb.x, vb.y - vb.h]) import(...)` to align OpenSCAD's inverted SVG Y-axis.
-- **Fonts & `text()` Support**: `wasmWorker.ts` mounts `/fonts/fonts.conf` (`FONTS_CONF_XML`) and the bundled DejaVu TTF fonts (`antigravity-plugin/fonts/`) into MEMFS and sets `ENV.FONTCONFIG_FILE = '/fonts/fonts.conf'` via `preRun` so `text()` works out of the box.
+- **Fonts & `text()` Support**: `wasmWorker.ts` mounts `/fonts/fonts.conf` (`FONTS_CONF_XML`), the bundled DejaVu TTF fonts (`antigravity-plugin/fonts/`), and project-local `fonts/*.{ttf,otf}` (`/fonts/project/`) into MEMFS and sets `ENV.FONTCONFIG_FILE = '/fonts/fonts.conf'` via `preRun` so `text()` works out of the box.
 - **Known OpenSCAD WASM Constraints**:
   - `--export-format=png` is **unsupported** (`Unable to create FBO`, no OpenGL driver) and `--export-format=pdf` is disabled (no Cairo).
   - Setting `OPENSCADPATH` after module initialization does **not** work; `wasmWorker.ts` injects `preRunEnv` (including `OPENSCADPATH=/libs` when `libraryFiles` are provided) via Emscripten `preRun`.
@@ -162,8 +164,9 @@ Implements MCP stdio JSON-RPC 2.0 with `io.modelcontextprotocol/ui` and `com.goo
 | Tool | Entrypoint / Visibility | Purpose |
 | --- | --- | --- |
 | `preview_openscad` | `aux_pane` (model + app) | Render workspace `filePath` or inline `code`, record design iterations into `${PLUGIN_DATA}/iterations` (deduped by consecutive `depsSha256`, including error ticks), and return plain-text summary + `structuredContent` (or standalone HTML capped at ≤10 iterations for non-UI CLI clients). Launching manually with `{}` returns a clean `empty: true` state. |
-| `diff_openscad` | `aux_pane` (model + app) | Render 3-way CSG / 2D SVG visual geometry diff comparing a tracked `filePath` against Git `ref` (default `HEAD`, validated by `isValidGitRef()`) or inline `beforeCode`/`afterCode`. |
+| `diff_openscad` | `aux_pane` (model + app) | Render 3-way CSG / 2D SVG visual geometry diff comparing a tracked `filePath` (with binary-safe transitive Git-ref dependencies) against Git `ref` (default `HEAD`, validated by `isValidGitRef()`) or inline `beforeCode`/`afterCode`. |
 | `export_openscad` | model-facing | Export workspace `filePath` or inline `code` directly to binary/ASCII STL, 3MF, OBJ, OFF, SVG, DXF, or CSG using the bundled OpenSCAD WASM runtime right away (with workspace/Git-root symlink containment, format-matching extensions, versioned `<stem>_v<N>[_<view>].<ext>` default filenames, automatic `_YYYYMMDD_hhmmss` suffix when the file already exists unless `overwrite: true`, and atomic writes) — agents use this immediately unless the user explicitly asks for a local OpenSCAD installation. |
+| `list_openscad_libraries` | model-facing (read-only) | Discover locally installed OpenSCAD libraries (`OPENSCADPATH`, `.openscad-libs.json`, `${PLUGIN_DATA}/libraries`, workspace `libraries/`/`vendor/`, and OS default library folders), list entry files, and return real top-level `module`/`function` signatures with `file:line`. |
 | `view_scad_file` | `file` (`.scad`, `visibility: ['app']`) | Custom Antigravity file viewer receiving opaque `antigravity-file://` URIs read via host `resources/read` and saved via `com.google.antigravity/resources/write`. |
 | `render_scad` | `visibility: ['app']` | Consolidated app-only viewer RPC: re-renders/Customizer overrides, `export` (one-click viewer `Export STL` saving `<stem>_v<N>[_<view>].stl` into the authorized workspace, including historical iterations), `deferredMeshId` fetches (`iter:` & RAM cache), `cancel`, `save_snapshot`, `list_iterations`, `get_iteration`, `diff_iterations`, `restore_iteration`, `save_pins`, `get_iteration_diff_context`, and `clear_iterations`. Strictly rejects raw `filePath` and custom `outputPath` arguments. |
 

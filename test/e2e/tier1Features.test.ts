@@ -246,18 +246,25 @@ describe('Tier 1 — Area 1A: Iteration Recording Triggers & Exclusions', () => 
     assert.ok(!errSc.dataText && errSc.deferredMeshId === undefined, 'error tick must not carry mesh data');
   });
 
-  test('T1-R6: Excludes view_scad_file & live slider drags; tools/list exposes exactly 5 tools with consolidated actions', async (t) => {
+  test('T1-R6: Excludes view_scad_file & live slider drags; tools/list exposes exactly 6 tools (4 model-facing + 2 app-only) with consolidated actions', async (t) => {
     const sandbox = createE2eSandbox('t1-r6-');
     t.after(async () => {
       await sandbox.dispose();
     });
     const mcp = await sandbox.startServer({ hostMode: 'ui' });
 
-    // Check tools/list invariant: strictly 5 tools (3 model-facing + 2 app-only), all viewer actions under render_scad
+    // Check tools/list invariant: strictly 6 tools (4 model-facing + 2 app-only), all viewer actions under render_scad
     const tools = await mcp.listTools();
     assert.deepEqual(
       tools.map((tool) => tool.name).sort(),
-      ['diff_openscad', 'export_openscad', 'preview_openscad', 'render_scad', 'view_scad_file'],
+      [
+        'diff_openscad',
+        'export_openscad',
+        'list_openscad_libraries',
+        'preview_openscad',
+        'render_scad',
+        'view_scad_file',
+      ],
       'must not proliferate new visibility: [app] tools',
     );
     const renderScadTool = requireDefined(

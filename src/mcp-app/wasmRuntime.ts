@@ -212,6 +212,7 @@ export async function runOpenScad(params: {
   outputs: WasmOutputSpec[];
   includeSummary?: boolean;
   libraryFiles?: WorkspaceFilePayload[];
+  projectFonts?: WorkspaceFilePayload[];
   preRunEnv?: Record<string, string>;
   timeoutMs?: number;
   supersedeKey?: string;
@@ -240,6 +241,8 @@ export async function serverRenderOffWith2dFallback(params: {
   entryFile: string;
   backend: RenderBackend;
   overrides: Record<string, CustomizerOverrideValue>;
+  libraryFiles?: WorkspaceFilePayload[];
+  projectFonts?: WorkspaceFilePayload[];
   timeoutMs?: number;
   supersedeKey?: string;
   supersedeGroupId?: string;
@@ -254,6 +257,8 @@ export async function serverRenderOffWith2dFallback(params: {
   const precomputedDepsHash = computeDepsSha256({
     entryFile: params.entryFile,
     files: params.files,
+    libraryFiles: params.libraryFiles,
+    projectFonts: params.projectFonts,
     overrides: params.overrides,
   });
   const known2dKey = `${precomputedDepsHash}:${params.backend}`;
@@ -266,6 +271,8 @@ export async function serverRenderOffWith2dFallback(params: {
     backend: params.backend,
     args: [...baseArgs],
     overrides: params.overrides,
+    libraryFiles: params.libraryFiles,
+    projectFonts: params.projectFonts,
     outputs: [{ path: `/out/model.${initialFmt}`, exportFormat: initialFmt }],
     timeoutMs: params.timeoutMs,
     supersedeKey: params.supersedeKey,
@@ -290,6 +297,8 @@ export async function serverRenderOffWith2dFallback(params: {
       backend: params.backend,
       args: [...baseArgs],
       overrides: params.overrides,
+      libraryFiles: params.libraryFiles,
+      projectFonts: params.projectFonts,
       outputs: [{ path: '/out/model.svg', exportFormat: 'svg' }],
       timeoutMs: params.timeoutMs,
       supersedeKey: params.supersedeKey,

@@ -39,6 +39,7 @@ import {
   NODE_RUNTIME_INFO,
   serverResolvePersistedIterationMesh,
 } from './wasmRuntime.ts';
+import { listOpenScadLibrariesAsync } from './workspaceDeps.ts';
 
 export type McpLifecycleState = 'uninitialized' | 'initialized';
 
@@ -372,6 +373,58 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
         onProgress,
       });
       transport.send({ jsonrpc: '2.0', id, result: exportResult });
+      return;
+    }
+
+    if (toolDef.name === 'list_openscad_libraries') {
+      onProgress?.(0, 2, 'Discovering OpenSCAD libraries');
+      const libResult = await listOpenScadLibrariesAsync({
+        workspacePath: typeof args.workspacePath === 'string' ? args.workspacePath : undefined,
+        library: typeof args.library === 'string' ? args.library : undefined,
+        query: typeof args.query === 'string' ? args.query : undefined,
+        includeSymbols: typeof args.includeSymbols === 'boolean' ? args.includeSymbols : undefined,
+        maxSymbols: typeof args.maxSymbols === 'number' ? args.maxSymbols : undefined,
+        logger: sctx.logger,
+      });
+      onProgress?.(2, 2, 'Library discovery complete');
+
+      const lines: string[] = [];
+      if (libResult.libraries.length === 0) {
+        lines.push(
+          `No OpenSCAD libraries discovered across ${libResult.searchRoots.length} existing search root(s) (${libResult.durationMs} ms).`
+        );
+      } else {
+        lines.push(
+          `Discovered ${libResult.libraries.length} OpenSCAD librar${libResult.libraries.length === 1 ? 'y' : 'ies'} across ${libResult.searchRoots.length} root(s) (${libResult.durationMs} ms):`
+        );
+        for (const lib of libResult.libraries) {
+          const previewEntries = lib.entryFiles.slice(0, 4).join(', ');
+          lines.push(
+            `- ${lib.name} (${lib.scadFileCount} .scad file${lib.scadFileCount === 1 ? '' : 's'}, source: ${lib.source}) — entries: ${previewEntries}`
+          );
+        }
+      }
+      if (libResult.symbols.length > 0) {
+        lines.push(
+          `\nMatching top-level symbols (${libResult.symbols.length}${libResult.truncatedSymbols ? ', truncated' : ''}):`
+        );
+        for (const sym of libResult.symbols.slice(0, 30)) {
+          lines.push(`- ${sym.signature}  [${sym.file}:${sym.line}]`);
+        }
+        if (libResult.symbols.length > 30) {
+          lines.push(`... and ${libResult.symbols.length - 30} more in structuredContent.symbols.`);
+        }
+      }
+
+      transport.send({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          isError: false,
+          content: [{ type: 'text', text: lines.join('\n') }],
+          structuredContent: libResult,
+        },
+      });
       return;
     }
   }

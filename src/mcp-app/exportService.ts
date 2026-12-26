@@ -13,7 +13,6 @@ import type { BoundingBox, RenderBackend, WorkspaceFilePayload } from '../shared
 import { resolveGitWorkspaceRootAsync } from './gitSource.ts';
 import { computeModelKey } from './iterationStore.ts';
 import {
-  collectLocalFileBundle,
   resolveContainedTargetPath,
   serverAssertNoSymlinkBelowRoot,
   writeFileAtomicSafeAsync,
@@ -30,6 +29,10 @@ import {
   serverBuildDefineArgs,
   serverWithRuntimeLogs,
 } from './wasmRuntime.ts';
+import {
+  collectExternalLibraryFilesAsync,
+  collectWorkspaceProjectBundleAsync,
+} from './workspaceDeps.ts';
 
 export type ServerExportFormat =
   | 'stl'
@@ -490,6 +493,8 @@ export async function evaluateScadExport(params: {
   const meta = SERVER_EXPORT_FORMAT_META[format];
 
   let files: WorkspaceFilePayload[];
+  let libraryFiles: WorkspaceFilePayload[] = [];
+  let projectFonts: WorkspaceFilePayload[] = [];
   let entryFile: string;
   let displayName: string;
   let realEntryFile: string | undefined;
@@ -497,9 +502,20 @@ export async function evaluateScadExport(params: {
   try {
     params.onProgress?.(0, 3, `Preparing ${meta.label} export`);
     if (params.filePath && params.filePath.trim()) {
-      const bundle = await collectLocalFileBundle(params.filePath);
+      const bundle = await collectWorkspaceProjectBundleAsync(params.filePath, {
+        logger: ctx.logger,
+      });
       files = params.overrideFiles ? params.overrideFiles.files : bundle.files;
       entryFile = params.overrideFiles ? params.overrideFiles.entryFile : bundle.entryFile;
+      if (params.overrideFiles) {
+        const extLibs = await collectExternalLibraryFilesAsync(files, bundle.workspaceRoot, {
+          logger: ctx.logger,
+        });
+        libraryFiles = extLibs.libraryFiles;
+      } else {
+        libraryFiles = bundle.libraryFiles;
+      }
+      projectFonts = bundle.projectFonts;
       displayName = params.displayName?.trim() || basename(bundle.absEntry);
       realEntryFile = bundle.absEntry;
       ctx.authorizedProjects.register(bundle.absEntry);
@@ -507,10 +523,22 @@ export async function evaluateScadExport(params: {
       files = params.overrideFiles.files;
       entryFile = params.overrideFiles.entryFile;
       displayName = params.displayName?.trim() || 'model.scad';
+      const extLibs = await collectExternalLibraryFilesAsync(
+        files,
+        process.env.OPENSCAD_WORKSPACE_ROOT,
+        { logger: ctx.logger }
+      );
+      libraryFiles = extLibs.libraryFiles;
     } else if (typeof params.code === 'string' && params.code.trim().length > 0) {
       entryFile = 'model.scad';
       displayName = params.displayName?.trim() || 'model.scad';
       files = [{ path: entryFile, content: params.code, encoding: 'utf8' }];
+      const extLibs = await collectExternalLibraryFilesAsync(
+        files,
+        process.env.OPENSCAD_WORKSPACE_ROOT,
+        { logger: ctx.logger }
+      );
+      libraryFiles = extLibs.libraryFiles;
     } else {
       const msg =
         'export_openscad requires either filePath (a workspace .scad file) or inline code.';
@@ -557,6 +585,8 @@ export async function evaluateScadExport(params: {
       backend: params.backend,
       args,
       overrides: params.overrides,
+      libraryFiles,
+      projectFonts,
       outputs: [{ path: virtualOutPath, exportFormat: meta.flag }],
       includeSummary: true,
       timeoutMs: params.timeoutMs,

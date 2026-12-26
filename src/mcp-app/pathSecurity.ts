@@ -24,7 +24,6 @@ export const PATH_SEC_TEXT_EXTENSIONS = new Set([
   '.txt',
   '.dat',
   '.svg',
-  '.dxf',
   '.off',
   '.csv',
 ]);
@@ -38,6 +37,7 @@ export const MAX_OVERRIDE_VECTOR_LENGTH = 64;
 
 export interface LocalFileBundle {
   absEntry: string;
+  workspaceRoot: string;
   entryFile: string;
   sourceCode: string;
   files: WorkspaceFilePayload[];
@@ -45,6 +45,7 @@ export interface LocalFileBundle {
 }
 
 export interface CollectLocalFileBundleOptions {
+  workspaceRoot?: string;
   maxFiles?: number;
   maxSingleFileBytes?: number;
   maxTotalBytes?: number;
@@ -217,7 +218,17 @@ export async function collectLocalFileBundle(
   }
 
   const realEntry = await realpath(resolvedEntry);
-  const realRoot = dirname(realEntry);
+  let realRoot = dirname(realEntry);
+  if (options.workspaceRoot) {
+    try {
+      const candidateRoot = await realpath(resolve(options.workspaceRoot));
+      if (await isWithinRealRootAsync(candidateRoot, realEntry)) {
+        realRoot = candidateRoot;
+      }
+    } catch {
+      // Invalid or inaccessible workspaceRoot; fall back to entry directory
+    }
+  }
   const visited = new Set<string>();
   const queue: string[] = [realEntry];
   const files: WorkspaceFilePayload[] = [];
@@ -297,6 +308,7 @@ export async function collectLocalFileBundle(
 
   return {
     absEntry: realEntry,
+    workspaceRoot: realRoot,
     entryFile: relative(realRoot, realEntry).replace(/\\/g, '/'),
     sourceCode: entrySource,
     files,

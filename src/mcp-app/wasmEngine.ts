@@ -62,6 +62,7 @@ export interface WasmRenderRequest {
   outputs: WasmOutputSpec[];
   includeSummary?: boolean;
   libraryFiles?: WorkspaceFilePayload[];
+  projectFonts?: WorkspaceFilePayload[];
   preRunEnv?: Record<string, string>;
   timeoutMs?: number;
   supersedeKey?: string;
@@ -213,6 +214,7 @@ export function computeDepsSha256(params: {
   entryFile: string;
   files: WorkspaceFilePayload[];
   libraryFiles?: WorkspaceFilePayload[];
+  projectFonts?: WorkspaceFilePayload[];
   overrides?: Record<string, CustomizerOverrideValue>;
 }): string {
   const hash = createHash('sha256');
@@ -231,6 +233,15 @@ export function computeDepsSha256(params: {
       hashUpdateField(hash, 'lib.path', f.path);
       hashUpdateField(hash, 'lib.enc', f.encoding);
       hashUpdateField(hash, 'lib.content', f.content);
+    }
+  }
+
+  if (params.projectFonts && params.projectFonts.length > 0) {
+    const sortedFonts = [...params.projectFonts].sort((a, b) => a.path.localeCompare(b.path));
+    for (const f of sortedFonts) {
+      hashUpdateField(hash, 'pfont.path', f.path);
+      hashUpdateField(hash, 'pfont.enc', f.encoding);
+      hashUpdateField(hash, 'pfont.content', f.content);
     }
   }
 
@@ -1169,6 +1180,7 @@ export class WasmWorkerPool {
       outputs: job.request.outputs,
       includeSummary: job.request.includeSummary,
       libraryFiles: job.request.libraryFiles,
+      projectFonts: job.request.projectFonts,
       preRunEnv: job.request.preRunEnv,
     };
     worker.postMessage(payload);
@@ -1217,6 +1229,7 @@ export class WasmWorkerPool {
       entryFile: normalizedReq.entryFile,
       files: normalizedReq.files,
       libraryFiles: normalizedReq.libraryFiles,
+      projectFonts: normalizedReq.projectFonts,
       overrides: normalizedReq.overrides,
     });
     const cacheKey = computeRenderCacheKey({

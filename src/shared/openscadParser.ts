@@ -625,12 +625,20 @@ export function parseOpenScadLogLine(rawLine: string): LogEntry | null {
     severity = 'error';
   }
 
-  // Match OpenSCAD location suffix: `in file /work/foo.scad, line 42` or `in file "./foo.scad", line 42`
+  // Match OpenSCAD location suffix: `in file /work/foo.scad, line 42` or `in file "/libs/BOSL2/std.scad", line 42`
   let file: string | undefined;
   let lineNum: number | undefined;
+  let isLibrary: boolean | undefined;
   const locMatch = line.match(/in file\s+"?([^",]+)"?,\s*line\s+(\d+)/i);
   if (locMatch) {
-    file = normalizeVirtualPath(locMatch[1]) ?? locMatch[1].replace(/^\/work\//, '');
+    const rawLoc = locMatch[1].trim().replace(/\\/g, '/');
+    if (rawLoc.startsWith('/libs/') || rawLoc.startsWith('/__openscad_libs__/')) {
+      isLibrary = true;
+      const strippedLib = rawLoc.replace(/^\/(?:__openscad_libs__|libs)\//, '');
+      file = normalizeVirtualPath(strippedLib) ?? strippedLib;
+    } else {
+      file = normalizeVirtualPath(rawLoc) ?? rawLoc.replace(/^\/work\//, '');
+    }
     lineNum = parseInt(locMatch[2], 10);
   } else {
     const lineOnlyMatch = line.match(/\bline\s+(\d+)\b/i);
@@ -644,7 +652,142 @@ export function parseOpenScadLogLine(rawLine: string): LogEntry | null {
     message: line,
     file,
     line: lineNum,
+    ...(isLibrary ? { isLibrary: true } : {}),
   };
+}
+
+export interface OpenScadSymbolInfo {
+  kind: 'module' | 'function';
+  name: string;
+  signature: string;
+  line: number;
+}
+
+/**
+ * Extracts top-level OpenSCAD `module` and `function` declarations from `.scad` source
+ * using `stripCommentsPreservingStrings` (preserving exact 1-based line numbers and
+ * ignoring comments, string literals, and nested helper declarations).
+ */
+export function extractOpenScadTopLevelSymbols(source: string): OpenScadSymbolInfo[] {
+  if (!source) {
+    return [];
+  }
+  const withoutComments = stripCommentsPreservingStrings(source, false);
+  const maskedStrings = stripCommentsPreservingStrings(source, true);
+  const symbols: OpenScadSymbolInfo[] = [];
+  const seen = new Set<string>();
+
+  const len = maskedStrings.length;
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let lineNum = 1;
+
+  for (let i = 0; i < len; i++) {
+    const ch = maskedStrings[i];
+    if (ch === '\n') {
+      lineNum++;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth++;
+      continue;
+    }
+    if (ch === '}') {
+      if (braceDepth > 0) braceDepth--;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth++;
+      continue;
+    }
+    if (ch === ')') {
+      if (parenDepth > 0) parenDepth--;
+      continue;
+    }
+
+    if (braceDepth !== 0 || parenDepth !== 0) {
+      continue;
+    }
+
+    // Check word boundary before `module` or `function`
+    const prev = i > 0 ? maskedStrings[i - 1] : '';
+    if (prev && /[A-Za-z0-9_$]/.test(prev)) {
+      continue;
+    }
+
+    let kind: 'module' | 'function' | null = null;
+    if (maskedStrings.startsWith('module', i) && !/[A-Za-z0-9_$]/.test(maskedStrings[i + 6] ?? '')) {
+      kind = 'module';
+    } else if (
+      maskedStrings.startsWith('function', i) &&
+      !/[A-Za-z0-9_$]/.test(maskedStrings[i + 8] ?? '')
+    ) {
+      kind = 'function';
+    }
+    if (!kind) {
+      continue;
+    }
+
+    const declLine = lineNum;
+    let j = i + kind.length;
+    while (j < len && /\s/.test(maskedStrings[j])) {
+      j++;
+    }
+    const nameStart = j;
+    while (j < len && /[A-Za-z0-9_$]/.test(maskedStrings[j])) {
+      j++;
+    }
+    const name = maskedStrings.slice(nameStart, j);
+    if (!name) {
+      continue;
+    }
+    while (j < len && /\s/.test(maskedStrings[j])) {
+      j++;
+    }
+    if (maskedStrings[j] !== '(') {
+      continue;
+    }
+
+    const openParen = j;
+    let pDepth = 1;
+    j++;
+    while (j < len && pDepth > 0) {
+      const c = maskedStrings[j];
+      if (c === '(') pDepth++;
+      else if (c === ')') pDepth--;
+      j++;
+    }
+    if (pDepth !== 0) {
+      continue;
+    }
+
+    const closeParen = j - 1;
+    const rawParams = withoutComments
+      .slice(openParen + 1, closeParen)
+      .replace(/\s+/g, ' ')
+      .trim();
+    const signature = `${kind} ${name}(${rawParams})`;
+    const key = `${kind}:${name}:${declLine}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      symbols.push({
+        kind,
+        name,
+        signature,
+        line: declLine,
+      });
+    }
+
+    // Advance loop index to just before closeParen while maintaining exact lineNum
+    for (let k = i; k < closeParen; k++) {
+      if (maskedStrings[k] === '\n') {
+        lineNum++;
+      }
+    }
+    i = closeParen;
+  }
+
+  return symbols;
 }
 
 const OPENSCAD_VIEW_PARAM_NAMES = ['view', 'view_mode'] as const;
