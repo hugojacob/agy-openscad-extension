@@ -3087,6 +3087,87 @@ body.theme-light .history-migration-spinner {
   border-top-color: #0284c7;
 }
 
+/* Non-blocking version history checkout indicator (banner, HUD pill & button) */
+.history-checkout-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: #fde68a;
+  background: rgba(217, 119, 6, 0.16);
+  border-bottom: 1px solid rgba(245, 158, 11, 0.42);
+  flex-shrink: 0;
+}
+
+.history-checkout-spinner {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border: 2px solid rgba(245, 158, 11, 0.34);
+  border-top-color: #f59e0b;
+  border-radius: 50%;
+  animation: spin 0.75s linear infinite;
+  flex-shrink: 0;
+}
+
+.history-checkout-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.hud-checkout-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  color: #fde68a;
+  background: rgba(30, 27, 22, 0.86);
+  border: 1px solid rgba(245, 158, 11, 0.52);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
+  pointer-events: none;
+  max-width: 320px;
+}
+
+.hud-checkout-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.timeline-restore-btn.checking-out {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  opacity: 0.9;
+  cursor: progress;
+}
+
+:root[data-theme='light'] .history-checkout-banner,
+body.theme-light .history-checkout-banner {
+  color: #92400e;
+  background: rgba(245, 158, 11, 0.14);
+  border-bottom-color: rgba(217, 119, 6, 0.34);
+}
+
+:root[data-theme='light'] .history-checkout-spinner,
+body.theme-light .history-checkout-spinner {
+  border-color: rgba(217, 119, 6, 0.26);
+  border-top-color: #d97706;
+}
+
+:root[data-theme='light'] .hud-checkout-pill,
+body.theme-light .hud-checkout-pill {
+  color: #92400e;
+  background: rgba(255, 251, 235, 0.94);
+  border-color: rgba(217, 119, 6, 0.46);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.1);
+}
+
 /* Missing historical metadata callout inside Params panel */
 .param-missing-metadata-note {
   margin: 4px 0 10px;

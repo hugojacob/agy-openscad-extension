@@ -112,8 +112,9 @@ async function executeWorkerJob(job: WasmWorkerJob): Promise<WasmWorkerJobResult
     });
     initFailure.catch(() => {});
 
+    const hasProjectFonts = Boolean(job.projectFonts && job.projectFonts.length > 0);
     const envToInject: Record<string, string> = {};
-    if (initData.fonts.length > 0) {
+    if (initData.fonts.length > 0 || hasProjectFonts) {
       envToInject.FONTCONFIG_FILE = '/fonts/fonts.conf';
     }
     if (job.libraryFiles && job.libraryFiles.length > 0) {
@@ -161,13 +162,17 @@ async function executeWorkerJob(job: WasmWorkerJob): Promise<WasmWorkerJobResult
       }
     }
 
-    // Mount Fontconfig + TTF fonts so OpenSCAD text() renders cleanly in WASM
-    if (initData.fonts.length > 0) {
+    // Mount Fontconfig + bundled DejaVu + project-local TTF/OTF fonts so text() renders cleanly in WASM
+    if (initData.fonts.length > 0 || hasProjectFonts) {
       instance.FS.mkdirTree('/fonts');
       instance.FS.mkdirTree('/tmp/fc-cache');
       instance.FS.writeFile('/fonts/fonts.conf', initData.fontsConfXml);
       for (const font of initData.fonts) {
         instance.FS.writeFile(`/fonts/${font.name}`, font.bytes);
+      }
+      if (job.projectFonts && job.projectFonts.length > 0) {
+        instance.FS.mkdirTree('/fonts/project');
+        mountVirtualFiles(instance.FS, '/fonts/project', job.projectFonts);
       }
     }
 

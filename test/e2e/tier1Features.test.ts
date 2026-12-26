@@ -246,18 +246,25 @@ describe('Tier 1 — Area 1A: Iteration Recording Triggers & Exclusions', () => 
     assert.ok(!errSc.dataText && errSc.deferredMeshId === undefined, 'error tick must not carry mesh data');
   });
 
-  test('T1-R6: Excludes view_scad_file & live slider drags; tools/list exposes exactly 5 tools with consolidated actions', async (t) => {
+  test('T1-R6: Excludes view_scad_file & live slider drags; tools/list exposes exactly 6 tools (4 model-facing + 2 app-only) with consolidated actions', async (t) => {
     const sandbox = createE2eSandbox('t1-r6-');
     t.after(async () => {
       await sandbox.dispose();
     });
     const mcp = await sandbox.startServer({ hostMode: 'ui' });
 
-    // Check tools/list invariant: strictly 5 tools (3 model-facing + 2 app-only), all viewer actions under render_scad
+    // Check tools/list invariant: strictly 6 tools (4 model-facing + 2 app-only), all viewer actions under render_scad
     const tools = await mcp.listTools();
     assert.deepEqual(
       tools.map((tool) => tool.name).sort(),
-      ['diff_openscad', 'export_openscad', 'preview_openscad', 'render_scad', 'view_scad_file'],
+      [
+        'diff_openscad',
+        'export_openscad',
+        'list_openscad_libraries',
+        'preview_openscad',
+        'render_scad',
+        'view_scad_file',
+      ],
       'must not proliferate new visibility: [app] tools',
     );
     const renderScadTool = requireDefined(
@@ -559,6 +566,84 @@ describe('Tier 1 — Area 1B: Model Scoping, Git HEAD, Persistence & Restore', (
     assert.equal(restoreRes.structuredContent.ok, true);
     assert.equal(restoreRes.structuredContent.restored, true);
     assert.equal(readFileSync(filePath, 'utf8'), BOX_BASE, 'disk file must match v1 source verbatim');
+  });
+
+  test('T1-P7: restore_iteration checks out revision with ALL dependencies (parent-relative .scad) and non-blocking checkout UI', async (t) => {
+    const sandbox = createE2eSandbox('t1-p7-');
+    t.after(async () => {
+      await sandbox.dispose();
+    });
+    const repo = sandbox.createGitRepo('checkout-deps');
+
+    const dimsV1 = 'base_h = 10;\n';
+    const dimsV2 = 'base_h = 26;\n';
+    const entryV1 = 'include <../common/dims.scad>\ncube([16, 16, base_h]);\n';
+    const entryV2 = 'include <../common/dims.scad>\ncube([24, 16, base_h]);\n';
+
+    const dimsPath = repo.writeFile('common/dims.scad', dimsV1);
+    const entryPath = repo.writeFile('parts/enclosure.scad', entryV1);
+    repo.commitAll('Initial multi-file enclosure');
+
+    const mcp = await sandbox.startServer({ hostMode: 'ui' });
+    const r1 = await mcp.previewOpenScad({ filePath: entryPath });
+    assert.equal(r1.isError, false, `r1 failed: ${r1.text}`);
+
+    repo.writeFile('common/dims.scad', dimsV2);
+    repo.writeFile('parts/enclosure.scad', entryV2);
+    const r2 = await mcp.previewOpenScad({ filePath: entryPath });
+    assert.equal(r2.isError, false, `r2 failed: ${r2.text}`);
+
+    const modelKey = requireModelKey(r2.structuredContent);
+    const projectId = requireProjectId(r2.structuredContent);
+    const allIterations = requireIterations(r2.structuredContent, 2);
+    const recorded = allIterations.filter((it) => it.trigger !== 'git_head');
+    assert.equal(recorded.length, 2, 'expected 2 recorded iterations (v1, v2)');
+    const v1 = recorded[0];
+    const v2 = recorded[1];
+
+    const checkoutRes = await mcp.renderScad({
+      action: 'restore_iteration',
+      modelKey,
+      projectId,
+      iterationId: v1.id,
+      expectedCurrentDepsSha256: v2.depsSha256,
+    });
+    assert.equal(checkoutRes.isError, false, `multi-file checkout failed: ${checkoutRes.text}`);
+    assert.equal(checkoutRes.structuredContent.restored, true);
+    assert.deepEqual(
+      checkoutRes.structuredContent.restoredFiles,
+      ['common/dims.scad', 'parts/enclosure.scad'],
+      'checkout must report both entry file and parent-relative dependency'
+    );
+    assert.equal(readFileSync(entryPath, 'utf8'), entryV1, 'entry file must match v1 verbatim');
+    assert.equal(readFileSync(dimsPath, 'utf8'), dimsV1, 'included dependency must be checked out to v1 verbatim');
+
+    // Verify built viewer.html implements non-blocking checkout feedback (bundler & minify-safe contracts)
+    const resources = await mcp.readResource('ui://openscad/viewer.html');
+    const viewerHtml = String(resources[0]?.text ?? '');
+    assert.ok(viewerHtml.includes('id="history-checkout-banner"'), 'viewer must include #history-checkout-banner');
+    assert.ok(viewerHtml.includes('id="hud-checkout-pill"'), 'viewer must include non-blocking #hud-checkout-pill');
+    assert.match(
+      viewerHtml,
+      /\.hud-checkout-pill[\s\S]{0,400}pointer-events:\s*none/,
+      '#hud-checkout-pill must have pointer-events: none so viewport clicks pass through'
+    );
+    assert.ok(
+      viewerHtml.includes('Checking out '),
+      'viewer must show explicit checkout status text to the user'
+    );
+    assert.ok(
+      viewerHtml.includes('and its dependencies'),
+      'viewer must inform the user that revision dependencies are being checked out'
+    );
+    assert.ok(
+      viewerHtml.includes('checking-out'),
+      'viewer must style the restore button with an inline checking-out state'
+    );
+    assert.ok(
+      !viewerHtml.includes('Restoring '),
+      'viewer must not fall back to the legacy blocking "Restoring ..." full-screen spinner copy'
+    );
   });
 });
 

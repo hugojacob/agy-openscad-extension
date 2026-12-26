@@ -32,6 +32,7 @@ export interface WasmWorkerJob {
   outputs: WasmOutputSpec[];
   includeSummary?: boolean;
   libraryFiles?: WorkspaceFilePayload[];
+  projectFonts?: WorkspaceFilePayload[];
   preRunEnv?: Record<string, string>;
 }
 

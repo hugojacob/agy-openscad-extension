@@ -36,6 +36,7 @@ export interface LogEntry {
   message: string;
   file?: string;
   line?: number;
+  isLibrary?: boolean;
 }
 
 export interface BoundingBox {

@@ -199,7 +199,7 @@ test('P0: MCP lifecycle gate rejects pre-init calls (-32002), allows pre-init pi
     assert.deepEqual(byId.get(7)?.result, {});
 
     const tools = (byId.get(8)?.result as { tools: typeof MCP_TOOLS }).tools;
-    assert.equal(tools.length, 5);
+    assert.equal(tools.length, 6);
     for (const tool of tools) {
       assert.equal(tool.outputSchema.type, 'object', `${tool.name} must declare outputSchema`);
     }

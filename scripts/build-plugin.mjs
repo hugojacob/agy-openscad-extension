@@ -385,6 +385,10 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
             <span id="hud-stats" class="hud-meta">Ready</span>
             <span id="hud-change-desc" class="hud-change-desc hidden"></span>
           </div>
+          <div id="hud-checkout-pill" class="hud hud-checkout-pill hidden" role="status" aria-live="polite">
+            <span class="history-checkout-spinner" aria-hidden="true"></span>
+            <span id="hud-checkout-text" class="hud-checkout-text">Checking out revision&hellip;</span>
+          </div>
           <div id="hud-measure" class="hud hud-measure hidden" role="region" aria-label="Precision CAD Measurement">
             <div class="meas-top-row">
               <div class="meas-seg" role="group" aria-label="Measure mode">
@@ -604,6 +608,10 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
         <div id="history-migration-banner" class="history-migration-banner hidden" role="status" aria-live="polite">
           <span class="history-migration-spinner" aria-hidden="true"></span>
           <span id="history-migration-text" class="history-migration-text">Converting history metadata in background&hellip;</span>
+        </div>
+        <div id="history-checkout-banner" class="history-checkout-banner hidden" role="status" aria-live="polite">
+          <span class="history-checkout-spinner" aria-hidden="true"></span>
+          <span id="history-checkout-text" class="history-checkout-text">Checking out version and dependencies&hellip;</span>
         </div>
         <div id="history-diff-notes" class="history-diff-notes hidden" aria-live="polite"></div>
         <div id="timeline-track-scroll" class="drawer-body history-scroll">

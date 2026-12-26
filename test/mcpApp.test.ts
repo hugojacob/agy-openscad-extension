@@ -1427,17 +1427,24 @@ function openMcpSession(serverPath: string, extraEnv: NodeJS.ProcessEnv = {}) {
   return { call, callTool, close };
 }
 
-test('mcp-server exposes strictly 5 tools with all 12 consolidated render_scad actions and parameter schemas', async () => {
+test('mcp-server exposes strictly 6 tools (4 model-facing + 2 app-only) with all 12 consolidated render_scad actions and parameter schemas', async () => {
   const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
   const session = openMcpSession(serverPath);
   try {
     await session.call('initialize', { protocolVersion: '2025-03-26' });
     const listResp = await session.call('tools/list', {});
     const tools = (listResp.result as { tools: Array<Record<string, unknown>> }).tools;
-    assert.equal(tools.length, 5, 'Strictly 5 tools must be exposed (zero new visibility:app tools)');
+    assert.equal(tools.length, 6, 'Strictly 6 tools must be exposed (zero new visibility:app tools)');
     assert.deepEqual(
       tools.map((t) => t.name),
-      ['preview_openscad', 'diff_openscad', 'export_openscad', 'view_scad_file', 'render_scad']
+      [
+        'preview_openscad',
+        'diff_openscad',
+        'export_openscad',
+        'list_openscad_libraries',
+        'view_scad_file',
+        'render_scad',
+      ]
     );
 
     const renderTool = tools.find((t) => t.name === 'render_scad')!;

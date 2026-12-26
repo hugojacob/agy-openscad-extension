@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 // Licensed under the MIT License. See LICENSE for details.
 
-import { dirname } from 'node:path';
+import { basename, dirname } from 'node:path';
 import {
   computeThreeWayDiffStats,
   formatSignedDelta,
@@ -29,10 +29,7 @@ import type {
 import { serverApplyDiffInlineBudget } from './deferredAssets.ts';
 import { loadGitRefBundleAsync } from './gitSource.ts';
 import { computeModelKey } from './iterationStore.ts';
-import {
-  collectLocalFileBundle,
-  type LocalFileBundle,
-} from './pathSecurity.ts';
+import type { LocalFileBundle } from './pathSecurity.ts';
 import {
   getDefaultServerContext,
   type ProgressReporter,
@@ -50,7 +47,6 @@ import {
 import type { CustomizerOverrideValue } from './wasmEngine.ts';
 import {
   NODE_RUNTIME_INFO,
-  getIterationStore,
   getWasmPool,
   runOpenScad,
   serverBuildDefineArgs,
@@ -58,11 +54,19 @@ import {
   serverRenderOffWith2dFallback,
   serverWithRuntimeLogs,
 } from './wasmRuntime.ts';
+import {
+  collectExternalLibraryFilesAsync,
+  collectProjectFontsAsync,
+  collectWorkspaceProjectBundleAsync,
+  resolveWorkspaceRootAsync,
+} from './workspaceDeps.ts';
 
 export interface ServerDiffScadSource {
   files: WorkspaceFilePayload[];
   entryFile: string;
   overrides?: Record<string, CustomizerOverrideValue>;
+  libraryFiles?: WorkspaceFilePayload[];
+  projectFonts?: WorkspaceFilePayload[];
 }
 
 export interface DiffComputationOutcome {
@@ -110,8 +114,11 @@ export interface ResolvedDiffOperand {
   dataText?: string;
   files?: WorkspaceFilePayload[];
   entryFile?: string;
+  libraryFiles?: WorkspaceFilePayload[];
+  projectFonts?: WorkspaceFilePayload[];
   hasCachedMesh: boolean;
   cacheHit: boolean;
+  gitBundleCacheHit?: boolean;
   persisted: boolean;
 }
 
@@ -201,6 +208,8 @@ export async function serverExecuteDiffComputation(params: {
             'export-3mf/decimal-precision=16',
           ],
           overrides: src.overrides,
+          libraryFiles: src.libraryFiles,
+          projectFonts: src.projectFonts,
           outputs: [{ path: '/out/model.3mf', exportFormat: '3mf' }],
           timeoutMs: params.timeoutMs,
           supersedeKey: params.supersedeKey,
@@ -394,6 +403,11 @@ export async function evaluateScadDiff(params: {
   let headSource = '';
   let currentFiles: WorkspaceFilePayload[] = [];
   let headFiles: WorkspaceFilePayload[] = [];
+  let currentLibraryFiles: WorkspaceFilePayload[] = [];
+  let headLibraryFiles: WorkspaceFilePayload[] = [];
+  let currentProjectFonts: WorkspaceFilePayload[] = [];
+  let headProjectFonts: WorkspaceFilePayload[] = [];
+  let diffWarningLogs: LogEntry[] = [];
   let projectId: string | undefined = params.projectId;
   let absEntry: string | undefined;
   let localBundle: LocalFileBundle | undefined;
@@ -410,15 +424,23 @@ export async function evaluateScadDiff(params: {
     }
 
     if (resolvedFilePath) {
-      localBundle = await collectLocalFileBundle(resolvedFilePath);
-      absEntry = localBundle.absEntry;
-      entryFile = localBundle.entryFile;
-      currentSource = localBundle.sourceCode;
-      currentFiles = localBundle.files;
-      displayName = params.displayName || entryFile;
-      projectId = ctx.authorizedProjects.register(localBundle.absEntry);
+      const wsBundle = await collectWorkspaceProjectBundleAsync(resolvedFilePath, {
+        logger: ctx.logger,
+      });
+      localBundle = wsBundle;
+      absEntry = wsBundle.absEntry;
+      entryFile = wsBundle.entryFile;
+      currentSource = wsBundle.sourceCode;
+      currentFiles = wsBundle.files;
+      currentLibraryFiles = wsBundle.libraryFiles;
+      currentProjectFonts = wsBundle.projectFonts;
+      for (const w of wsBundle.warnings) {
+        diffWarningLogs.push({ severity: 'warning', message: w });
+      }
+      displayName = params.displayName || basename(wsBundle.absEntry);
+      projectId = ctx.authorizedProjects.register(wsBundle.absEntry);
 
-      const gitBundle = await loadGitRefBundleAsync(localBundle.absEntry, requestedRef, localBundle);
+      const gitBundle = await loadGitRefBundleAsync(wsBundle.absEntry, requestedRef, wsBundle);
       if (!gitBundle.ok) {
         return {
           isError: true,
@@ -438,6 +460,11 @@ export async function evaluateScadDiff(params: {
       headSource = gitBundle.content;
       headDescription = gitBundle.commitSubject ?? `Git ${gitBundle.ref} baseline`;
       headFiles = gitBundle.files;
+      headLibraryFiles = gitBundle.libraryFiles;
+      headProjectFonts = gitBundle.projectFonts;
+      for (const w of gitBundle.warnings) {
+        diffWarningLogs.push({ severity: 'warning', message: w });
+      }
     } else if (typeof params.beforeCode === 'string' && typeof params.afterCode === 'string') {
       headRef = params.ref?.trim() || 'Before';
       headDescription = headRef === 'Before' ? 'Before snippet' : `${headRef} baseline`;
@@ -445,6 +472,19 @@ export async function evaluateScadDiff(params: {
       headSource = params.beforeCode;
       currentFiles = [{ path: entryFile, content: currentSource, encoding: 'utf8' }];
       headFiles = [{ path: entryFile, content: headSource, encoding: 'utf8' }];
+      const [curLibs, headLibs] = await Promise.all([
+        collectExternalLibraryFilesAsync(currentFiles, process.env.OPENSCAD_WORKSPACE_ROOT, {
+          logger: ctx.logger,
+        }),
+        collectExternalLibraryFilesAsync(headFiles, process.env.OPENSCAD_WORKSPACE_ROOT, {
+          logger: ctx.logger,
+        }),
+      ]);
+      currentLibraryFiles = curLibs.libraryFiles;
+      headLibraryFiles = headLibs.libraryFiles;
+      for (const w of [...curLibs.warnings, ...headLibs.warnings]) {
+        diffWarningLogs.push({ severity: 'warning', message: w });
+      }
     } else {
       return {
         isError: false,
@@ -476,6 +516,8 @@ export async function evaluateScadDiff(params: {
         entryFile,
         backend,
         overrides,
+        libraryFiles: currentLibraryFiles,
+        projectFonts: currentProjectFonts,
         timeoutMs: params.timeoutMs,
         supersedeKey: params.supersedeKey,
         supersedeGroupId: renderGroupId,
@@ -487,6 +529,8 @@ export async function evaluateScadDiff(params: {
         entryFile,
         backend,
         overrides,
+        libraryFiles: headLibraryFiles,
+        projectFonts: headProjectFonts,
         timeoutMs: params.timeoutMs,
         supersedeKey: params.supersedeKey,
         supersedeGroupId: renderGroupId,
@@ -523,7 +567,7 @@ export async function evaluateScadDiff(params: {
           displayName,
           sourceCode: currentSource,
           projectId,
-          logs: currentRender.logs,
+          logs: [...diffWarningLogs, ...currentRender.logs],
           durationMs: Math.round(performance.now() - start),
         },
       };
@@ -554,7 +598,7 @@ export async function evaluateScadDiff(params: {
           displayName,
           sourceCode: currentSource,
           projectId,
-          logs: [...currentRender.logs, ...headRender.logs],
+          logs: [...diffWarningLogs, ...currentRender.logs, ...headRender.logs],
           durationMs: Math.round(performance.now() - start),
         },
       };
@@ -572,7 +616,7 @@ export async function evaluateScadDiff(params: {
           displayName,
           sourceCode: currentSource,
           projectId,
-          logs: [{ severity: 'error' as const, message: errText }],
+          logs: [...diffWarningLogs, { severity: 'error' as const, message: errText }],
           durationMs: Math.round(performance.now() - start),
         },
       };
@@ -589,8 +633,20 @@ export async function evaluateScadDiff(params: {
       requestedMode,
       beforeText: headText,
       afterText: currentText,
-      beforeScad: { files: headFiles, entryFile, overrides },
-      afterScad: { files: currentFiles, entryFile, overrides },
+      beforeScad: {
+        files: headFiles,
+        entryFile,
+        overrides,
+        libraryFiles: headLibraryFiles,
+        projectFonts: headProjectFonts,
+      },
+      afterScad: {
+        files: currentFiles,
+        entryFile,
+        overrides,
+        libraryFiles: currentLibraryFiles,
+        projectFonts: currentProjectFonts,
+      },
       backend,
       timeoutMs: params.timeoutMs,
       supersedeKey: params.supersedeKey,
@@ -613,14 +669,19 @@ export async function evaluateScadDiff(params: {
           displayName,
           sourceCode: currentSource,
           projectId,
-          logs: [...currentRender.logs, ...headRender.logs, ...diffComp.logs],
+          logs: [...diffWarningLogs, ...currentRender.logs, ...headRender.logs, ...diffComp.logs],
           durationMs,
         },
       };
     }
 
     params.onProgress?.(3, 4, 'Packaging diff geometry');
-    const combinedLogs = [...currentRender.logs, ...headRender.logs, ...diffComp.logs];
+    const combinedLogs = [
+      ...diffWarningLogs,
+      ...currentRender.logs,
+      ...headRender.logs,
+      ...diffComp.logs,
+    ];
     const parameters = parseCustomizerParameters(currentSource);
     const budget = serverApplyDiffInlineBudget(
       {
@@ -871,6 +932,7 @@ export async function serverLoadIterationOperand(params: {
   supersedeGroupId?: string;
   requestKey?: string;
   rpcRequestId?: string | number;
+  serverContext?: ServerContext;
 }): Promise<ResolvedDiffOperand> {
   if (params.iterationId === 'git_head') {
     if (!params.absEntry) {
@@ -886,12 +948,18 @@ export async function serverLoadIterationOperand(params: {
       entryFile: gitBundle.entryFile,
       backend: params.backend,
       overrides: {},
+      libraryFiles: gitBundle.libraryFiles,
+      projectFonts: gitBundle.projectFonts,
       timeoutMs: params.timeoutMs,
       supersedeKey: params.supersedeKey,
       supersedeGroupId: params.supersedeGroupId,
       requestKey: params.requestKey,
       rpcRequestId: params.rpcRequestId,
     });
+    const gitWarnLogs: LogEntry[] = gitBundle.warnings.map((message) => ({
+      severity: 'warning',
+      message,
+    }));
 
     const parameters = parseCustomizerParameters(gitBundle.content);
     const { parameterState: headParameterState } = buildIterationParameterSnapshot(parameters, {});
@@ -916,12 +984,12 @@ export async function serverLoadIterationOperand(params: {
         description: headDescription,
         mode: rendered.mode,
         format: rendered.format,
-        displayName: gitBundle.entryFile,
+        displayName: basename(params.absEntry) || gitBundle.entryFile,
         sourceCode: gitBundle.content,
         parameters,
         overrides: {},
         parameterState: headParameterState,
-        logs: rendered.result.logs,
+        logs: [...gitWarnLogs, ...rendered.result.logs],
         errorSummary: errText,
         depsSha256: rendered.result.depsSha256,
         hasCachedMesh: false,
@@ -949,25 +1017,28 @@ export async function serverLoadIterationOperand(params: {
       description: headDescription,
       mode: rendered.mode,
       format: rendered.format,
-      displayName: gitBundle.entryFile,
+      displayName: basename(params.absEntry) || gitBundle.entryFile,
       sourceCode: gitBundle.content,
       parameters,
       overrides: {},
       parameterState: headParameterState,
       bounds,
       triangleCount,
-      logs: rendered.result.logs,
+      logs: [...gitWarnLogs, ...rendered.result.logs],
       depsSha256: rendered.result.depsSha256,
       dataText,
       files: gitBundle.files,
       entryFile: gitBundle.entryFile,
-      hasCachedMesh: false,
+      libraryFiles: gitBundle.libraryFiles,
+      projectFonts: gitBundle.projectFonts,
+      hasCachedMesh: rendered.result.cacheHit,
       cacheHit: rendered.result.cacheHit,
+      gitBundleCacheHit: gitBundle.cacheHit,
       persisted: false,
     };
   }
 
-  const store = getIterationStore();
+  const store = (params.serverContext ?? getDefaultServerContext()).getIterationStore();
   const loaded = store.getIteration(params.modelKey, params.iterationId);
   if (!loaded) {
     throw new Error(`Iteration "${params.iterationId}" not found for model "${params.modelKey}".`);
@@ -1027,11 +1098,23 @@ export async function serverLoadIterationOperand(params: {
     };
   }
 
+  const iterWsRoot = params.absEntry
+    ? await resolveWorkspaceRootAsync(params.absEntry).catch(() => dirname(params.absEntry!))
+    : process.env.OPENSCAD_WORKSPACE_ROOT;
+  const [iterExtLibs, iterProjectFonts] = await Promise.all([
+    collectExternalLibraryFilesAsync(loaded.files, iterWsRoot),
+    iterWsRoot
+      ? collectProjectFontsAsync(iterWsRoot, params.absEntry ? dirname(params.absEntry) : undefined)
+      : Promise.resolve([]),
+  ]);
+
   const rendered = await serverRenderOffWith2dFallback({
     files: loaded.files,
     entryFile: loaded.entryFile,
     backend: loaded.backend,
     overrides: loaded.overrides,
+    libraryFiles: iterExtLibs.libraryFiles,
+    projectFonts: iterProjectFonts,
     timeoutMs: params.timeoutMs,
     supersedeKey: params.supersedeKey,
     supersedeGroupId: params.supersedeGroupId,
@@ -1112,6 +1195,8 @@ export async function serverLoadIterationOperand(params: {
     dataText,
     files: loaded.files,
     entryFile: loaded.entryFile,
+    libraryFiles: iterExtLibs.libraryFiles,
+    projectFonts: iterProjectFonts,
     hasCachedMesh: true,
     cacheHit: rendered.result.cacheHit,
     persisted: true,

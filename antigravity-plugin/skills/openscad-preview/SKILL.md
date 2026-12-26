@@ -55,12 +55,13 @@ description: >-
    include a concise `changeDescription` (200 characters max) summarizing what
    changed in this revision (e.g., `"Raised center boss by 4 mm and added M3
    counterbore"`) so it appears directly in the Design History & Diff panel.
-3. Prefer the `manifold` backend (the default) for fast CSG evaluation; only
+3. When using or checking installed OpenSCAD libraries (e.g., **BOSL2**, **MCAD**, workspace `libraries/`/`vendor/`, `.openscad-libs.json`, or `OPENSCADPATH`), call `list_openscad_libraries` (`{ library?, query?, workspacePath? }`) to inspect real library entry files and top-level `module`/`function` signatures with `file:line` references instead of guessing imports.
+4. Prefer the `manifold` backend (the default) for fast CSG evaluation; only
    switch to `cgal` if the user explicitly requests exact CGAL arithmetic.
-4. Inspect the returned bounding box (`X × Y × Z` mm), triangle count, and any
+5. Inspect the returned bounding box (`X × Y × Z` mm), triangle count, and any
    `WARNING:` or `ERROR:` messages from OpenSCAD. If syntax or geometry errors
    are reported, fix the `.scad` source and re-run `preview_openscad`.
-5. When authoring or refactoring parametric `.scad` models, follow these
+6. When authoring or refactoring parametric `.scad` models, follow these
    authoring standards:
    - **Mandatory views (`/* [View] */`)**: Always provide a `print_plate` view
      with every printable part laid flat on `z = 0` and spaced apart in XY

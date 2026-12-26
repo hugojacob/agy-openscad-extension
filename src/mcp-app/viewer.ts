@@ -354,6 +354,10 @@ const historyReadoutTo = document.getElementById('history-readout-to') as HTMLSp
 const historySingleReadout = document.getElementById('history-single-readout') as HTMLDivElement | null;
 const historyMigrationBanner = document.getElementById('history-migration-banner') as HTMLDivElement | null;
 const historyMigrationText = document.getElementById('history-migration-text') as HTMLSpanElement | null;
+const historyCheckoutBanner = document.getElementById('history-checkout-banner') as HTMLDivElement | null;
+const historyCheckoutText = document.getElementById('history-checkout-text') as HTMLSpanElement | null;
+const hudCheckoutPill = document.getElementById('hud-checkout-pill') as HTMLDivElement | null;
+const hudCheckoutText = document.getElementById('hud-checkout-text') as HTMLSpanElement | null;
 const historyDiffNotes = document.getElementById('history-diff-notes') as HTMLDivElement | null;
 const timelineRangeBadge = document.getElementById('timeline-range-badge') as HTMLSpanElement | null;
 const timelineFollowPill = document.getElementById('timeline-follow-pill') as HTMLButtonElement | null;
@@ -538,10 +542,14 @@ let pendingNewIterationId: string | null = null;
 let activeIterationId: string | null = null;
 let latestRecordedDepsSha256: string | null = null;
 let restoreDriftPendingIterId: string | null = null;
+let isCheckingOutIteration = false;
+let checkoutTargetLabel: string | null = null;
 let timelineDraggingThumb: 'from' | 'to' | null = null;
 let timelineDragSelection: TimelineSelection | null = null;
 const standaloneTimelineMap = new Map<string, StandaloneTimelineEntry>();
 const viewerMeshCache = new Map<string, { mode: '3d' | '2d'; dataText: string }>();
+const viewerIterationPayloadCache = new Map<string, RenderPayload>();
+const viewerDiffPayloadCache = new Map<string, RenderPayload>();
 const VIEWER_MESH_CACHE_LIMIT = 24;
 
 const renderer3d = new Renderer3D(canvas3d, handleMeasurementUpdate);
@@ -3081,6 +3089,110 @@ function getCachedViewerMesh(iterId: string): { mode: '3d' | '2d'; dataText: str
   return viewerMeshCache.get(`${currentModelKey}:${iterId}`) ?? null;
 }
 
+function makeViewerIterationCacheKey(
+  modelKey: string,
+  iterId: string,
+  depsSha256: string | undefined
+): string {
+  return `${modelKey}:${iterId}:${depsSha256 || 'none'}`;
+}
+
+function cacheViewerIterationPayload(
+  modelKey: string | null,
+  iterId: string,
+  depsSha256: string | undefined,
+  payload: RenderPayload
+): void {
+  if (!modelKey || !iterId || !payload.ok || payload.isDiff || payload.meshDeferred) return;
+  const key = makeViewerIterationCacheKey(modelKey, iterId, depsSha256);
+  viewerIterationPayloadCache.delete(key);
+  viewerIterationPayloadCache.set(key, payload);
+  while (viewerIterationPayloadCache.size > VIEWER_MESH_CACHE_LIMIT) {
+    const oldest = viewerIterationPayloadCache.keys().next().value;
+    if (oldest !== undefined) viewerIterationPayloadCache.delete(oldest);
+    else break;
+  }
+}
+
+function getCachedViewerIterationPayload(
+  modelKey: string | null,
+  iterId: string,
+  depsSha256: string | undefined
+): RenderPayload | null {
+  if (!modelKey || !iterId) return null;
+  const key = makeViewerIterationCacheKey(modelKey, iterId, depsSha256);
+  const existing = viewerIterationPayloadCache.get(key);
+  if (!existing) return null;
+  viewerIterationPayloadCache.delete(key);
+  viewerIterationPayloadCache.set(key, existing);
+  return existing;
+}
+
+function makeViewerDiffCacheKey(
+  modelKey: string,
+  fromId: string,
+  fromDepsSha256: string | undefined,
+  toId: string,
+  toDepsSha256: string | undefined,
+  mode: DiffComputationMode
+): string {
+  return `${modelKey}:${fromId}:${fromDepsSha256 || 'none'}:${toId}:${toDepsSha256 || 'none'}:${mode}`;
+}
+
+function cacheViewerDiffPayload(
+  modelKey: string | null,
+  fromId: string,
+  fromDepsSha256: string | undefined,
+  toId: string,
+  toDepsSha256: string | undefined,
+  mode: DiffComputationMode,
+  payload: RenderPayload
+): void {
+  if (
+    !modelKey ||
+    !payload.ok ||
+    !payload.isDiff ||
+    payload.meshDeferred ||
+    payload.headMeshDeferred ||
+    payload.unchangedMeshDeferred ||
+    payload.addedMeshDeferred ||
+    payload.removedMeshDeferred
+  ) {
+    return;
+  }
+  const key = makeViewerDiffCacheKey(modelKey, fromId, fromDepsSha256, toId, toDepsSha256, mode);
+  viewerDiffPayloadCache.delete(key);
+  viewerDiffPayloadCache.set(key, payload);
+  while (viewerDiffPayloadCache.size > VIEWER_MESH_CACHE_LIMIT) {
+    const oldest = viewerDiffPayloadCache.keys().next().value;
+    if (oldest !== undefined) viewerDiffPayloadCache.delete(oldest);
+    else break;
+  }
+}
+
+function getCachedViewerDiffPayload(
+  modelKey: string | null,
+  fromId: string,
+  fromDepsSha256: string | undefined,
+  toId: string,
+  toDepsSha256: string | undefined,
+  mode: DiffComputationMode
+): RenderPayload | null {
+  if (!modelKey) return null;
+  const key = makeViewerDiffCacheKey(modelKey, fromId, fromDepsSha256, toId, toDepsSha256, mode);
+  const existing = viewerDiffPayloadCache.get(key);
+  if (!existing) return null;
+  viewerDiffPayloadCache.delete(key);
+  viewerDiffPayloadCache.set(key, existing);
+  return existing;
+}
+
+function clearViewerRevisionCaches(): void {
+  viewerMeshCache.clear();
+  viewerIterationPayloadCache.clear();
+  viewerDiffPayloadCache.clear();
+}
+
 function getNormalizedSelectionIndices(sel: TimelineSelection | null): { fromIdx: number; toIdx: number } {
   if (!sel || timelineIterations.length === 0) {
     const last = Math.max(0, timelineIterations.length - 1);
@@ -3642,12 +3754,17 @@ function renderTimelineBar(scrollToActive = false): void {
 
   if (btnTimelineRestore) {
     const restorable = getRestorableIteration(effectiveSel);
-    btnTimelineRestore.classList.toggle('hidden', !restorable);
-    if (!restorable || restoreDriftPendingIterId !== restorable.id) {
+    btnTimelineRestore.classList.toggle('hidden', !restorable && !isCheckingOutIteration);
+    if (isCheckingOutIteration) {
+      updateCheckoutRestoreButtonState();
+    } else if (!restorable || restoreDriftPendingIterId !== restorable.id) {
       restoreDriftPendingIterId = null;
+      btnTimelineRestore.disabled = false;
+      btnTimelineRestore.classList.remove('checking-out');
+      btnTimelineRestore.removeAttribute('aria-busy');
       if (restorable) {
         btnTimelineRestore.textContent = `Restore ${restorable.label}`;
-        btnTimelineRestore.title = `Restore ${currentDisplayName} to ${restorable.label}`;
+        btnTimelineRestore.title = `Checkout ${currentDisplayName} and its dependencies to ${restorable.label}`;
       }
     }
   }
@@ -4011,10 +4128,23 @@ async function loadIterationById(iterId: string, preserveCamera: boolean): Promi
   }
 
   if (!currentModelKey) return;
+  const cachedPayload = getCachedViewerIterationPayload(currentModelKey, iterId, iter.depsSha256);
+  if (cachedPayload) {
+    activeIterationId = iterId;
+    activeDiffRangeLabel = null;
+    applyRenderResult(cachedPayload, preserveCamera, false);
+    return;
+  }
+
   const gen = ++renderGeneration;
   const reqKey = `iter_${gen}`;
   activeRequestKey = reqKey;
-  setSpinner(true, `Loading ${iter.label}...`, true);
+  setCheckoutProgressBanner(
+    true,
+    iter.label,
+    `Checking out ${iter.label} and its dependencies…`,
+    false
+  );
   try {
     const res = await rpcRequest('tools/call', {
       name: 'render_scad',
@@ -4030,15 +4160,16 @@ async function loadIterationById(iterId: string, preserveCamera: boolean): Promi
     if (gen !== renderGeneration) return;
     const sc = res.structuredContent as RenderPayload | undefined;
     if (sc) {
+      cacheViewerIterationPayload(currentModelKey, iterId, iter.depsSha256, sc);
       activeIterationId = iterId;
       activeDiffRangeLabel = null;
       applyRenderResult(sc, preserveCamera, false);
     } else {
-      setSpinner(false);
+      setCheckoutProgressBanner(false, undefined, undefined, false);
     }
   } catch (err) {
     if (gen !== renderGeneration) return;
-    setSpinner(false);
+    setCheckoutProgressBanner(false, undefined, undefined, false);
     activeIterationId = iterId;
     activeDiffRangeLabel = null;
     customizerSchemaKey = '';
@@ -4086,17 +4217,33 @@ async function loadIterationDiff(
   }
 
   if (!currentModelKey) return;
+  const cachedDiff = getCachedViewerDiffPayload(
+    currentModelKey,
+    fromId,
+    fromIter.depsSha256,
+    toId,
+    toIter.depsSha256,
+    requestedMode
+  );
+  if (cachedDiff) {
+    applyRenderResult(cachedDiff, preserveCamera, false);
+    return;
+  }
+
   const gen = ++renderGeneration;
   const reqKey = `iterdiff_${gen}`;
   activeRequestKey = reqKey;
   const rangeLabel = `${fromIter.label}→${toIter.label}`;
-  setSpinner(
-    true,
-    requestedMode === 'csg3'
-      ? `Computing 3-way diff ${rangeLabel}...`
-      : `Loading diff ${rangeLabel}...`,
-    true
-  );
+  const uncachedLabels: string[] = [];
+  if (!getCachedViewerMesh(fromId)) uncachedLabels.push(fromIter.label);
+  if (!getCachedViewerMesh(toId)) uncachedLabels.push(toIter.label);
+  const checkoutMsg =
+    uncachedLabels.length > 0
+      ? `Checking out ${uncachedLabels.join(' & ')} for diff ${rangeLabel}…`
+      : requestedMode === 'csg3'
+        ? `Computing 3-way diff ${rangeLabel}…`
+        : `Loading diff ${rangeLabel}…`;
+  setCheckoutProgressBanner(true, rangeLabel, checkoutMsg, false);
   try {
     const res = await rpcRequest('tools/call', {
       name: 'render_scad',
@@ -4114,19 +4261,94 @@ async function loadIterationDiff(
     if (gen !== renderGeneration) return;
     const sc = res.structuredContent as RenderPayload | undefined;
     if (sc) {
+      if (sc.ok && sc.mode) {
+        if (typeof sc.headDataText === 'string') {
+          cacheViewerMesh(currentModelKey, fromId, sc.mode, sc.headDataText);
+        }
+        if (typeof sc.dataText === 'string') {
+          cacheViewerMesh(currentModelKey, toId, sc.mode, sc.dataText);
+        }
+      }
+      cacheViewerDiffPayload(
+        currentModelKey,
+        fromId,
+        fromIter.depsSha256,
+        toId,
+        toIter.depsSha256,
+        requestedMode,
+        sc
+      );
       applyRenderResult(sc, preserveCamera, false);
     } else {
-      setSpinner(false);
+      setCheckoutProgressBanner(false, undefined, undefined, false);
     }
   } catch (err) {
     if (gen !== renderGeneration) return;
-    setSpinner(false);
+    setCheckoutProgressBanner(false, undefined, undefined, false);
     showEmptyState('Diff Error', err instanceof Error ? err.message : String(err));
   }
 }
 
+function updateCheckoutRestoreButtonState(): void {
+  if (!btnTimelineRestore) return;
+  btnTimelineRestore.disabled = isCheckingOutIteration;
+  btnTimelineRestore.classList.toggle('checking-out', isCheckingOutIteration);
+  btnTimelineRestore.setAttribute('aria-busy', String(isCheckingOutIteration));
+  if (isCheckingOutIteration) {
+    btnTimelineRestore.textContent = '';
+    const spin = document.createElement('span');
+    spin.className = 'btn-inline-spinner';
+    spin.setAttribute('aria-hidden', 'true');
+    btnTimelineRestore.append(spin, document.createTextNode('Checking out…'));
+    btnTimelineRestore.title = `Checking out ${checkoutTargetLabel ?? 'selected version'} and its dependencies in background…`;
+  }
+}
+
+function setCheckoutProgressBanner(
+  active: boolean,
+  label?: string,
+  message?: string,
+  lockRestoreButton = true
+): void {
+  if (lockRestoreButton) {
+    isCheckingOutIteration = active;
+  }
+  checkoutTargetLabel = active ? (label ?? checkoutTargetLabel) : null;
+  const displayLabel = label ?? checkoutTargetLabel ?? 'version';
+  const bannerMsg =
+    message || `Checking out ${displayLabel} and its dependencies in background…`;
+  const pillMsg = message || `Checking out ${displayLabel}…`;
+
+  if (historyCheckoutBanner) {
+    historyCheckoutBanner.classList.toggle('hidden', !active);
+  }
+  if (historyCheckoutText && active) {
+    historyCheckoutText.textContent = bannerMsg;
+  }
+  if (hudCheckoutPill) {
+    hudCheckoutPill.classList.toggle('hidden', !active);
+  }
+  if (hudCheckoutText && active) {
+    hudCheckoutText.textContent = pillMsg;
+  }
+  if (lockRestoreButton) {
+    if (active) {
+      updateCheckoutRestoreButtonState();
+    } else if (btnTimelineRestore) {
+      btnTimelineRestore.disabled = false;
+      btnTimelineRestore.classList.remove('checking-out');
+      btnTimelineRestore.removeAttribute('aria-busy');
+      const restorable = getRestorableIteration(timelineSelection);
+      if (restorable && restoreDriftPendingIterId !== restorable.id) {
+        btnTimelineRestore.textContent = `Restore ${restorable.label}`;
+        btnTimelineRestore.title = `Checkout ${currentDisplayName} and its dependencies to ${restorable.label}`;
+      }
+    }
+  }
+}
+
 async function handleRestoreSelectedIteration(): Promise<void> {
-  if (isStandaloneMode || !currentModelKey) return;
+  if (isStandaloneMode || !currentModelKey || isCheckingOutIteration) return;
   const iter = getRestorableIteration(timelineSelection);
   if (!iter) return;
   const iterId = iter.id;
@@ -4135,9 +4357,10 @@ async function handleRestoreSelectedIteration(): Promise<void> {
   );
 
   // Direct .scad file open (view_scad_file): fetch historical source & write via host resource write
+  // Runs completely non-blocking without covering the 3D viewport with #spinner.
   if (!currentProjectId && currentFileUri && canWriteFile) {
     const gen = ++renderGeneration;
-    setSpinner(true, `Restoring ${iter.label}...`, false);
+    setCheckoutProgressBanner(true, iter.label, `Checking out ${iter.label} in background…`);
     try {
       const iterRes = await rpcRequest('tools/call', {
         name: 'render_scad',
@@ -4150,8 +4373,7 @@ async function handleRestoreSelectedIteration(): Promise<void> {
       if (gen !== renderGeneration) return;
       const iterSc = iterRes.structuredContent as RenderPayload | undefined;
       if (!iterSc?.ok || typeof iterSc.sourceCode !== 'string') {
-        setSpinner(false);
-        renderConsoleLogs([], `Restore failed: could not load source for ${iter.label}.`);
+        renderConsoleLogs([], `Checkout failed: could not load source for ${iter.label}.`);
         return;
       }
       await rpcRequest('com.google.antigravity/resources/write', {
@@ -4163,22 +4385,28 @@ async function handleRestoreSelectedIteration(): Promise<void> {
       customizerOverrides = { ...(iterSc.overrides ?? {}) };
       liveCustomizerOverrides = { ...customizerOverrides };
       customizerSchemaKey = '';
-      setSpinner(false);
       renderConsoleLogs([
-        { severity: 'info', message: `Restored ${currentDisplayName} to ${iter.label}.` },
+        { severity: 'info', message: `Checked out ${currentDisplayName} to ${iter.label}.` },
       ]);
-      await requestServerRender(true, 'manual', restoreDesc);
+      setCheckoutProgressBanner(true, iter.label, `Re-rendering checked-out ${iter.label}…`);
+      await requestServerRender(true, 'manual', restoreDesc, true);
     } catch (err) {
       if (gen !== renderGeneration) return;
-      setSpinner(false);
-      renderConsoleLogs([], `Restore failed: ${err instanceof Error ? err.message : String(err)}`);
+      renderConsoleLogs([], `Checkout failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setCheckoutProgressBanner(false);
     }
     return;
   }
 
   const force = restoreDriftPendingIterId === iterId;
   const gen = ++renderGeneration;
-  setSpinner(true, `Restoring ${iter.label}...`, false);
+  // Run completely non-blocking: keep the 3D viewport interactive while showing checkout progress
+  setCheckoutProgressBanner(
+    true,
+    iter.label,
+    `Checking out ${iter.label} and its dependencies…`
+  );
   try {
     const res = await rpcRequest('tools/call', {
       name: 'render_scad',
@@ -4192,7 +4420,6 @@ async function handleRestoreSelectedIteration(): Promise<void> {
       },
     });
     if (gen !== renderGeneration) return;
-    setSpinner(false);
     const sc = res.structuredContent as
       | {
           ok?: boolean;
@@ -4200,6 +4427,8 @@ async function handleRestoreSelectedIteration(): Promise<void> {
           driftDetected?: boolean;
           currentDepsSha256?: string;
           sourceCode?: string;
+          restoredFiles?: string[];
+          restoredFileCount?: number;
           overrides?: Record<string, ParameterValue>;
           parameterState?: Record<string, ParameterValue>;
           message?: string;
@@ -4211,7 +4440,7 @@ async function handleRestoreSelectedIteration(): Promise<void> {
       if (btnTimelineRestore) {
         btnTimelineRestore.textContent = `Confirm Restore ${iter.label}?`;
         btnTimelineRestore.title =
-          sc.message || 'Workspace file changed on disk — click again to force restore';
+          sc.message || 'Workspace files changed on disk — click again to force checkout';
       }
       renderConsoleLogs(
         [
@@ -4219,7 +4448,7 @@ async function handleRestoreSelectedIteration(): Promise<void> {
             severity: 'warning',
             message:
               sc.message ||
-              `Workspace file changed since last render — click "Confirm Restore ${iter.label}?" to overwrite.`,
+              `Workspace files changed since last render — click "Confirm Restore ${iter.label}?" to overwrite.`,
           },
         ]
       );
@@ -4234,17 +4463,27 @@ async function handleRestoreSelectedIteration(): Promise<void> {
       customizerOverrides = { ...(sc.overrides ?? {}) };
       liveCustomizerOverrides = { ...customizerOverrides };
       customizerSchemaKey = '';
-      renderConsoleLogs([
-        { severity: 'info', message: sc.message || `Restored ${currentDisplayName} to ${iter.label}.` },
-      ]);
-      await requestServerRender(true, 'manual', restoreDesc);
+      const fileCount = sc.restoredFileCount ?? sc.restoredFiles?.length ?? 1;
+      const doneMsg =
+        sc.message ||
+        (fileCount > 1
+          ? `Checked out ${currentDisplayName} to ${iter.label} (${fileCount} files).`
+          : `Checked out ${currentDisplayName} to ${iter.label}.`);
+      renderConsoleLogs([{ severity: 'info', message: doneMsg }]);
+      setCheckoutProgressBanner(
+        true,
+        iter.label,
+        `Re-rendering checked-out ${iter.label}${fileCount > 1 ? ` (${fileCount} files)` : ''}…`
+      );
+      await requestServerRender(true, 'manual', restoreDesc, true);
     } else if (sc?.message) {
       renderConsoleLogs([], sc.message);
     }
   } catch (err) {
     if (gen !== renderGeneration) return;
-    setSpinner(false);
-    renderConsoleLogs([], `Restore failed: ${err instanceof Error ? err.message : String(err)}`);
+    renderConsoleLogs([], `Checkout failed: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    setCheckoutProgressBanner(false);
   }
 }
 
@@ -4264,7 +4503,7 @@ async function handleClearInlineTimeline(): Promise<void> {
     activeIterationId = null;
     activeDiffRangeLabel = null;
     activeSingleDescription = null;
-    viewerMeshCache.clear();
+    clearViewerRevisionCaches();
     clearAllPins(false);
     exitDiffMode(true);
     renderTimelineBar(false);
@@ -4521,7 +4760,7 @@ function syncTimelineFromPayload(
   const nextModelKey = tl?.modelKey ?? payload.modelKey ?? null;
   const switchedModel = Boolean(currentModelKey && nextModelKey && nextModelKey !== currentModelKey);
   if (switchedModel) {
-    viewerMeshCache.clear();
+    clearViewerRevisionCaches();
     timelineIterations = [];
     timelineSelection = null;
     pendingNewIterationId = null;
@@ -4706,6 +4945,9 @@ function applyRenderResult(
   isExternalToolResult = false
 ): void {
   setSpinner(false);
+  if (!isCheckingOutIteration) {
+    setCheckoutProgressBanner(false, undefined, undefined, false);
+  }
   if (isExternalToolResult) {
     pendingExternalPinTransition = true;
   }
@@ -5210,7 +5452,12 @@ async function requestServerDiff(): Promise<void> {
   const gen = ++renderGeneration;
   const reqKey = `diff_${gen}`;
   activeRequestKey = reqKey;
-  setSpinner(true, `Diffing ${currentDisplayName} vs HEAD...`, true);
+  setCheckoutProgressBanner(
+    true,
+    'HEAD',
+    `Checking out HEAD & diffing ${currentDisplayName}…`,
+    false
+  );
   try {
     const res = await rpcRequest('tools/call', {
       name: 'diff_openscad',
@@ -5227,11 +5474,11 @@ async function requestServerDiff(): Promise<void> {
     if (sc) {
       applyRenderResult(sc, true);
     } else {
-      setSpinner(false);
+      setCheckoutProgressBanner(false, undefined, undefined, false);
     }
   } catch (err) {
     if (gen !== renderGeneration) return;
-    setSpinner(false);
+    setCheckoutProgressBanner(false, undefined, undefined, false);
     showEmptyState('Diff Error', err instanceof Error ? err.message : String(err));
   }
 }
@@ -5359,13 +5606,16 @@ function buildRenderArgs(
 async function requestServerRender(
   preserveCamera: boolean,
   recordTrigger?: 'manual' | 'customizer_save',
-  changeDescription?: string
+  changeDescription?: string,
+  nonBlocking = false
 ): Promise<void> {
   if (!currentProjectId && !currentSourceCode) return;
   const gen = ++renderGeneration;
   const reqKey = `req_${gen}`;
   activeRequestKey = reqKey;
-  setSpinner(true, `Rendering ${currentDisplayName}...`, true);
+  if (!nonBlocking) {
+    setSpinner(true, `Rendering ${currentDisplayName}...`, true);
+  }
   try {
     const res = await rpcRequest('tools/call', {
       name: 'render_scad',
@@ -5379,12 +5629,14 @@ async function requestServerRender(
     const sc = res.structuredContent as RenderPayload | undefined;
     if (sc) {
       applyRenderResult(sc, preserveCamera);
-    } else {
+    } else if (!nonBlocking) {
       setSpinner(false);
     }
   } catch (err) {
     if (gen !== renderGeneration) return;
-    setSpinner(false);
+    if (!nonBlocking) {
+      setSpinner(false);
+    }
     showEmptyState('Render Error', err instanceof Error ? err.message : String(err));
   }
 }
@@ -5862,7 +6114,7 @@ async function loadAntigravityFile(name: string, resourceUri: string): Promise<v
   restoreDriftPendingIterId = null;
   historyLoadedViaFileOpen = false;
   historyDrawerUserToggled = false;
-  viewerMeshCache.clear();
+  clearViewerRevisionCaches();
   clearAllPins(false);
   renderTimelineBar(false);
   lastModelIdentity = resourceUri;

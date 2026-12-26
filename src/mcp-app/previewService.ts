@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 // Licensed under the MIT License. See LICENSE for details.
 
-import { dirname } from 'node:path';
+import { basename, dirname } from 'node:path';
 import {
   buildIterationParameterSnapshot,
   normalizeIterationDescription,
@@ -11,6 +11,7 @@ import { parseOffMesh } from '../shared/offParser.ts';
 import { parseCustomizerParameters } from '../shared/openscadParser.ts';
 import type {
   BoundingBox,
+  LogEntry,
   RenderBackend,
   StandaloneTimelineEntry,
   TimelineMetadata,
@@ -19,7 +20,7 @@ import type {
 import { MAX_INLINE_MESH_BYTES } from './deferredAssets.ts';
 import type { ResolvedGitHeadSummary } from './gitSource.ts';
 import { computeModelKey } from './iterationStore.ts';
-import { collectLocalFileBundle, type LocalFileBundle } from './pathSecurity.ts';
+import type { LocalFileBundle } from './pathSecurity.ts';
 import {
   getDefaultServerContext,
   type ProgressReporter,
@@ -38,6 +39,10 @@ import {
   serverRenderOffWith2dFallback,
   serverWithRuntimeLogs,
 } from './wasmRuntime.ts';
+import {
+  collectExternalLibraryFilesAsync,
+  collectWorkspaceProjectBundleAsync,
+} from './workspaceDeps.ts';
 
 export interface EvaluateScadParams {
   code?: string;
@@ -65,6 +70,8 @@ async function previewExecuteRender(params: {
   entryFile: string;
   backend: RenderBackend;
   overrides: Record<string, CustomizerOverrideValue>;
+  libraryFiles?: WorkspaceFilePayload[];
+  projectFonts?: WorkspaceFilePayload[];
   exportFormat?: 'off' | 'stl' | '3mf' | 'svg';
   timeoutMs?: number;
   supersedeKey?: string;
@@ -81,6 +88,8 @@ async function previewExecuteRender(params: {
       entryFile: params.entryFile,
       backend: params.backend,
       overrides: params.overrides,
+      libraryFiles: params.libraryFiles,
+      projectFonts: params.projectFonts,
       timeoutMs: params.timeoutMs,
       supersedeKey: params.supersedeKey,
       requestKey: params.requestKey,
@@ -101,6 +110,8 @@ async function previewExecuteRender(params: {
     backend: params.backend,
     args: serverBuildDefineArgs(params.backend, params.overrides),
     overrides: params.overrides,
+    libraryFiles: params.libraryFiles,
+    projectFonts: params.projectFonts,
     outputs: [{ path: `/out/model.${fmt}`, exportFormat: flagMap[fmt] }],
     timeoutMs: params.timeoutMs,
     supersedeKey: params.supersedeKey,
@@ -124,6 +135,9 @@ export async function evaluateScad(params: EvaluateScadParams) {
   let displayName = params.displayName || 'model.scad';
   let sourceCode = params.code ?? '';
   let files: WorkspaceFilePayload[] = [];
+  let libraryFiles: WorkspaceFilePayload[] = [];
+  let projectFonts: WorkspaceFilePayload[] = [];
+  let bundleWarningLogs: LogEntry[] = [];
   let projectId: string | undefined = params.projectId;
   let absEntry: string | undefined;
   let localBundle: LocalFileBundle | undefined;
@@ -160,15 +174,34 @@ export async function evaluateScad(params: EvaluateScadParams) {
     }
 
     if (resolvedFilePath) {
-      localBundle = await collectLocalFileBundle(resolvedFilePath);
-      absEntry = localBundle.absEntry;
-      entryFile = localBundle.entryFile;
-      sourceCode = localBundle.sourceCode;
-      files = localBundle.files;
-      displayName = params.displayName || entryFile;
-      projectId = ctx.authorizedProjects.register(localBundle.absEntry);
+      const wsBundle = await collectWorkspaceProjectBundleAsync(resolvedFilePath, {
+        logger: ctx.logger,
+      });
+      localBundle = wsBundle;
+      absEntry = wsBundle.absEntry;
+      entryFile = wsBundle.entryFile;
+      sourceCode = wsBundle.sourceCode;
+      files = wsBundle.files;
+      libraryFiles = wsBundle.libraryFiles;
+      projectFonts = wsBundle.projectFonts;
+      bundleWarningLogs = wsBundle.warnings.map((message) => ({
+        severity: 'warning' as const,
+        message,
+      }));
+      displayName = params.displayName || basename(wsBundle.absEntry);
+      projectId = ctx.authorizedProjects.register(wsBundle.absEntry);
     } else {
       files = [{ path: entryFile, content: sourceCode, encoding: 'utf8' }];
+      const extLibs = await collectExternalLibraryFilesAsync(
+        files,
+        process.env.OPENSCAD_WORKSPACE_ROOT,
+        { logger: ctx.logger }
+      );
+      libraryFiles = extLibs.libraryFiles;
+      bundleWarningLogs = extLibs.warnings.map((message) => ({
+        severity: 'warning' as const,
+        message,
+      }));
     }
 
     const shouldRecord =
@@ -186,12 +219,17 @@ export async function evaluateScad(params: EvaluateScadParams) {
       entryFile,
       backend,
       overrides,
+      libraryFiles,
+      projectFonts,
       exportFormat: params.exportFormat,
       timeoutMs: params.timeoutMs,
       supersedeKey: params.supersedeKey,
       requestKey: params.requestKey,
       rpcRequestId: params.rpcRequestId,
     });
+    if (bundleWarningLogs.length > 0) {
+      result.logs = [...bundleWarningLogs, ...result.logs];
+    }
 
     // Measure render duration BEFORE disk persistence or HTML export so cache hits stay <10 ms
     const durationMs = Math.round(performance.now() - start);
