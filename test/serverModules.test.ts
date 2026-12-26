@@ -264,7 +264,7 @@ test('pathSecurity enforces LRU AuthorizedProjectRegistry, requireProjectId, bun
 
     // 2. requireProjectId refuses resolving workspace file from modelKey alone
     const storeDir = join(tmpDir, 'store');
-    const store = new IterationStore(storeDir);
+    const store = new IterationStore({ rootDir: storeDir });
     const scadFile = join(tmpDir, 'box.scad');
     writeFileSync(scadFile, 'cube(10);\n', 'utf8');
     const realScad = realpathSync(scadFile);
@@ -329,6 +329,7 @@ test('pathSecurity enforces LRU AuthorizedProjectRegistry, requireProjectId, bun
       candidateRaw: targetFile,
       allowedRealRoots: [realTmp],
       label: 'test output',
+      outsideErrorMessage: 'Refusing to write outside test root',
     });
     assert.equal(resolved.canonicalTarget, targetFile);
     writeFileAtomicSafe(targetFile, 'sphere(5);\n', {
