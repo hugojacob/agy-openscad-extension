@@ -3,10 +3,15 @@
 // Licensed under the MIT License. See LICENSE for details.
 
 import type {
+  CustomizerParameter,
+  CustomizerParamType,
   DiffLayerVisibility,
+  IterationParameterEntry,
   IterationStatus,
   IterationSummary,
   IterationTrigger,
+  ParameterDiffItem,
+  ParameterValue,
 } from './protocol.ts';
 
 export const STANDALONE_MAX_ITERATIONS = 10;
@@ -1225,3 +1230,179 @@ export function generateFallbackIterationDescription(
   }
   return normalizeIterationDescription(`Edited ${targetName}${lineSuffix}`)!;
 }
+
+function cloneParameterValue(val: ParameterValue): ParameterValue {
+  return Array.isArray(val) ? [...val] : val;
+}
+
+function inferParameterTypeFromValue(val: ParameterValue): CustomizerParamType {
+  if (typeof val === 'boolean') return 'boolean';
+  if (typeof val === 'number') return 'number';
+  if (Array.isArray(val)) return 'vector';
+  return 'string';
+}
+
+/**
+ * Deep-compares two OpenSCAD parameter values (primitives and numeric vectors).
+ */
+export function areParameterValuesEqual(
+  a: ParameterValue | undefined,
+  b: ParameterValue | undefined
+): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return false;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Formats a parameter value concisely for read-only badges and A -> B diff readouts.
+ */
+export function formatParameterStateValue(val: ParameterValue): string {
+  if (Array.isArray(val)) {
+    return `[${val.join(', ')}]`;
+  }
+  if (typeof val === 'boolean') {
+    return val ? 'true' : 'false';
+  }
+  if (typeof val === 'number') {
+    return Number.isInteger(val) ? String(val) : String(Number(val.toFixed(4)));
+  }
+  return val;
+}
+
+/**
+ * Builds the complete configurable parameter snapshot for a single model version by
+ * resolving every declared Customizer parameter against active overrides and retaining
+ * any extra override variables not present in the Customizer schema.
+ */
+export function buildIterationParameterSnapshot(
+  parameters: readonly CustomizerParameter[] | undefined,
+  overrides?: Record<string, ParameterValue>
+): {
+  parameterEntries: IterationParameterEntry[];
+  parameterState: Record<string, ParameterValue>;
+} {
+  const parameterEntries: IterationParameterEntry[] = [];
+  const parameterState: Record<string, ParameterValue> = {};
+  const seen = new Set<string>();
+  const safeOverrides = overrides ?? {};
+
+  if (parameters && parameters.length > 0) {
+    for (const p of parameters) {
+      if (!p || typeof p.name !== 'string' || !p.name) continue;
+      if (seen.has(p.name)) continue;
+      seen.add(p.name);
+      const hasOverride = Object.prototype.hasOwnProperty.call(safeOverrides, p.name);
+      const effectiveVal = cloneParameterValue(hasOverride ? safeOverrides[p.name] : p.value);
+      const defaultVal = cloneParameterValue(p.value);
+      const overridden = hasOverride && !areParameterValuesEqual(effectiveVal, defaultVal);
+      parameterState[p.name] = cloneParameterValue(effectiveVal);
+      parameterEntries.push({
+        name: p.name,
+        section: p.section || 'Parameters',
+        type: p.type,
+        value: effectiveVal,
+        defaultValue: defaultVal,
+        ...(overridden ? { overridden: true } : {}),
+        ...(p.description ? { description: p.description } : {}),
+        ...(p.min !== undefined ? { min: p.min } : {}),
+        ...(p.max !== undefined ? { max: p.max } : {}),
+        ...(p.step !== undefined ? { step: p.step } : {}),
+        ...(p.options ? { options: p.options.map((o) => ({ ...o })) } : {}),
+      });
+    }
+  }
+
+  // Include any extra override keys not declared as top-level Customizer parameters
+  for (const key of Object.keys(safeOverrides).sort()) {
+    if (seen.has(key)) continue;
+    const rawVal = safeOverrides[key];
+    if (rawVal === undefined) continue;
+    seen.add(key);
+    const val = cloneParameterValue(rawVal);
+    parameterState[key] = cloneParameterValue(val);
+    parameterEntries.push({
+      name: key,
+      section: 'Overrides',
+      type: inferParameterTypeFromValue(val),
+      value: val,
+      overridden: true,
+    });
+  }
+
+  return { parameterEntries, parameterState };
+}
+
+/**
+ * Computes a complete per-variable diff between two model versions (Before A -> After B),
+ * accurately classifying variables as added, removed, changed, or unchanged even as
+ * parameters are added, removed, or edited between iterations.
+ */
+export function diffIterationParameters(
+  beforeParameters: readonly CustomizerParameter[] | undefined,
+  beforeOverrides: Record<string, ParameterValue> | undefined,
+  afterParameters: readonly CustomizerParameter[] | undefined,
+  afterOverrides: Record<string, ParameterValue> | undefined
+): ParameterDiffItem[] {
+  const beforeSnap = buildIterationParameterSnapshot(beforeParameters, beforeOverrides);
+  const afterSnap = buildIterationParameterSnapshot(afterParameters, afterOverrides);
+
+  const beforeMap = new Map<string, IterationParameterEntry>();
+  for (const entry of beforeSnap.parameterEntries) {
+    beforeMap.set(entry.name, entry);
+  }
+  const afterMap = new Map<string, IterationParameterEntry>();
+  for (const entry of afterSnap.parameterEntries) {
+    afterMap.set(entry.name, entry);
+  }
+
+  const items: ParameterDiffItem[] = [];
+  const emitted = new Set<string>();
+
+  // Preserve After (B) section & declaration order first
+  for (const afterEntry of afterSnap.parameterEntries) {
+    emitted.add(afterEntry.name);
+    const beforeEntry = beforeMap.get(afterEntry.name);
+    if (!beforeEntry) {
+      items.push({
+        name: afterEntry.name,
+        section: afterEntry.section,
+        status: 'added',
+        after: afterEntry,
+      });
+      continue;
+    }
+    const changed =
+      !areParameterValuesEqual(beforeEntry.value, afterEntry.value) ||
+      beforeEntry.type !== afterEntry.type;
+    items.push({
+      name: afterEntry.name,
+      section: afterEntry.section,
+      status: changed ? 'changed' : 'unchanged',
+      before: beforeEntry,
+      after: afterEntry,
+    });
+  }
+
+  // Append variables present in Before (A) that were removed in After (B)
+  for (const beforeEntry of beforeSnap.parameterEntries) {
+    if (emitted.has(beforeEntry.name)) continue;
+    emitted.add(beforeEntry.name);
+    items.push({
+      name: beforeEntry.name,
+      section: beforeEntry.section,
+      status: 'removed',
+      before: beforeEntry,
+    });
+  }
+
+  return items;
+}
+

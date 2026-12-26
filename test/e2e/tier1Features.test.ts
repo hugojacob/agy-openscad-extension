@@ -1249,6 +1249,7 @@ describe('Tier 1 — Area 1E: Viewer HTML, Docked #timeline-bar, X-Ray Diff & Th
       'restore_iteration',
       'save_pins',
       'get_iteration_diff_context',
+      'migrate_history_metadata',
       'save_snapshot',
       'historicalCodeDiffs',
       'iterationLabel',
