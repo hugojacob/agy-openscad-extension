@@ -14,11 +14,15 @@ import { resolveGitWorkspaceRootAsync } from './gitSource.ts';
 import { computeModelKey } from './iterationStore.ts';
 import {
   collectLocalFileBundle,
-  registerAuthorizedProject,
   resolveContainedTargetPath,
   serverAssertNoSymlinkBelowRoot,
-  writeFileAtomicSafe,
+  writeFileAtomicSafeAsync,
 } from './pathSecurity.ts';
+import {
+  getDefaultServerContext,
+  type ProgressReporter,
+  type ServerContext,
+} from './serverContext.ts';
 import type { CustomizerOverrideValue } from './wasmEngine.ts';
 import {
   getIterationStore,
@@ -468,8 +472,11 @@ export async function evaluateScadExport(params: {
   exportOptions?: unknown;
   timeoutMs?: number;
   rpcRequestId?: string | number;
+  serverContext?: ServerContext;
+  onProgress?: ProgressReporter;
 }) {
   const startTime = performance.now();
+  const ctx = params.serverContext ?? getDefaultServerContext();
   const format = serverParseExportFormat(params.format);
   if (!format) {
     const supported = Object.keys(SERVER_EXPORT_FORMAT_META).join(', ');
@@ -488,13 +495,14 @@ export async function evaluateScadExport(params: {
   let realEntryFile: string | undefined;
 
   try {
+    params.onProgress?.(0, 3, `Preparing ${meta.label} export`);
     if (params.filePath && params.filePath.trim()) {
       const bundle = await collectLocalFileBundle(params.filePath);
       files = params.overrideFiles ? params.overrideFiles.files : bundle.files;
       entryFile = params.overrideFiles ? params.overrideFiles.entryFile : bundle.entryFile;
       displayName = params.displayName?.trim() || basename(bundle.absEntry);
       realEntryFile = bundle.absEntry;
-      registerAuthorizedProject(bundle.absEntry);
+      ctx.authorizedProjects.register(bundle.absEntry);
     } else if (params.overrideFiles) {
       files = params.overrideFiles.files;
       entryFile = params.overrideFiles.entryFile;
@@ -542,6 +550,7 @@ export async function evaluateScadExport(params: {
       ...serverExportBuildOptionArgs(format, params.exportOptions),
     ];
     const virtualOutPath = `/out/model${meta.ext}`;
+    params.onProgress?.(1, 3, `Generating ${meta.label} via OpenSCAD WASM`);
     const renderRes = await runOpenScad({
       files,
       entryFile,
@@ -607,16 +616,18 @@ export async function evaluateScadExport(params: {
       };
     }
 
+    params.onProgress?.(2, 3, `Writing ${meta.label} atomically`);
     const finalTargetPath = serverResolveExistingExportTarget(
       targetPath,
       matchedRealRoot,
       Boolean(params.overwrite)
     );
-    writeFileAtomicSafe(finalTargetPath, outBytes, {
+    await writeFileAtomicSafeAsync(finalTargetPath, outBytes, {
       matchedRealRoot,
       label: 'export',
       tempPrefix: 'openscad-export',
     });
+    params.onProgress?.(3, 3, `Exported ${meta.label}`);
 
     const geom = serverParseSummaryGeometry(renderRes.summaryJson);
     const warnings = logs.filter((l) => l.severity === 'warning').map((l) => l.message);

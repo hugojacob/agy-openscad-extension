@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 // Licensed under the MIT License. See LICENSE for details.
 
-import type { ToolInputSchema } from './protocolValidation.ts';
+import type { ToolInputSchema, ToolOutputSchema } from './protocolValidation.ts';
 
 export const VIEWER_RESOURCE_URI = 'ui://openscad/viewer.html';
 export const SERVER_INFO = { name: 'openscad-preview', version: '1.9.0' };
@@ -18,6 +18,7 @@ export interface ToolDefinition {
   name: string;
   description: string;
   inputSchema: ToolInputSchema;
+  outputSchema: ToolOutputSchema;
   annotations: ToolAnnotations;
   _meta?: Record<string, unknown>;
 }
@@ -65,10 +66,45 @@ export const MCP_TOOLS: readonly ToolDefinition[] = [
         },
         timeoutMs: {
           type: 'number',
+          minimum: 50,
+          maximum: 600000,
           description:
             'Optional render timeout override in milliseconds (defaults to OPENSCAD_RENDER_TIMEOUT_MS or 30000).',
         },
       },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        empty: { type: 'boolean' },
+        mode: { type: 'string', enum: ['3d', '2d'] },
+        format: { type: 'string', enum: ['off', 'svg', 'stl', '3mf'] },
+        displayName: { type: 'string' },
+        sourceCode: { type: 'string' },
+        projectId: { type: 'string' },
+        modelKey: { type: 'string' },
+        iterationId: { type: 'string' },
+        description: { type: 'string' },
+        parameters: { type: 'array' },
+        overrides: { type: 'object' },
+        parameterState: { type: 'object' },
+        bounds: { type: 'object' },
+        triangleCount: { type: 'number' },
+        logs: { type: 'array' },
+        durationMs: { type: 'number' },
+        cacheHit: { type: 'boolean' },
+        depsSha256: { type: 'string' },
+        dataText: { type: 'string' },
+        dataBase64: { type: 'string' },
+        meshDeferred: { type: 'boolean' },
+        deferredMeshId: { type: 'string' },
+        timeline: { type: 'object' },
+        previewHtmlPath: { type: 'string' },
+        error: { type: 'string' },
+      },
+      required: ['ok'],
+      additionalProperties: true,
     },
     annotations: {
       readOnlyHint: false,
@@ -154,9 +190,37 @@ export const MCP_TOOLS: readonly ToolDefinition[] = [
         },
         timeoutMs: {
           type: 'number',
+          minimum: 50,
+          maximum: 600000,
           description: 'Optional render timeout override in milliseconds.',
         },
       },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        isDiff: { type: 'boolean' },
+        empty: { type: 'boolean' },
+        mode: { type: 'string', enum: ['3d', '2d'] },
+        format: { type: 'string', enum: ['off', 'svg'] },
+        computationMode: { type: 'string', enum: ['csg3', 'overlay'] },
+        fallbackReason: { type: 'string' },
+        displayName: { type: 'string' },
+        headRef: { type: 'string' },
+        fromDescription: { type: 'string' },
+        toDescription: { type: 'string' },
+        diffStats: { type: 'object' },
+        bounds: { type: 'object' },
+        triangleCount: { type: 'number' },
+        logs: { type: 'array' },
+        durationMs: { type: 'number' },
+        cacheHit: { type: 'boolean' },
+        previewHtmlPath: { type: 'string' },
+        error: { type: 'string' },
+      },
+      required: ['ok'],
+      additionalProperties: true,
     },
     annotations: {
       readOnlyHint: false,
@@ -238,10 +302,37 @@ export const MCP_TOOLS: readonly ToolDefinition[] = [
         },
         timeoutMs: {
           type: 'number',
+          minimum: 50,
+          maximum: 600000,
           description:
             'Optional export timeout override in milliseconds (defaults to OPENSCAD_RENDER_TIMEOUT_MS or 30000).',
         },
       },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        engine: { type: 'string', enum: ['wasm'] },
+        backend: { type: 'string', enum: ['manifold', 'cgal'] },
+        format: { type: 'string' },
+        exportFormat: { type: 'string' },
+        displayName: { type: 'string' },
+        versionLabel: { type: 'string' },
+        viewName: { type: 'string' },
+        outputPath: { type: 'string' },
+        byteSize: { type: 'number' },
+        durationMs: { type: 'number' },
+        cacheHit: { type: 'boolean' },
+        bounds: { type: 'object' },
+        facets: { type: 'number' },
+        contours: { type: 'number' },
+        warnings: { type: 'array' },
+        logs: { type: 'array' },
+        error: { type: 'string' },
+      },
+      required: ['ok'],
+      additionalProperties: true,
     },
     annotations: {
       readOnlyHint: false,
@@ -266,6 +357,13 @@ export const MCP_TOOLS: readonly ToolDefinition[] = [
           required: ['name', 'resourceUri'],
         },
       },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        file: { type: 'object' },
+      },
+      additionalProperties: true,
     },
     annotations: {
       readOnlyHint: true,
@@ -313,7 +411,8 @@ export const MCP_TOOLS: readonly ToolDefinition[] = [
             'migrate_history_metadata',
           ],
           default: 'render',
-          description: 'Viewer operation to execute.',
+          description:
+            'Viewer operation to execute. Action-specific required fields: save_snapshot(pngBase64), get_iteration(modelKey,iterationId), diff_iterations(modelKey,fromIterationId,toIterationId), clear_iterations(modelKey), restore_iteration(modelKey,iterationId), save_pins(modelKey,pins), get_iteration_diff_context(modelKey,iterationIds), migrate_history_metadata(modelKey).',
         },
         code: { type: 'string' },
         projectId: { type: 'string' },
@@ -324,11 +423,21 @@ export const MCP_TOOLS: readonly ToolDefinition[] = [
           description:
             'Optional brief summary (200 chars max) of this revision when recordTrigger is set.',
         },
+        description: {
+          type: 'string',
+          maxLength: 200,
+          description: 'Alias for changeDescription.',
+        },
         backend: { type: 'string', enum: ['manifold', 'cgal'] },
         overrides: { type: 'object' },
         exportFormat: {
           type: 'string',
           enum: ['off', 'stl', 'binstl', 'asciistl', '3mf', 'obj', 'svg', 'dxf', 'csg'],
+        },
+        format: {
+          type: 'string',
+          enum: ['off', 'stl', 'binstl', 'asciistl', '3mf', 'obj', 'svg', 'dxf', 'csg'],
+          description: 'Alias for exportFormat when action is export.',
         },
         versionLabel: {
           type: 'string',
@@ -338,7 +447,7 @@ export const MCP_TOOLS: readonly ToolDefinition[] = [
         overwrite: {
           type: 'boolean',
           description:
-            'When action is export, whether to replace an existing sibling export file (default: false; appends _YYYYMMDD_hhmmss before the extension if the file already exists).',
+            'When action is export, whether to replace an existing sibling export file (default: false; requires an active session-authorized workspace file when true).',
         },
         requireWorkspace: {
           type: 'boolean',
@@ -352,7 +461,11 @@ export const MCP_TOOLS: readonly ToolDefinition[] = [
         },
         requestKey: { type: 'string' },
         supersedeKey: { type: 'string' },
-        timeoutMs: { type: 'number' },
+        timeoutMs: {
+          type: 'number',
+          minimum: 50,
+          maximum: 600000,
+        },
         recordTrigger: {
           type: 'string',
           enum: ['manual', 'customizer_save'],
@@ -419,9 +532,20 @@ export const MCP_TOOLS: readonly ToolDefinition[] = [
         },
         maxChars: {
           type: 'number',
+          minimum: 64,
+          maximum: 200000,
           description: 'Optional per-diff character budget for get_iteration_diff_context.',
         },
       },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        error: { type: 'string' },
+      },
+      required: ['ok'],
+      additionalProperties: true,
     },
     annotations: {
       readOnlyHint: false,

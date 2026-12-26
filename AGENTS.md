@@ -51,26 +51,31 @@ agy-openscad-extension/
 │       └── DejaVu*.ttf              # DejaVu Sans/Bold/Serif/Mono for text() in WASM
 ├── src/
 │   ├── mcp-app/                     # Node.js MCP server & MCP App UI controller
-│   │   ├── server.ts                # Thin stdio CLI entrypoint (cwd guard, readline loop, bounded concurrency, graceful drain)
-│   │   ├── transport.ts             # Strict JSON-RPC 2.0 line parser (-32700/-32600/-32602), EPIPE/backpressure/drain JsonRpcTransport
-│   │   ├── protocolValidation.ts    # Explicit MCP protocolVersion negotiation & centralized inputSchema argument validation
-│   │   ├── toolsSchema.ts           # SERVER_INFO, VIEWER_RESOURCE_URI, MCP_TOOLS definitions & tool annotations
-│   │   ├── requestRouter.ts         # Decoupled testable createMcpServerHandler() JSON-RPC & tools/call router
-│   │   ├── renderActions.ts         # Decomposed per-action handlers for render_scad (export, restore, diff, history, pins, snapshot, cancel)
-│   │   ├── previewService.ts        # Modular evaluateScad preview/render pipeline (deduped Git HEAD, setImmediate OFF parse yield)
+│   │   ├── server.ts                # Thin stdio CLI entrypoint (cwd guard, bounded stdin reader, backpressure, unhandled error teardown, graceful drain)
+│   │   ├── transport.ts             # Strict JSON-RPC 2.0 parser (-32700/-32600/-32602/-32002), bounded 8 MiB line reader, bounded write queue & EPIPE/backpressure JsonRpcTransport
+│   │   ├── logger.ts                # RFC-5424 structured stderr JSON + MCP notifications/message logger with rpcId correlation
+│   │   ├── protocolValidation.ts    # MCP 2025-06-18/2025-03-26/2024-11-05 negotiation, numeric bounds & action-discriminated render_scad validation
+│   │   ├── toolsSchema.ts           # SERVER_INFO, VIEWER_RESOURCE_URI, MCP_TOOLS definitions, outputSchema & tool annotations
+│   │   ├── serverContext.ts         # Injectable ServerContext DI container (iterationStore, authorizedProjects, deferredAssets, logger, wasmPool)
+│   │   ├── requestRouter.ts         # Decoupled createMcpServerHandler() with uninitialized->initialized lifecycle gate, logging/setLevel, progress & telemetry
+│   │   ├── renderActions.ts         # Decomposed per-action handlers for render_scad (session-bound export overwrite auth, restore, diff, history, pins, snapshot, cancel)
+│   │   ├── previewService.ts        # Modular evaluateScad preview/render pipeline (deduped Git HEAD, async iteration recording, progress & setImmediate OFF parse yield)
 │   │   ├── diffService.ts           # Modular evaluateScadDiff, 3-way CSG/3MF/SVG computation & iteration operand loader
-│   │   ├── exportService.ts         # Modular evaluateScadExport (WASM-first STL/3MF/OBJ/OFF/SVG/DXF/CSG, async Git root, atomic writes)
-│   │   ├── pathSecurity.ts          # Unified containment & symlink verification, writeFileAtomicSafe, async bundle caps & true-LRU AuthorizedProjectRegistry
+│   │   ├── exportService.ts         # Modular evaluateScadExport (WASM-first STL/3MF/OBJ/OFF/SVG/DXF/CSG, async Git root, progress & async atomic writes)
+│   │   ├── atomicFs.ts              # Leaf single-source-of-truth for lstat symlink checks, cryptographic-nonce atomic writes (sync/async) & advisory lockfiles
+│   │   ├── pathSecurity.ts          # Unified containment verification, bounded sanitizeOverrides, async bundle caps & true-LRU AuthorizedProjectRegistry
 │   │   ├── gitSource.ts             # Non-blocking async Git subprocess helpers & unified loadGitRefBundleAsync
 │   │   ├── deferredAssets.ts        # Bounded LRU deferred mesh cache & inline 750 KiB diff budget
-│   │   ├── wasmRuntime.ts           # WASM pool/store singletons, font loader, 2D fallback & async timeline metadata builder
-│   │   ├── standaloneHtml.ts        # In-memory cached viewer.html loader & atomic standalone HTML writer
-│   │   ├── iterationStore.ts        # Disk-persisted 50/model, 100 MiB FIFO iteration, pin & displayName-lookup store (${PLUGIN_DATA}/iterations)
-│   │   ├── snapshotStore.ts         # PNG validation (magic/IHDR/1 MiB) & FIFO-20 non-repo store
-│   │   ├── wasmEngine.ts            # Parallel 3-worker WasmWorkerPool, 3-way CSG/2D SVG diff & SHA-256 LRU cache
+│   │   ├── wasmRuntime.ts           # WASM pool/store factories, font loader, 2D fallback & async timeline metadata builder
+│   │   ├── standaloneHtml.ts        # In-memory cached viewer.html loader & sync/async atomic standalone HTML writer
+│   │   ├── iterationStore.ts        # Disk-persisted 50/model, 100 MiB FIFO iteration & pin store with async gzip + advisory manifest locking (${PLUGIN_DATA}/iterations)
+│   │   ├── snapshotStore.ts         # PNG validation (magic/IHDR/1 MiB), symlink-safe lstat FIFO-20 pruning & sync/async atomic writes
+│   │   ├── wasmEngine.ts            # Parallel 3-worker WasmWorkerPool, pool telemetry metrics & SHA-256 LRU render cache
+│   │   ├── wasmDiffEngine.ts        # 3-way Manifold CSG / 3MF / 2D SVG diff orchestrators decoupled from WasmWorkerPool
 │   │   ├── wasmWorker.ts            # Dedicated node:worker_threads OpenSCAD WASM worker
 │   │   ├── wasmWorkerTypes.ts       # Shared worker job contract & multi-pass log deduplication
-│   │   └── viewer.ts                # MCP Apps iframe postMessage client, right-side History drawer, Split Wipe & pin controller
+│   │   ├── viewerRpc.ts             # Hardened MCP Apps postMessage JSON-RPC client (window.parent guard, pinned origin, timeouts, AbortSignal & dispose)
+│   │   └── viewer.ts                # MCP Apps UI controller, right-side History drawer, Split Wipe & pin controller
 │   ├── webview/                     # Browser rendering layer (shared with viewer.ts)
 │   │   ├── renderer3d.ts            # Zero-dependency Z-up WebGL2 CAD renderer + 3-channel X-Ray diff, gl.SCISSOR_TEST Split Wipe & pin picking
 │   │   ├── viewer2d.ts              # Sandboxed DOMParser 2D SVG pan/zoom, 3-layer boolean diff & Split Wipe viewer
@@ -100,6 +105,7 @@ agy-openscad-extension/
 │   ├── iterationStore.test.ts       # Disk persistence, 50/model cap, 100 MiB FIFO eviction, pins & containment tests
 │   ├── math3d.test.ts
 │   ├── mcpApp.test.ts               # Manifest checks, MCP handshake, live WASM/Git/HTML/cancel/snapshot/SPDX tests
+│   ├── mcpHardening.test.ts         # Direct tests for MCP 2025-06-18 lifecycle, progress/logging, atomic/symlink security, advisory locks, DI services & viewerRpc
 │   ├── offParser.test.ts
 │   ├── openscadParser.test.ts
 │   ├── rendererDiffContract.test.ts # WebGL2 3-channel X-Ray diff, multi-mesh pick, Viewer2D sanitizer & CSS contracts
@@ -176,6 +182,7 @@ Implements MCP stdio JSON-RPC 2.0 with `io.modelcontextprotocol/ui` and `com.goo
     3. When `!clientSupportsUi`, `preview_openscad` and `diff_openscad` automatically write a self-contained standalone HTML preview file (`window.__OPENSCAD_PRELOADED_PAYLOAD__`).
 - **Plugin Manifest & Runtime Constraints**:
   - Never declare required `variables` in `antigravity-plugin/mcp_config.json` (unconfigured variables cause Antigravity to install the plugin disabled).
+  - Keep the MCP server **non-eager** (do not set `"eager": true` on tools in `antigravity-plugin/mcp_config.json`) so tools load lazily on demand rather than eagerly bloating unrelated sessions.
   - Keep `"command": "node"` with `"args": ["${PLUGIN_ROOT}/scripts/mcp-server.mjs"]` in `antigravity-plugin/mcp_config.json`: per Google Antigravity docs, Antigravity Desktop falls back to its bundled Node.js runtime **only** when `"command": "node"`, enabling zero-Node installs on macOS, Linux, and Windows. (`run-mcp-server.sh` remains built as an optional POSIX helper.)
 
 ---
@@ -224,8 +231,8 @@ agy plugin install ./antigravity-plugin
 - **Mandatory Trigger**: Every time a change creates, modifies, or deletes any MCP App file (`src/mcp-app/**`, `antigravity-plugin/mcp_config.json`, `antigravity-plugin/plugin.json`, or MCP bundling/transport logic in `scripts/build-plugin.mjs`), the agent **MUST** invoke the `mcp-audit` skill (`lookup_skill("mcp-audit")` / `.agent/skills/mcp-audit/SKILL.md`) before opening or finalizing the PR.
 - **Quality Bar (`9.50 / 10.00`)**:
   - The target quality bar for the MCP implementation is **9.50 / 10.00** across the 8 weighted dimensions defined in `mcp-audit`.
-  - **No Score Regressions**: No PR may lower the overall score or any individual dimension score below the recorded baseline (`8.11 / 10.00` as of PR #85).
-  - **PR Reporting & Gap Closure**: Include an `## MCP Audit` section in every MCP-touching PR description containing the 8-dimension scorecard, overall score, delta vs. the prior baseline, and remaining action items while the score is below **9.50 / 10.00**. Once the codebase reaches **≥ 9.50 / 10.00**, any PR that drops below **9.50** must be remediated before merge.
+  - **No Score Regressions**: No PR may lower the overall score or any individual dimension score below the recorded baseline (`9.66 / 10.00` as of the MCP 9.5+ hardening PR; up from `8.11 / 10.00` in PR #85).
+  - **Full PR Report Upload & Gap Closure**: Every MCP-touching PR **MUST** include the **full MCP evaluation report** uploaded directly to the PR (in the PR description's `## MCP Audit` section, or as a dedicated PR comment if the full report would exceed GitHub's body size limit) — including the complete 8-dimension scorecard, `Before → After → Δ` progression, full finding-by-finding positive (`+0.xx`) and negative (`-0.xx`) assessments with GitHub-compatible file/line links (never local `file://` URIs), and any remaining action items/roadmap. Once the codebase reaches **≥ 9.50 / 10.00**, any PR that drops below **9.50** must be remediated before merge.
 
 ### Versioning & Tag Convention (IMPORTANT)
 - **Current baseline version**: `1.9.0`.

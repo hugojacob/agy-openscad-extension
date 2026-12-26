@@ -11,14 +11,18 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
   rmSync,
   unlinkSync,
-  writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { gunzipSync, gzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { gunzipSync, gzip, gzipSync } from 'node:zlib';
+import {
+  withAdvisoryFileLockAsync,
+  writeFileAtomicSafe,
+  writeFileAtomicSafeAsync,
+} from './atomicFs.ts';
 import {
   buildIterationParameterSnapshot,
   computeCompactUnifiedDiff,
@@ -55,7 +59,7 @@ const ITERATION_PIN_ID_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 const ITERATION_STALE_TMP_MS = 60_000;
 const ITERATION_MIN_TOTAL_BYTES = 4096;
 
-let iterationStoreTmpSeq = 0;
+const iterStoreGzipAsync = promisify(gzip);
 
 export interface ResolvedModelIdentity {
   modelKey: string;
@@ -609,24 +613,26 @@ function iterStoreWriteFileAtomic(realRoot: string, targetPath: string, data: Bu
   const safeTarget = iterStoreAssertWithinRealRoot(realRoot, targetPath);
   const dir = dirname(safeTarget);
   iterStoreAssertWithinRealRoot(realRoot, dir);
-  mkdirSync(dir, { recursive: true });
+  writeFileAtomicSafe(safeTarget, data, {
+    matchedRealRoot: realRoot,
+    label: 'iteration store file',
+    tempPrefix: 'iter-store',
+  });
+}
+
+async function iterStoreWriteFileAtomicAsync(
+  realRoot: string,
+  targetPath: string,
+  data: Buffer | string
+): Promise<void> {
+  const safeTarget = iterStoreAssertWithinRealRoot(realRoot, targetPath);
+  const dir = dirname(safeTarget);
   iterStoreAssertWithinRealRoot(realRoot, dir);
-
-  const tmpName = `.${basename(safeTarget)}.tmp.${process.pid}.${++iterationStoreTmpSeq}`;
-  const tmpPath = join(dir, tmpName);
-  iterStoreAssertWithinRealRoot(realRoot, tmpPath);
-
-  try {
-    writeFileSync(tmpPath, data);
-    renameSync(tmpPath, safeTarget);
-  } catch (err) {
-    try {
-      unlinkSync(tmpPath);
-    } catch {
-      // Ignore cleanup failures
-    }
-    throw err;
-  }
+  await writeFileAtomicSafeAsync(safeTarget, data, {
+    matchedRealRoot: realRoot,
+    label: 'iteration store file',
+    tempPrefix: 'iter-store',
+  });
 }
 
 function iterStoreSafeUnlink(realRoot: string, targetPath: string): number {
@@ -973,6 +979,11 @@ export class IterationStore {
     iterStoreWriteFileAtomic(this.realRoot, manifestPath, JSON.stringify(manifest, null, 2));
   }
 
+  private async writeManifestAsync(modelDir: string, manifest: StoredModelManifest): Promise<void> {
+    const manifestPath = join(modelDir, 'manifest.json');
+    await iterStoreWriteFileAtomicAsync(this.realRoot, manifestPath, JSON.stringify(manifest, null, 2));
+  }
+
   private toSummary(itemsDir: string, meta: StoredIterationMeta): IterationSummary {
     let hasCachedMesh = false;
     if (
@@ -1309,6 +1320,268 @@ export class IterationStore {
       evictedMeshes: quota.evictedMeshes,
       evictedIterations: evictedIterations + quota.evictedIterations,
     };
+  }
+
+  /**
+   * Non-blocking async variant of recordIteration using async zlib gzip compression,
+   * async atomic writes, and a cooperative cross-process advisory lockfile on manifest.json
+   * so concurrent Antigravity windows never race or block the stdio event loop.
+   */
+  async recordIterationAsync(input: RecordIterationInput): Promise<RecordIterationResult> {
+    const identity = computeModelKey({
+      filePath: input.filePath,
+      displayName: input.displayName,
+    });
+    const modelDir = this.getModelDir(identity.modelKey);
+    const itemsDir = this.getItemsDir(modelDir);
+    const lockPath = join(modelDir, '.manifest.lock');
+    iterStoreAssertWithinRealRoot(this.realRoot, lockPath);
+
+    return await withAdvisoryFileLockAsync(lockPath, async () => {
+      let manifest = this.readManifest(identity.modelKey);
+      if (!manifest) {
+        manifest = {
+          schemaVersion: 1,
+          modelKey: identity.modelKey,
+          canonicalId: identity.canonicalId,
+          displayName: identity.displayName,
+          ...(identity.filePath ? { filePath: identity.filePath } : {}),
+          isInline: identity.isInline,
+          nextIndex: 1,
+          updatedAt: 0,
+          iterations: [],
+        };
+      }
+
+      const normalizedErrorSummary =
+        typeof input.errorSummary === 'string' && input.errorSummary.trim().length > 0
+          ? input.errorSummary.trim().slice(0, 500)
+          : undefined;
+      const explicitDescription = normalizeIterationDescription(input.description);
+
+      const latest =
+        manifest.iterations.length > 0
+          ? manifest.iterations[manifest.iterations.length - 1]
+          : undefined;
+
+      const baseDedup = shouldDeduplicateConsecutiveIteration(latest, {
+        depsSha256: input.depsSha256,
+        status: input.status,
+      });
+      const isDuplicate =
+        baseDedup &&
+        (input.status !== 'error' ||
+          (latest?.errorSummary ?? '') === (normalizedErrorSummary ?? ''));
+
+      if (isDuplicate && latest) {
+        let evictedMeshes = 0;
+        let evictedIterations = 0;
+
+        const latestHasMeshOnDisk =
+          latest.status === 'ok' &&
+          latest.hasCachedMesh &&
+          Boolean(latest.meshFileName) &&
+          iterStoreIsRegularFile(this.realRoot, join(itemsDir, latest.meshFileName!));
+
+        let manifestDirty = false;
+        if (explicitDescription && !latest.description) {
+          latest.description = explicitDescription;
+          manifestDirty = true;
+        }
+
+        if (latest.status === 'ok' && !latestHasMeshOnDisk && typeof input.dataText === 'string') {
+          const format: 'off' | 'svg' = input.format === 'svg' || input.mode === '2d' ? 'svg' : 'off';
+          const meshFileName = `${latest.id}.${format}.gz`;
+          const meshGz = await iterStoreGzipAsync(Buffer.from(input.dataText, 'utf8'));
+          await iterStoreWriteFileAtomicAsync(this.realRoot, join(itemsDir, meshFileName), meshGz);
+          latest.format = format;
+          latest.mode = input.mode === '2d' ? '2d' : '3d';
+          latest.hasCachedMesh = true;
+          latest.meshFileName = meshFileName;
+          latest.meshBytesDisk = meshGz.byteLength;
+          if (typeof input.triangleCount === 'number' && Number.isFinite(input.triangleCount)) {
+            latest.triangleCount = Math.max(0, Math.floor(input.triangleCount));
+          }
+          const safeBounds = iterStoreSanitizeBounds(input.bounds);
+          if (safeBounds) {
+            latest.bounds = safeBounds;
+          }
+          manifestDirty = true;
+        }
+
+        if (manifestDirty) {
+          manifest.updatedAt = this.allocateTimestamp(input.timestamp);
+          await this.writeManifestAsync(modelDir, manifest);
+          await new Promise<void>((r) => setImmediate(r));
+          const quota = this.enforceDiskQuota({
+            protectModelKey: identity.modelKey,
+            protectIterationId: latest.id,
+          });
+          evictedMeshes = quota.evictedMeshes;
+          evictedIterations = quota.evictedIterations;
+          manifest = this.readManifest(identity.modelKey) ?? manifest;
+        }
+
+        const finalLatest = manifest.iterations.find((it) => it.id === latest.id) ?? latest;
+        return {
+          modelKey: identity.modelKey,
+          isInline: identity.isInline,
+          iteration: this.toSummary(itemsDir, finalLatest),
+          deduplicated: true,
+          iterations: this.buildSummaries(modelDir, manifest),
+          evictedMeshes,
+          evictedIterations,
+        };
+      }
+
+      const index = manifest.nextIndex++;
+      const label = `v${index}`;
+      const timestamp = this.allocateTimestamp(input.timestamp);
+      const shortHex = iterStoreShortIdHash(identity.modelKey, index, input.depsSha256, timestamp);
+      const id = `iter_${String(index).padStart(4, '0')}_${shortHex}`;
+      const mode: '3d' | '2d' = input.mode === '2d' ? '2d' : '3d';
+      const format: 'off' | 'svg' = input.format === 'svg' || mode === '2d' ? 'svg' : 'off';
+      const backend: RenderBackend = input.backend === 'cgal' ? 'cgal' : 'manifold';
+      const cleanTrigger = iterStoreSanitizeTrigger(input.trigger);
+      const cleanOverrides = iterStoreSanitizeOverrides(input.overrides);
+      const cleanLogs = iterStoreSanitizeLogs(input.logs);
+      const cleanFiles = iterStoreSanitizeWorkspaceFiles(input.files);
+
+      let resolvedDescription = explicitDescription;
+      if (!resolvedDescription) {
+        let prevSourceCode: string | undefined;
+        for (let i = manifest.iterations.length - 1; i >= 0; i--) {
+          if (manifest.iterations[i].status === 'ok') {
+            prevSourceCode = this.readBundleSourceCode(itemsDir, manifest.iterations[i]);
+            if (prevSourceCode !== undefined) break;
+          }
+        }
+        if (prevSourceCode === undefined && latest) {
+          prevSourceCode = this.readBundleSourceCode(itemsDir, latest);
+        }
+        resolvedDescription = generateFallbackIterationDescription({
+          trigger: cleanTrigger,
+          status: input.status,
+          isInitial: manifest.iterations.length === 0,
+          previousSourceCode: prevSourceCode,
+          currentSourceCode: input.sourceCode ?? '',
+          overrides: cleanOverrides,
+          errorSummary: normalizedErrorSummary,
+          displayName: identity.displayName,
+        });
+      }
+
+      const resolvedParameters = Array.isArray(input.parameters)
+        ? input.parameters
+        : parseCustomizerParameters(input.sourceCode ?? '');
+      const { parameterState } = buildIterationParameterSnapshot(resolvedParameters, cleanOverrides);
+      const parameterCount = Object.keys(parameterState).length;
+
+      const bundle: StoredIterationBundle = {
+        schemaVersion: 1,
+        id,
+        entryFile: input.entryFile || 'main.scad',
+        sourceCode: input.sourceCode ?? '',
+        files: cleanFiles,
+        overrides: cleanOverrides,
+        backend,
+        parameters: resolvedParameters,
+        parameterState,
+        logs: cleanLogs,
+        ...(normalizedErrorSummary ? { errorSummary: normalizedErrorSummary } : {}),
+        ...(resolvedDescription ? { description: resolvedDescription } : {}),
+      };
+
+      const bundleFileName = `${id}.bundle.json.gz`;
+      const bundleGz = await iterStoreGzipAsync(Buffer.from(JSON.stringify(bundle), 'utf8'));
+      await iterStoreWriteFileAtomicAsync(this.realRoot, join(itemsDir, bundleFileName), bundleGz);
+
+      let hasCachedMesh = false;
+      let meshFileName: string | undefined;
+      let meshBytesDisk = 0;
+
+      if (input.status === 'ok' && typeof input.dataText === 'string') {
+        meshFileName = `${id}.${format}.gz`;
+        const meshGz = await iterStoreGzipAsync(Buffer.from(input.dataText, 'utf8'));
+        await iterStoreWriteFileAtomicAsync(this.realRoot, join(itemsDir, meshFileName), meshGz);
+        hasCachedMesh = true;
+        meshBytesDisk = meshGz.byteLength;
+      }
+
+      const safeBounds = iterStoreSanitizeBounds(input.bounds);
+      const triangleCount =
+        typeof input.triangleCount === 'number' && Number.isFinite(input.triangleCount)
+          ? Math.max(0, Math.floor(input.triangleCount))
+          : undefined;
+
+      const meta: StoredIterationMeta = {
+        id,
+        index,
+        label,
+        timestamp,
+        trigger: cleanTrigger,
+        status: input.status,
+        mode,
+        format,
+        backend,
+        depsSha256: input.depsSha256,
+        displayName: identity.displayName,
+        entryFile: input.entryFile || 'main.scad',
+        ...(triangleCount !== undefined ? { triangleCount } : {}),
+        ...(safeBounds ? { bounds: safeBounds } : {}),
+        ...(normalizedErrorSummary ? { errorSummary: normalizedErrorSummary } : {}),
+        ...(resolvedDescription ? { description: resolvedDescription } : {}),
+        parameterState,
+        parameterCount,
+        hasCachedMesh,
+        ...(meshFileName ? { meshFileName } : {}),
+        meshBytesDisk,
+        bundleFileName,
+        bundleBytesDisk: bundleGz.byteLength,
+      };
+
+      manifest.displayName = identity.displayName;
+      manifest.canonicalId = identity.canonicalId;
+      manifest.isInline = identity.isInline;
+      if (identity.filePath) {
+        manifest.filePath = identity.filePath;
+      }
+      manifest.updatedAt = timestamp;
+      manifest.iterations.push(meta);
+
+      let evictedIterations = 0;
+      while (manifest.iterations.length > this.maxIterationsPerModel) {
+        const oldest = manifest.iterations.shift()!;
+        if (oldest.meshFileName && ITERATION_SAFE_FILENAME_RE.test(oldest.meshFileName)) {
+          iterStoreSafeUnlink(this.realRoot, join(itemsDir, oldest.meshFileName));
+        }
+        if (oldest.bundleFileName && ITERATION_SAFE_FILENAME_RE.test(oldest.bundleFileName)) {
+          iterStoreSafeUnlink(this.realRoot, join(itemsDir, oldest.bundleFileName));
+        }
+        evictedIterations++;
+      }
+
+      await this.writeManifestAsync(modelDir, manifest);
+      await new Promise<void>((r) => setImmediate(r));
+
+      const quota = this.enforceDiskQuota({
+        protectModelKey: identity.modelKey,
+        protectIterationId: id,
+      });
+
+      const refreshed = this.readManifest(identity.modelKey) ?? manifest;
+      const savedMeta = refreshed.iterations.find((it) => it.id === id) ?? meta;
+
+      return {
+        modelKey: identity.modelKey,
+        isInline: identity.isInline,
+        iteration: this.toSummary(itemsDir, savedMeta),
+        deduplicated: false,
+        iterations: this.buildSummaries(modelDir, refreshed),
+        evictedMeshes: quota.evictedMeshes,
+        evictedIterations: evictedIterations + quota.evictedIterations,
+      };
+    });
   }
 
   listIterations(modelKey: string): IterationSummary[] {

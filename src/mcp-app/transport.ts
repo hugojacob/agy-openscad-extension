@@ -2,13 +2,18 @@
 // SPDX-License-Identifier: MIT
 // Licensed under the MIT License. See LICENSE for details.
 
-import type { Writable } from 'node:stream';
+import type { Readable, Writable } from 'node:stream';
 
 export const JSONRPC_PARSE_ERROR = -32700;
 export const JSONRPC_INVALID_REQUEST = -32600;
 export const JSONRPC_METHOD_NOT_FOUND = -32601;
 export const JSONRPC_INVALID_PARAMS = -32602;
 export const JSONRPC_INTERNAL_ERROR = -32603;
+export const JSONRPC_SERVER_NOT_INITIALIZED = -32002;
+
+export const MAX_JSONRPC_LINE_BYTES = 8 * 1024 * 1024; // 8 MiB hard per-line ceiling
+export const DEFAULT_MAX_QUEUED_WRITES = 256;
+export const DEFAULT_MAX_QUEUED_BYTES = 32 * 1024 * 1024; // 32 MiB outbound queue ceiling
 
 export interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -25,6 +30,138 @@ export type JsonRpcParseOutcome =
 export interface JsonRpcTransportOptions {
   output?: Writable;
   maxConcurrent?: number;
+  maxQueuedWrites?: number;
+  maxQueuedBytes?: number;
+  onBackpressureChange?: (paused: boolean) => void;
+}
+
+export interface BoundedLineReaderOptions {
+  maxLineBytes?: number;
+  onLine: (line: string) => void;
+  onOversizedLine: (byteLength: number, maxLineBytes: number) => void;
+  onClose?: () => void;
+}
+
+export interface BoundedLineReader {
+  pause(): void;
+  resume(): void;
+  close(): void;
+}
+
+/**
+ * Memory-bounded newline-delimited reader for stdio JSON-RPC frames.
+ * Discards oversized lines without buffering unbounded payloads into V8 heap
+ * and supports clean pause/resume inbound backpressure.
+ */
+export function createBoundedLineReader(
+  input: Readable,
+  options: BoundedLineReaderOptions
+): BoundedLineReader {
+  const maxLineBytes = Math.max(256, Math.floor(options.maxLineBytes ?? MAX_JSONRPC_LINE_BYTES));
+  let chunks: Buffer[] = [];
+  let bufferedBytes = 0;
+  let skippingOversized = false;
+  let oversizedBytes = 0;
+  let closed = false;
+
+  const flushLine = (): void => {
+    if (skippingOversized) {
+      const total = oversizedBytes;
+      skippingOversized = false;
+      oversizedBytes = 0;
+      chunks = [];
+      bufferedBytes = 0;
+      options.onOversizedLine(total, maxLineBytes);
+      return;
+    }
+    const lineBuf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, bufferedBytes);
+    chunks = [];
+    bufferedBytes = 0;
+    const raw = lineBuf.toString('utf8');
+    const trimmedCr = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    options.onLine(trimmedCr);
+  };
+
+  const onData = (rawChunk: Buffer | string): void => {
+    if (closed) return;
+    const buf = typeof rawChunk === 'string' ? Buffer.from(rawChunk, 'utf8') : rawChunk;
+    let offset = 0;
+
+    while (offset < buf.length && !closed) {
+      const nlIdx = buf.indexOf(0x0a, offset);
+      if (nlIdx === -1) {
+        const slice = buf.subarray(offset);
+        if (skippingOversized) {
+          oversizedBytes += slice.length;
+        } else if (bufferedBytes + slice.length > maxLineBytes) {
+          skippingOversized = true;
+          oversizedBytes = bufferedBytes + slice.length;
+          chunks = [];
+          bufferedBytes = 0;
+        } else if (slice.length > 0) {
+          chunks.push(Buffer.from(slice));
+          bufferedBytes += slice.length;
+        }
+        return;
+      }
+
+      const slice = buf.subarray(offset, nlIdx);
+      if (skippingOversized) {
+        oversizedBytes += slice.length;
+      } else if (bufferedBytes + slice.length > maxLineBytes) {
+        skippingOversized = true;
+        oversizedBytes = bufferedBytes + slice.length;
+        chunks = [];
+        bufferedBytes = 0;
+      } else if (slice.length > 0) {
+        chunks.push(Buffer.from(slice));
+        bufferedBytes += slice.length;
+      }
+      flushLine();
+      offset = nlIdx + 1;
+    }
+  };
+
+  const onEnd = (): void => {
+    if (closed) return;
+    if (skippingOversized || bufferedBytes > 0) {
+      flushLine();
+    }
+    closed = true;
+    options.onClose?.();
+  };
+
+  const onClose = (): void => {
+    if (closed) return;
+    closed = true;
+    options.onClose?.();
+  };
+
+  input.on('data', onData);
+  input.on('end', onEnd);
+  input.on('close', onClose);
+
+  return {
+    pause: () => {
+      if (!closed) {
+        input.pause();
+      }
+    },
+    resume: () => {
+      if (!closed) {
+        input.resume();
+      }
+    },
+    close: () => {
+      if (closed) return;
+      closed = true;
+      input.off('data', onData);
+      input.off('end', onEnd);
+      input.off('close', onClose);
+      chunks = [];
+      bufferedBytes = 0;
+    },
+  };
 }
 
 /**
@@ -119,16 +256,22 @@ export function parseJsonRpcLine(rawLine: string): JsonRpcParseOutcome {
 }
 
 /**
- * Stdio JSON-RPC 2.0 transport with EPIPE resilience, write backpressure buffering,
- * bounded in-flight concurrency tracking, and graceful drain on shutdown.
+ * Stdio JSON-RPC 2.0 transport with EPIPE resilience, bounded write backpressure buffering,
+ * inbound backpressure signalling, bounded in-flight concurrency tracking, and graceful drain on shutdown.
  */
 export class JsonRpcTransport {
   private readonly output: Writable;
   private readonly maxConcurrent: number;
-  private readonly pendingWriteQueue: string[] = [];
+  private readonly maxQueuedWrites: number;
+  private readonly maxQueuedBytes: number;
+  private readonly onBackpressureChange?: (paused: boolean) => void;
+  private readonly pendingWriteQueue: Array<{ payload: string; bytes: number }> = [];
+  private queuedBytes = 0;
+  private droppedWrites = 0;
   private readonly inFlight = new Set<Promise<void>>();
   private readonly drainWaiters: Array<() => void> = [];
   private waitingForDrain = false;
+  private backpressureActive = false;
   private closed = false;
   private epipeSeen = false;
   private readonly onStreamError: (err: NodeJS.ErrnoException) => void;
@@ -138,6 +281,9 @@ export class JsonRpcTransport {
   constructor(options: JsonRpcTransportOptions = {}) {
     this.output = options.output ?? process.stdout;
     this.maxConcurrent = Math.max(1, Math.floor(options.maxConcurrent ?? 32));
+    this.maxQueuedWrites = Math.max(1, Math.floor(options.maxQueuedWrites ?? DEFAULT_MAX_QUEUED_WRITES));
+    this.maxQueuedBytes = Math.max(1024, Math.floor(options.maxQueuedBytes ?? DEFAULT_MAX_QUEUED_BYTES));
+    this.onBackpressureChange = options.onBackpressureChange;
 
     this.onStreamError = (err: NodeJS.ErrnoException) => {
       if (err && (err.code === 'EPIPE' || err.code === 'ERR_STREAM_DESTROYED')) {
@@ -145,7 +291,9 @@ export class JsonRpcTransport {
       }
       this.closed = true;
       this.pendingWriteQueue.length = 0;
+      this.queuedBytes = 0;
       this.waitingForDrain = false;
+      this.syncBackpressureState();
       this.notifyDrainWaiters();
     };
 
@@ -157,7 +305,9 @@ export class JsonRpcTransport {
     this.onStreamClose = () => {
       this.closed = true;
       this.pendingWriteQueue.length = 0;
+      this.queuedBytes = 0;
       this.waitingForDrain = false;
+      this.syncBackpressureState();
       this.notifyDrainWaiters();
     };
 
@@ -182,6 +332,14 @@ export class JsonRpcTransport {
     return this.pendingWriteQueue.length;
   }
 
+  get queuedWriteBytes(): number {
+    return this.queuedBytes;
+  }
+
+  get droppedWriteCount(): number {
+    return this.droppedWrites;
+  }
+
   get concurrencyLimit(): number {
     return this.maxConcurrent;
   }
@@ -192,11 +350,31 @@ export class JsonRpcTransport {
       return false;
     }
     const payload = `${JSON.stringify(msg)}\n`;
+    const bytes = Buffer.byteLength(payload, 'utf8');
     if (this.waitingForDrain || this.pendingWriteQueue.length > 0) {
-      this.pendingWriteQueue.push(payload);
+      if (
+        this.pendingWriteQueue.length >= this.maxQueuedWrites ||
+        this.queuedBytes + bytes > this.maxQueuedBytes
+      ) {
+        this.droppedWrites++;
+        return false;
+      }
+      this.pendingWriteQueue.push({ payload, bytes });
+      this.queuedBytes += bytes;
+      this.syncBackpressureState();
       return false;
     }
-    return this.writeChunk(payload);
+    const ok = this.writeChunk(payload);
+    this.syncBackpressureState();
+    return ok;
+  }
+
+  sendNotification(method: string, params: Record<string, unknown>): boolean {
+    return this.send({
+      jsonrpc: '2.0',
+      method,
+      params,
+    });
   }
 
   sendError(
@@ -240,8 +418,10 @@ export class JsonRpcTransport {
       // Request errors are converted to JSON-RPC responses by the router
     });
     this.inFlight.add(wrapped);
+    this.syncBackpressureState();
     void wrapped.finally(() => {
       this.inFlight.delete(wrapped);
+      this.syncBackpressureState();
     });
   }
 
@@ -282,11 +462,25 @@ export class JsonRpcTransport {
   dispose(): void {
     this.closed = true;
     this.pendingWriteQueue.length = 0;
+    this.queuedBytes = 0;
     this.waitingForDrain = false;
     this.output.off('error', this.onStreamError);
     this.output.off('drain', this.onStreamDrain);
     this.output.off('close', this.onStreamClose);
+    this.syncBackpressureState();
     this.notifyDrainWaiters();
+  }
+
+  private syncBackpressureState(): void {
+    const shouldPause =
+      !this.closed &&
+      (this.waitingForDrain ||
+        this.pendingWriteQueue.length > 0 ||
+        this.inFlight.size >= this.maxConcurrent);
+    if (shouldPause !== this.backpressureActive) {
+      this.backpressureActive = shouldPause;
+      this.onBackpressureChange?.(shouldPause);
+    }
   }
 
   private writeChunk(chunk: string): boolean {
@@ -303,7 +497,9 @@ export class JsonRpcTransport {
       }
       this.closed = true;
       this.pendingWriteQueue.length = 0;
+      this.queuedBytes = 0;
       this.waitingForDrain = false;
+      this.syncBackpressureState();
       this.notifyDrainWaiters();
       return false;
     }
@@ -312,8 +508,10 @@ export class JsonRpcTransport {
   private flushQueue(): void {
     while (!this.closed && !this.waitingForDrain && this.pendingWriteQueue.length > 0) {
       const next = this.pendingWriteQueue.shift()!;
-      this.writeChunk(next);
+      this.queuedBytes = Math.max(0, this.queuedBytes - next.bytes);
+      this.writeChunk(next.payload);
     }
+    this.syncBackpressureState();
     if (!this.waitingForDrain && this.pendingWriteQueue.length === 0) {
       this.notifyDrainWaiters();
     }

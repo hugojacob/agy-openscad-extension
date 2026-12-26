@@ -15,9 +15,10 @@
 
 ## MCP Audit (Required when `src/mcp-app/**` or MCP manifests are touched)
 - [ ] Invoked `mcp-audit` skill (target bar: **9.50 / 10.00**, zero score regression)
+- [ ] Uploaded full MCP evaluation report (8-dimension scorecard, `Before → After → Δ`, and complete finding-by-finding positive/negative assessment with GitHub-compatible links)
 - Score: `X.XX / 10.00` (Δ vs baseline: `+0.00`)
 
-<!-- Paste 8-dimension scorecard and any remaining gap-to-9.50 items when touching the MCP App. -->
+<!-- Paste the full MCP evaluation report below (or upload it as a dedicated PR comment if the body would exceed GitHub's character limit). -->
 
 ## Screenshots (Required when UI/viewer behavior changes)
 

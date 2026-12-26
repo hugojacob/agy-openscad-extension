@@ -9,6 +9,11 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import {
+  computeThreeWay3mfMeshDiff,
+  computeThreeWayMeshDiff,
+  computeTwoWaySvgDiff,
+} from '../src/mcp-app/wasmDiffEngine.ts';
+import {
   DEFAULT_CACHE_MAX_BYTES,
   DEFAULT_CACHE_MAX_ENTRIES,
   DEFAULT_MAX_WORKERS,
@@ -18,9 +23,6 @@ import {
   computeDepsSha256,
   computeFontsSignature,
   computeRenderCacheKey,
-  computeThreeWay3mfMeshDiff,
-  computeThreeWayMeshDiff,
-  computeTwoWaySvgDiff,
   computeUnionSvgViewBox,
   ensureValidProcessCwd,
   hasFatalCsgErrorLog,

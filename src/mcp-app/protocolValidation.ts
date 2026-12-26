@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 // Licensed under the MIT License. See LICENSE for details.
 
-export const SUPPORTED_MCP_PROTOCOL_VERSIONS = ['2025-03-26', '2024-11-05'] as const;
+export const SUPPORTED_MCP_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'] as const;
 export const DEFAULT_MCP_PROTOCOL_VERSION = SUPPORTED_MCP_PROTOCOL_VERSIONS[0];
 
 export interface JsonSchemaProperty {
@@ -11,20 +11,45 @@ export interface JsonSchemaProperty {
   default?: unknown;
   description?: string;
   maxLength?: number;
+  minimum?: number;
+  maximum?: number;
   items?: JsonSchemaProperty;
   properties?: Record<string, JsonSchemaProperty>;
   required?: readonly string[];
+  additionalProperties?: boolean | JsonSchemaProperty;
 }
 
 export interface ToolInputSchema {
   type: 'object';
   properties: Record<string, JsonSchemaProperty>;
   required?: readonly string[];
+  additionalProperties?: boolean;
+}
+
+export interface ToolOutputSchema {
+  type: 'object';
+  properties: Record<string, JsonSchemaProperty>;
+  required?: readonly string[];
+  additionalProperties?: boolean;
 }
 
 export type ToolValidationResult =
   | { ok: true; args: Record<string, unknown> }
   | { ok: false; error: string };
+
+/**
+ * Per-action required parameter contracts for the multiplexed `render_scad` tool.
+ */
+export const RENDER_SCAD_ACTION_REQUIRED_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  save_snapshot: ['pngBase64'],
+  get_iteration: ['modelKey', 'iterationId'],
+  diff_iterations: ['modelKey', 'fromIterationId', 'toIterationId'],
+  clear_iterations: ['modelKey'],
+  restore_iteration: ['modelKey', 'iterationId'],
+  save_pins: ['modelKey', 'pins'],
+  get_iteration_diff_context: ['modelKey', 'iterationIds'],
+  migrate_history_metadata: ['modelKey'],
+};
 
 /**
  * Negotiates the MCP protocol version against the server's explicit supported list.
@@ -64,6 +89,12 @@ function protoValidateProperty(
   } else if (prop.type === 'number') {
     if (typeof value !== 'number' || !Number.isFinite(value)) {
       return `Invalid argument "${pathLabel}": expected finite number, got ${protoDescribeType(value)}.`;
+    }
+    if (prop.minimum !== undefined && value < prop.minimum) {
+      return `Invalid argument "${pathLabel}": expected number >= ${prop.minimum}, got ${value}.`;
+    }
+    if (prop.maximum !== undefined && value > prop.maximum) {
+      return `Invalid argument "${pathLabel}": expected number <= ${prop.maximum}, got ${value}.`;
     }
   } else if (prop.type === 'boolean') {
     if (typeof value !== 'boolean') {
@@ -111,13 +142,35 @@ function protoValidateProperty(
 }
 
 /**
+ * Enforces discriminated required-field contracts for the multiplexed `render_scad` tool.
+ */
+export function validateRenderScadActionArgs(args: Record<string, unknown>): string | null {
+  const action = typeof args.action === 'string' ? args.action : undefined;
+  if (!action) {
+    return null;
+  }
+  const requiredFields = RENDER_SCAD_ACTION_REQUIRED_FIELDS[action];
+  if (!requiredFields) {
+    return null;
+  }
+  for (const field of requiredFields) {
+    const val = args[field];
+    if (val === undefined || (typeof val === 'string' && val.trim().length === 0)) {
+      return `Missing required argument "${field}" for render_scad action "${action}".`;
+    }
+  }
+  return null;
+}
+
+/**
  * Validates tools/call arguments against a tool's declared JSON inputSchema.
  * Note: string maxLength on descriptive fields (e.g. changeDescription) is enforced by
  * domain clamping rather than hard rejection to preserve backward compatibility.
  */
 export function validateToolArguments(
   schema: ToolInputSchema,
-  rawArgs: unknown
+  rawArgs: unknown,
+  toolName?: string
 ): ToolValidationResult {
   if (rawArgs === undefined) {
     if (schema.required && schema.required.length > 0) {
@@ -149,6 +202,16 @@ export function validateToolArguments(
     const err = protoValidateProperty(key, args[key], propSchema);
     if (err) {
       return { ok: false, error: err };
+    }
+  }
+
+  if (toolName === 'render_scad') {
+    // Allow explicit security rejection of raw filePath/outputPath to surface clear domain errors
+    if (args.filePath === undefined && !(args.action === 'export' && args.outputPath !== undefined)) {
+      const actionErr = validateRenderScadActionArgs(args);
+      if (actionErr) {
+        return { ok: false, error: actionErr };
+      }
     }
   }
 

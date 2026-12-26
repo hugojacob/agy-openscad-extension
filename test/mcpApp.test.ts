@@ -113,8 +113,14 @@ test('antigravity-plugin manifest, mcp_config, logo, rules, and skill conform to
     undefined,
     'mcp_config.json must not declare PLUGIN_DATA in env (Antigravity sets it automatically and --strict warns)'
   );
-  assert.equal(serverCfg.tools?.preview_openscad?.eager, true);
-  assert.equal(serverCfg.tools?.diff_openscad?.eager, true);
+  const configuredTools = (serverCfg.tools ?? {}) as Record<string, { eager?: boolean }>;
+  for (const [toolName, toolCfg] of Object.entries(configuredTools)) {
+    assert.notEqual(
+      toolCfg?.eager,
+      true,
+      `mcp_config.json must keep ${toolName} non-eager by design`
+    );
+  }
   assert.equal(serverCfg.variables, undefined, 'mcp_config.json must not declare required variables');
 
   const skillPath = join(PLUGIN_DIR, 'skills/openscad-preview/SKILL.md');
@@ -400,6 +406,12 @@ test('mcp-server live WASM tools/call renders 3D with -D overrides, multi-file i
 
     const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
     const responses = await sendMcpRequests(serverPath, [
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-03-26', capabilities: {} },
+      },
       {
         jsonrpc: '2.0',
         id: 10,

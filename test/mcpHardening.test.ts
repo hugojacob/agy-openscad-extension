@@ -1,0 +1,643 @@
+// Copyright (c) 2026 Hugo Drumond Jacob
+// SPDX-License-Identifier: MIT
+// Licensed under the MIT License. See LICENSE for details.
+
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { PassThrough, type Readable, type Writable } from 'node:stream';
+import test from 'node:test';
+import { withAdvisoryFileLockAsync } from '../src/mcp-app/atomicFs.ts';
+import { DeferredAssetStore } from '../src/mcp-app/deferredAssets.ts';
+import { evaluateScadDiff } from '../src/mcp-app/diffService.ts';
+import { evaluateScadExport } from '../src/mcp-app/exportService.ts';
+import { IterationStore, computeModelKey } from '../src/mcp-app/iterationStore.ts';
+import { ServerLogger } from '../src/mcp-app/logger.ts';
+import {
+  AuthorizedProjectRegistry,
+  MAX_OVERRIDE_KEYS,
+  MAX_OVERRIDE_STRING_LENGTH,
+  MAX_OVERRIDE_VECTOR_LENGTH,
+  sanitizeOverrides,
+} from '../src/mcp-app/pathSecurity.ts';
+import { evaluateScad } from '../src/mcp-app/previewService.ts';
+import {
+  negotiateProtocolVersion,
+  validateToolArguments,
+} from '../src/mcp-app/protocolValidation.ts';
+import { dispatchRenderScadAction } from '../src/mcp-app/renderActions.ts';
+import { createMcpServerHandler } from '../src/mcp-app/requestRouter.ts';
+import { createServerContext } from '../src/mcp-app/serverContext.ts';
+import {
+  pruneSnapshotDirFifo,
+  saveSnapshotPngAsync,
+} from '../src/mcp-app/snapshotStore.ts';
+import { MCP_TOOLS, findToolDefinition } from '../src/mcp-app/toolsSchema.ts';
+import {
+  JSONRPC_INVALID_PARAMS,
+  JSONRPC_INVALID_REQUEST,
+  JSONRPC_SERVER_NOT_INITIALIZED,
+  JsonRpcTransport,
+  createBoundedLineReader,
+} from '../src/mcp-app/transport.ts';
+import {
+  createViewerRpcClient,
+  type ViewerRpcMessage,
+  type ViewerRpcWindowLike,
+} from '../src/mcp-app/viewerRpc.ts';
+
+const ROOT = resolve(import.meta.dirname, '..');
+const PLUGIN_DIR = join(ROOT, 'antigravity-plugin');
+
+class CaptureWritable extends EventEmitter {
+  public readonly chunks: string[] = [];
+  public destroyed = false;
+  public writableEnded = false;
+  public returnFalseOnWrite = false;
+
+  write(chunk: string): boolean {
+    this.chunks.push(chunk);
+    return !this.returnFalseOnWrite;
+  }
+
+  messages(): Array<Record<string, unknown>> {
+    return this.chunks
+      .join('')
+      .split('\n')
+      .filter((line) => line.trim().length > 0)
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+  }
+}
+
+function makeTinyPngBase64(): string {
+  const buf = Buffer.alloc(33);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+  buf.writeUInt32BE(13, 8);
+  buf.write('IHDR', 12, 'ascii');
+  buf.writeUInt32BE(16, 16);
+  buf.writeUInt32BE(16, 20);
+  buf[24] = 8; // bit depth
+  buf[25] = 6; // RGBA
+  buf[26] = 0;
+  buf[27] = 0;
+  buf[28] = 0;
+  return buf.toString('base64');
+}
+
+test('P0: MCP lifecycle gate rejects pre-init calls (-32002), allows pre-init ping, rejects duplicate init, supports 2025-06-18, outputSchema, logging/setLevel, and notifications/progress', async () => {
+  const out = new CaptureWritable();
+  const stderrLines: string[] = [];
+  const logger = new ServerLogger({
+    stderrMinLevel: 'warning',
+    stderrWriter: (line) => stderrLines.push(line),
+  });
+  const tmpDir = mkdtempSync(join(tmpdir(), 'openscad-p0-'));
+  try {
+    const sctx = createServerContext({
+      iterationStore: new IterationStore({ rootDir: join(tmpDir, 'iters') }),
+      authorizedProjects: new AuthorizedProjectRegistry(8),
+      deferredAssets: new DeferredAssetStore(8, 1024 * 1024),
+      logger,
+      getViewerHtml: () => '<html><body>viewer</body></html>',
+    });
+    const transport = new JsonRpcTransport({ output: out as unknown as Writable });
+    const handler = createMcpServerHandler({ transport, serverContext: sctx });
+
+    assert.equal(handler.getLifecycleState(), 'uninitialized');
+
+    // 1. Pre-init ping succeeds
+    await handler.handleRequest({ jsonrpc: '2.0', id: 1, method: 'ping', params: {} });
+
+    // 2. Pre-init tools/list and tools/call are rejected with -32002
+    await handler.handleRequest({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+    await handler.handleRequest({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'preview_openscad', arguments: {} },
+    });
+
+    // 3. Initialize with 2025-06-18 succeeds and advertises logging capability
+    await handler.handleRequest({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2025-06-18',
+        capabilities: { extensions: { 'io.modelcontextprotocol/ui': {} } },
+      },
+    });
+    assert.equal(handler.getLifecycleState(), 'initialized');
+    assert.equal(handler.getNegotiatedProtocolVersion(), '2025-06-18');
+    await handler.handleRequest({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} });
+
+    // 4. Duplicate initialize rejected with -32600
+    await handler.handleRequest({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'initialize',
+      params: { protocolVersion: '2025-06-18' },
+    });
+
+    // 5. logging/setLevel validates level and forwards notifications/message
+    await handler.handleRequest({
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'logging/setLevel',
+      params: { level: 'bogus' },
+    });
+    await handler.handleRequest({
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'logging/setLevel',
+      params: { level: 'debug' },
+    });
+
+    // 6. tools/list declares outputSchema on every tool
+    await handler.handleRequest({ jsonrpc: '2.0', id: 8, method: 'tools/list', params: {} });
+
+    // 7. tools/call with _meta.progressToken emits notifications/progress + notifications/message
+    await handler.handleRequest({
+      jsonrpc: '2.0',
+      id: 9,
+      method: 'tools/call',
+      params: {
+        name: 'export_openscad',
+        arguments: {},
+        _meta: { progressToken: 'prog-export-1' },
+      },
+    });
+
+    const msgs = out.messages();
+    const byId = new Map(msgs.filter((m) => m.id !== undefined).map((m) => [m.id, m]));
+
+    assert.deepEqual(byId.get(1)?.result, {});
+    assert.equal((byId.get(2)?.error as { code?: number })?.code, JSONRPC_SERVER_NOT_INITIALIZED);
+    assert.equal((byId.get(3)?.error as { code?: number })?.code, JSONRPC_SERVER_NOT_INITIALIZED);
+
+    const initResult = byId.get(4)?.result as {
+      protocolVersion: string;
+      capabilities: { logging?: Record<string, unknown> };
+    };
+    assert.equal(initResult.protocolVersion, '2025-06-18');
+    assert.ok(initResult.capabilities.logging);
+
+    assert.equal((byId.get(5)?.error as { code?: number })?.code, JSONRPC_INVALID_REQUEST);
+    assert.equal((byId.get(6)?.error as { code?: number })?.code, JSONRPC_INVALID_PARAMS);
+    assert.deepEqual(byId.get(7)?.result, {});
+
+    const tools = (byId.get(8)?.result as { tools: typeof MCP_TOOLS }).tools;
+    assert.equal(tools.length, 5);
+    for (const tool of tools) {
+      assert.equal(tool.outputSchema.type, 'object', `${tool.name} must declare outputSchema`);
+    }
+
+    const logNotifications = msgs.filter((m) => m.method === 'notifications/message');
+    assert.ok(logNotifications.length >= 1, 'expected structured notifications/message after logging/setLevel');
+    const logData = (logNotifications[0].params as { data?: { rpcId?: number } })?.data;
+    assert.equal(logData?.rpcId, 9);
+
+    const progressNotifications = msgs.filter((m) => m.method === 'notifications/progress');
+    assert.ok(
+      progressNotifications.length >= 1,
+      'expected notifications/progress when _meta.progressToken is supplied'
+    );
+    assert.equal(
+      (progressNotifications[0].params as { progressToken?: string })?.progressToken,
+      'prog-export-1'
+    );
+
+    assert.equal(negotiateProtocolVersion('2025-06-18'), '2025-06-18');
+    assert.equal(negotiateProtocolVersion('2025-03-26'), '2025-03-26');
+    assert.equal(stderrLines.length, 0);
+    transport.dispose();
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P1: snapshotStore symlink/atomic hardening, sanitizeOverrides bounds, bounded stdin line reader, outbound queue cap, and backpressure signalling', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'openscad-p1-'));
+  const outsideDir = mkdtempSync(join(tmpdir(), 'openscad-p1-out-'));
+  try {
+    // 1. snapshotStore refuses symlinked snapshot dir & lstat-only FIFO skips symlinks
+    const symSnapDir = join(tmpDir, 'sym-snaps');
+    symlinkSync(outsideDir, symSnapDir);
+    await assert.rejects(
+      () => saveSnapshotPngAsync({ pngBase64: makeTinyPngBase64(), snapshotDir: symSnapDir }),
+      /symlink/i
+    );
+
+    const realSnapDir = join(tmpDir, 'snaps');
+    const saved1 = await saveSnapshotPngAsync({
+      pngBase64: makeTinyPngBase64(),
+      displayName: 'part.scad',
+      snapshotDir: realSnapDir,
+      fifoLimit: 2,
+    });
+    assert.ok(existsSync(saved1.path));
+    // No temp files left behind
+    assert.equal(
+      readdirSync(realSnapDir).filter((f) => f.includes('.openscad-snap-')).length,
+      0
+    );
+
+    // Plant a symlinked .png inside snap dir — pruneSnapshotDirFifo must NOT follow or unlink it
+    const outsideTarget = join(outsideDir, 'keep.png');
+    writeFileSync(outsideTarget, 'keep');
+    const symPng = join(realSnapDir, '0000-oldest-sym.png');
+    symlinkSync(outsideTarget, symPng);
+    await saveSnapshotPngAsync({
+      pngBase64: makeTinyPngBase64(),
+      displayName: 'part.scad',
+      snapshotDir: realSnapDir,
+      fifoLimit: 1,
+    });
+    const pruned = pruneSnapshotDirFifo(realSnapDir, 1);
+    assert.equal(pruned, 0); // already pruned to 1 regular file; symlink ignored
+    assert.equal(readFileSync(outsideTarget, 'utf8'), 'keep');
+
+    // 2. sanitizeOverrides enforces key count, string length, vector length, and finite numbers
+    const hugeOverrides: Record<string, unknown> = {
+      okStr: 'x'.repeat(MAX_OVERRIDE_STRING_LENGTH + 500),
+      badNan: Number.NaN,
+      badInf: Number.POSITIVE_INFINITY,
+      badVec: Array.from({ length: MAX_OVERRIDE_VECTOR_LENGTH + 5 }, (_, i) => i),
+      okVec: [1, 2, 3],
+    };
+    for (let i = 0; i < MAX_OVERRIDE_KEYS + 30; i++) {
+      hugeOverrides[`k_${i}`] = i;
+    }
+    const clean = sanitizeOverrides(hugeOverrides);
+    assert.equal(Object.keys(clean).length, MAX_OVERRIDE_KEYS);
+    assert.equal((clean.okStr as string).length, MAX_OVERRIDE_STRING_LENGTH);
+    assert.equal(clean.badNan, undefined);
+    assert.equal(clean.badInf, undefined);
+    assert.equal(clean.badVec, undefined);
+    assert.deepEqual(clean.okVec, [1, 2, 3]);
+
+    // 3. createBoundedLineReader rejects oversized lines without OOM buffering
+    const pass = new PassThrough();
+    const lines: string[] = [];
+    const oversized: number[] = [];
+    let closedCount = 0;
+    const reader = createBoundedLineReader(pass as unknown as Readable, {
+      maxLineBytes: 512,
+      onLine: (line) => lines.push(line),
+      onOversizedLine: (bytes) => oversized.push(bytes),
+      onClose: () => {
+        closedCount++;
+      },
+    });
+    pass.write('{"jsonrpc":"2.0","id":1,"method":"ping"}\n');
+    pass.write(`${'a'.repeat(1024)}\n`);
+    pass.write('{"jsonrpc":"2.0","id":2,"method":"ping"}\n');
+    pass.end();
+    await new Promise<void>((r) => setImmediate(r));
+    assert.equal(lines.length, 2);
+    assert.equal(oversized.length, 1);
+    assert.equal(oversized[0], 1024);
+    assert.equal(closedCount, 1);
+    reader.close();
+
+    // 4. JsonRpcTransport enforces maxQueuedWrites + signals inbound backpressure pause/resume
+    const bpOut = new CaptureWritable();
+    bpOut.returnFalseOnWrite = true;
+    const bpStates: boolean[] = [];
+    const bpTransport = new JsonRpcTransport({
+      output: bpOut as unknown as Writable,
+      maxQueuedWrites: 2,
+      onBackpressureChange: (paused) => bpStates.push(paused),
+    });
+    bpTransport.send({ jsonrpc: '2.0', id: 1, result: {} }); // writes immediately, triggers waitingForDrain
+    bpTransport.send({ jsonrpc: '2.0', id: 2, result: {} }); // queued #1
+    bpTransport.send({ jsonrpc: '2.0', id: 3, result: {} }); // queued #2
+    bpTransport.send({ jsonrpc: '2.0', id: 4, result: {} }); // dropped (exceeds maxQueuedWrites=2)
+    assert.equal(bpTransport.queuedWriteCount, 2);
+    assert.equal(bpTransport.droppedWriteCount, 1);
+    assert.equal(bpStates[0], true);
+
+    bpOut.returnFalseOnWrite = false;
+    bpOut.emit('drain');
+    assert.equal(bpTransport.queuedWriteCount, 0);
+    assert.equal(bpStates[bpStates.length - 1], false);
+    bpTransport.dispose();
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('P2: IterationStore.recordIterationAsync serializes concurrent multi-writer updates via advisory lockfile and reclaims stale locks', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'openscad-p2-'));
+  try {
+    const storeRoot = join(tmpDir, 'iters');
+    const storeA = new IterationStore({ rootDir: storeRoot });
+    const storeB = new IterationStore({ rootDir: storeRoot });
+
+    // Fire 6 concurrent async writes from TWO independent IterationStore instances targeting the same model
+    const results = await Promise.all(
+      Array.from({ length: 6 }, (_, idx) => {
+        const s = idx % 2 === 0 ? storeA : storeB;
+        const size = 10 + idx * 5;
+        const code = `cube([${size}, 10, 10]);\n`;
+        return s.recordIterationAsync({
+          displayName: 'concurrent.scad',
+          trigger: 'llm',
+          status: 'ok',
+          mode: '3d',
+          format: 'off',
+          backend: 'manifold',
+          depsSha256: String(idx + 1).repeat(64).slice(0, 64),
+          entryFile: 'concurrent.scad',
+          sourceCode: code,
+          files: [{ path: 'concurrent.scad', content: code, encoding: 'utf8' }],
+          overrides: {},
+          parameters: [],
+          logs: [],
+          dataText: `OFF\n0 0 0\n# iter ${idx}\n`,
+        });
+      })
+    );
+
+    const modelKey = results[0].modelKey;
+    const listed = storeA.listIterations(modelKey);
+    assert.equal(listed.length, 6, 'all 6 concurrent writes must be preserved with zero lost updates');
+    assert.equal(
+      existsSync(join(storeRoot, 'models', modelKey, '.manifest.lock')),
+      false,
+      'advisory lockfile must be cleaned up after completion'
+    );
+
+    // Stale lockfile reclamation test
+    const staleLock = join(tmpDir, 'stale.lock');
+    writeFileSync(staleLock, '{"pid":999999}', 'utf8');
+    const oldTime = new Date(Date.now() - 20_000);
+    utimesSync(staleLock, oldTime, oldTime);
+    const ran = await withAdvisoryFileLockAsync(
+      staleLock,
+      async () => 'reclaimed',
+      { staleMs: 500, timeoutMs: 2000 }
+    );
+    assert.equal(ran, 'reclaimed');
+    assert.equal(existsSync(staleLock), false);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P3 & P5: discriminated render_scad validation, non-eager mcp_config, isolated ServerContext DI, and direct in-process service/action tests', async () => {
+  // 1. mcp_config.json keeps MCP tools non-eager (lazy/on-demand loading by design)
+  const mcpCfg = JSON.parse(readFileSync(join(PLUGIN_DIR, 'mcp_config.json'), 'utf8')) as {
+    mcpServers: { openscad: { tools?: Record<string, { eager?: boolean }> } };
+  };
+  for (const [toolName, toolCfg] of Object.entries(mcpCfg.mcpServers.openscad.tools ?? {})) {
+    assert.notEqual(
+      toolCfg?.eager,
+      true,
+      `mcp_config.json must keep ${toolName} non-eager by design`
+    );
+  }
+
+  // 2. Discriminated render_scad validation & numeric bounds
+  const renderDef = findToolDefinition('render_scad')!;
+  const missingPng = validateToolArguments(
+    renderDef.inputSchema,
+    { action: 'save_snapshot' },
+    'render_scad'
+  );
+  assert.equal(missingPng.ok, false);
+  if (!missingPng.ok) assert.match(missingPng.error, /pngBase64/);
+
+  const missingDiffOp = validateToolArguments(
+    renderDef.inputSchema,
+    { action: 'diff_iterations', modelKey: 'a'.repeat(64) },
+    'render_scad'
+  );
+  assert.equal(missingDiffOp.ok, false);
+  if (!missingDiffOp.ok) assert.match(missingDiffOp.error, /fromIterationId/);
+
+  const badTimeout = validateToolArguments(
+    renderDef.inputSchema,
+    { action: 'render', timeoutMs: 5 },
+    'render_scad'
+  );
+  assert.equal(badTimeout.ok, false);
+  if (!badTimeout.ok) assert.match(badTimeout.error, />= 50/);
+
+  // 3. Direct in-process service & renderActions unit tests with isolated ServerContext
+  const tmpDir = mkdtempSync(join(tmpdir(), 'openscad-p5-'));
+  try {
+    const store1 = new IterationStore({ rootDir: join(tmpDir, 'store1') });
+    const store2 = new IterationStore({ rootDir: join(tmpDir, 'store2') });
+    const ctx1 = createServerContext({
+      iterationStore: store1,
+      authorizedProjects: new AuthorizedProjectRegistry(4),
+      deferredAssets: new DeferredAssetStore(4, 64 * 1024),
+      logger: new ServerLogger({ stderrMinLevel: null }),
+    });
+    const ctx2 = createServerContext({
+      iterationStore: store2,
+      authorizedProjects: new AuthorizedProjectRegistry(4),
+      deferredAssets: new DeferredAssetStore(4, 64 * 1024),
+      logger: new ServerLogger({ stderrMinLevel: null }),
+    });
+
+    // Empty-input service calls stay completely isolated and fast in-process
+    const emptyPreview = await evaluateScad({ serverContext: ctx1 });
+    assert.equal(emptyPreview.isError, false);
+    assert.equal(emptyPreview.structuredContent.empty, true);
+
+    const emptyDiff = await evaluateScadDiff({ serverContext: ctx1 });
+    assert.equal(emptyDiff.isError, false);
+    assert.equal(emptyDiff.structuredContent.empty, true);
+
+    const missingExportSrc = await evaluateScadExport({
+      backend: 'manifold',
+      overrides: {},
+      serverContext: ctx1,
+    });
+    assert.equal(missingExportSrc.isError, true);
+
+    // Register a workspace file ONLY in store1 (NOT in ctx1.authorizedProjects) to verify overwrite: true guard
+    const scadFile = join(tmpDir, 'guarded.scad');
+    writeFileSync(scadFile, 'cube(10);\n', 'utf8');
+    const existingStl = join(tmpDir, 'guarded_v1.stl');
+    writeFileSync(existingStl, 'ORIGINAL-STL-CONTENT', 'utf8');
+    const realScad = realpathSync(scadFile);
+    const { modelKey } = computeModelKey({ filePath: realScad });
+    await store1.recordIterationAsync({
+      filePath: realScad,
+      displayName: 'guarded.scad',
+      trigger: 'llm',
+      status: 'ok',
+      mode: '3d',
+      format: 'off',
+      backend: 'manifold',
+      depsSha256: 'c'.repeat(64),
+      entryFile: 'guarded.scad',
+      sourceCode: 'cube(10);\n',
+      files: [{ path: 'guarded.scad', content: 'cube(10);\n', encoding: 'utf8' }],
+      overrides: {},
+      parameters: [],
+      logs: [],
+      dataText: 'OFF\n0 0 0\n',
+    });
+
+    const out = new CaptureWritable();
+    const transport = new JsonRpcTransport({ output: out as unknown as Writable });
+
+    // Unauthorized session export with overwrite: true must be refused without touching disk
+    await dispatchRenderScadAction(
+      { transport, id: 100, serverContext: ctx1 },
+      { action: 'export', modelKey, exportFormat: 'stl', overwrite: true }
+    );
+    // Cancel action with uninitialized pool returns ok: true, cancelled: false
+    await dispatchRenderScadAction(
+      { transport, id: 101, serverContext: ctx1 },
+      { action: 'cancel' }
+    );
+    // list_iterations on ctx2 sees 0 iterations (proving store1/store2 DI isolation)
+    await dispatchRenderScadAction(
+      { transport, id: 102, serverContext: ctx2 },
+      { action: 'list_iterations', modelKey }
+    );
+
+    const msgs = out.messages();
+    const byId = new Map(msgs.map((m) => [m.id, m]));
+
+    const expRes = byId.get(100)?.result as {
+      isError: boolean;
+      structuredContent: { ok: boolean; error: string };
+    };
+    assert.equal(expRes.isError, true);
+    assert.match(expRes.structuredContent.error, /authorized workspace session/i);
+    assert.equal(readFileSync(existingStl, 'utf8'), 'ORIGINAL-STL-CONTENT');
+
+    const cancelRes = byId.get(101)?.result as { structuredContent: { cancelled: boolean } };
+    assert.equal(cancelRes.structuredContent.cancelled, false);
+
+    const listCtx2 = byId.get(102)?.result as { structuredContent: { iterations: unknown[] } };
+    assert.equal(listCtx2.structuredContent.iterations.length, 0);
+
+    transport.dispose();
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P4: viewerRpc pins parent origin after ui/initialize, rejects foreign sources/origins, enforces timeouts, AbortSignal, and zero-leak dispose', async () => {
+  const listeners = new Set<(event: MessageEvent<ViewerRpcMessage>) => void>();
+  const posted: Array<{ message: ViewerRpcMessage; targetOrigin: string }> = [];
+  const fakeParent = {
+    postMessage(message: unknown, targetOrigin: string) {
+      posted.push({ message: message as ViewerRpcMessage, targetOrigin });
+    },
+  };
+  const fakeWindow: ViewerRpcWindowLike = {
+    parent: fakeParent,
+    addEventListener(_type, listener) {
+      listeners.add(listener);
+    },
+    removeEventListener(_type, listener) {
+      listeners.delete(listener);
+    },
+  };
+  const dispatchFrom = (
+    source: unknown,
+    origin: string,
+    data: ViewerRpcMessage
+  ): void => {
+    const evt = { source, origin, data } as unknown as MessageEvent<ViewerRpcMessage>;
+    for (const listener of listeners) {
+      listener(evt);
+    }
+  };
+
+  const notifications: Array<{ method: string; params: Record<string, unknown> | undefined }> = [];
+  const client = createViewerRpcClient({
+    hostWindow: fakeWindow,
+    defaultTimeoutMs: 200,
+    onNotification: (method, params) => notifications.push({ method, params }),
+  });
+
+  // 1. Initial ui/initialize uses '*' before parent origin is known, then pins origin on response
+  const initPromise = client.request('ui/initialize', { protocolVersion: '2026-01-26' });
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].targetOrigin, '*');
+  assert.equal(client.getPendingCount(), 1);
+
+  // Forged message from non-parent window must be ignored
+  dispatchFrom({ other: true }, 'https://evil.example', {
+    jsonrpc: '2.0',
+    id: posted[0].message.id,
+    result: { hijacked: true },
+  });
+  assert.equal(client.getPendingCount(), 1);
+
+  // Legitimate response from parent pins origin
+  dispatchFrom(fakeParent, 'https://antigravity.local', {
+    jsonrpc: '2.0',
+    id: posted[0].message.id,
+    result: { hostContext: { theme: 'dark' } },
+  });
+  const initResult = await initPromise;
+  assert.deepEqual(initResult, { hostContext: { theme: 'dark' } });
+  assert.equal(client.getPendingCount(), 0);
+  assert.equal(client.getPinnedOrigin(), 'https://antigravity.local');
+
+  // 2. Subsequent notify & request strictly use pinned origin (no wildcard '*')
+  client.notify('ui/notifications/initialized', {});
+  assert.equal(posted[1].targetOrigin, 'https://antigravity.local');
+
+  // 3. Mismatched origin notification is ignored; matching origin notification is routed
+  dispatchFrom(fakeParent, 'https://attacker.example', {
+    jsonrpc: '2.0',
+    method: 'ui/notifications/host-context-changed',
+    params: { theme: 'light' },
+  });
+  assert.equal(notifications.length, 0);
+
+  dispatchFrom(fakeParent, 'https://antigravity.local', {
+    jsonrpc: '2.0',
+    method: 'ui/notifications/host-context-changed',
+    params: { theme: 'light' },
+  });
+  assert.equal(notifications.length, 1);
+  assert.deepEqual(notifications[0].params, { theme: 'light' });
+
+  // 4. Per-request timeout rejects cleanly and leaks zero pending entries
+  await assert.rejects(
+    () => client.request('tools/call', { name: 'render_scad' }, { timeoutMs: 60 }),
+    /timed out/i
+  );
+  assert.equal(client.getPendingCount(), 0);
+
+  // 5. AbortSignal cancels immediately and cleans up pending entry
+  const ac = new AbortController();
+  const abortedPromise = client.request('tools/call', { name: 'render_scad' }, { signal: ac.signal });
+  assert.equal(client.getPendingCount(), 1);
+  ac.abort();
+  await assert.rejects(() => abortedPromise, /aborted/i);
+  assert.equal(client.getPendingCount(), 0);
+
+  // 6. dispose() rejects remaining in-flight calls and removes message listener
+  const inflight = client.request('tools/call', { name: 'render_scad' });
+  assert.equal(client.getPendingCount(), 1);
+  client.dispose();
+  await assert.rejects(() => inflight, /disposed/i);
+  assert.equal(client.getPendingCount(), 0);
+  assert.equal(listeners.size, 0);
+});

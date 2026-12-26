@@ -5,15 +5,7 @@
       "args": [
         "${PLUGIN_ROOT}/scripts/mcp-server.mjs"
       ],
-      "timeoutSeconds": 60,
-      "tools": {
-        "preview_openscad": {
-          "eager": true
-        },
-        "diff_openscad": {
-          "eager": true
-        }
-      }
+      "timeoutSeconds": 60
     }
   }
 }

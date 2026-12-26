@@ -13,7 +13,11 @@ import {
 import { parseCustomizerParameters } from '../shared/openscadParser.ts';
 import type { StandaloneTimelineEntry, TimelineMetadata } from '../shared/protocol.ts';
 import { isValidIterationId } from './iterationStore.ts';
-import { resolveContainedTargetPath, writeFileAtomicSafe } from './pathSecurity.ts';
+import {
+  resolveContainedTargetPath,
+  writeFileAtomicSafe,
+  writeFileAtomicSafeAsync,
+} from './pathSecurity.ts';
 import { getIterationStore, getServerDir } from './wasmRuntime.ts';
 
 export const SERVER_STANDALONE_TIMELINE_MAX_MESH_BYTES = Math.floor(3.5 * 1024 * 1024); // 3.5 MiB so dual keys stay well under 10 MiB HTML cap
@@ -190,6 +194,34 @@ export function writeStandalonePreviewHtml(
     : template.replace('</body>', `${preloadTag}\n</body>`);
 
   writeFileAtomicSafe(targetPath, html, {
+    matchedRealRoot,
+    label: 'standalone HTML preview',
+    tempPrefix: 'openscad-html',
+  });
+  return targetPath;
+}
+
+export async function writeStandalonePreviewHtmlAsync(
+  payload: Record<string, unknown>,
+  displayName: string,
+  requestedPath?: string,
+  workspaceRoot?: string,
+  getViewerHtmlFn: () => string = () => getViewerHtml()
+): Promise<string> {
+  const { targetPath, matchedRealRoot } = serverResolveSafeStandaloneHtmlPath(
+    displayName,
+    requestedPath,
+    workspaceRoot
+  );
+
+  const template = getViewerHtmlFn();
+  const safeJson = escapeJsonForScriptTag(JSON.stringify(payload));
+  const preloadTag = `<script>window.__OPENSCAD_PRELOADED_PAYLOAD__ = ${safeJson};</script>`;
+  const html = template.includes('<!--OPENSCAD_PRELOAD-->')
+    ? template.replace('<!--OPENSCAD_PRELOAD-->', preloadTag)
+    : template.replace('</body>', `${preloadTag}\n</body>`);
+
+  await writeFileAtomicSafeAsync(targetPath, html, {
     matchedRealRoot,
     label: 'standalone HTML preview',
     tempPrefix: 'openscad-html',
