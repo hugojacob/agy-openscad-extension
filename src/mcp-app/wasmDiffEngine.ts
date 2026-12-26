@@ -5,8 +5,13 @@
 import { createHash } from 'node:crypto';
 import { computeThreeWayDiffStats, type ThreeWayDiffStats } from '../shared/geometryDiff.ts';
 import { parseOffMesh, type ParsedMesh } from '../shared/offParser.ts';
-import type { DiffComputationMode, LogEntry, RenderBackend } from '../shared/protocol.ts';
-import type { WasmOutputSpec, WorkspaceFilePayload } from './wasmWorkerTypes.ts';
+import type {
+  DiffComputationMode,
+  LogEntry,
+  RenderBackend,
+  WorkspaceFilePayload,
+} from '../shared/protocol.ts';
+import type { WasmOutputSpec } from './wasmWorkerTypes.ts';
 import {
   DEFAULT_MAX_CSG_DIFF_OFF_BYTES,
   DEFAULT_MAX_CSG_DIFF_TRIANGLES,
