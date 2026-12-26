@@ -398,12 +398,18 @@ test('P2: IterationStore.recordIterationAsync serializes concurrent multi-writer
   }
 });
 
-test('P3 & P5: discriminated render_scad validation, mcp_config eager export, isolated ServerContext DI, and direct in-process service/action tests', async () => {
-  // 1. mcp_config.json marks export_openscad eager: true
+test('P3 & P5: discriminated render_scad validation, non-eager mcp_config, isolated ServerContext DI, and direct in-process service/action tests', async () => {
+  // 1. mcp_config.json keeps MCP tools non-eager (lazy/on-demand loading by design)
   const mcpCfg = JSON.parse(readFileSync(join(PLUGIN_DIR, 'mcp_config.json'), 'utf8')) as {
-    mcpServers: { openscad: { tools: Record<string, { eager?: boolean }> } };
+    mcpServers: { openscad: { tools?: Record<string, { eager?: boolean }> } };
   };
-  assert.equal(mcpCfg.mcpServers.openscad.tools.export_openscad?.eager, true);
+  for (const [toolName, toolCfg] of Object.entries(mcpCfg.mcpServers.openscad.tools ?? {})) {
+    assert.notEqual(
+      toolCfg?.eager,
+      true,
+      `mcp_config.json must keep ${toolName} non-eager by design`
+    );
+  }
 
   // 2. Discriminated render_scad validation & numeric bounds
   const renderDef = findToolDefinition('render_scad')!;
