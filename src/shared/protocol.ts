@@ -129,6 +129,8 @@ export interface IterationSummary {
   parameterCount?: number;
   /** True when historical parameter metadata was unavailable or unrecoverable for this version */
   parameterMetadataMissing?: boolean;
+  /** Count of active spatial pins that triggered this modification (stored in full inside the iteration bundle) */
+  triggeringPinCount?: number;
   /** True when the rendered OFF/SVG artifact is cached on disk (false if evicted and needs re-render) */
   hasCachedMesh: boolean;
 }

@@ -253,7 +253,9 @@ test('existing Git workspace reuses repo, preserves user staged files & HEAD bas
   assert.equal(diffRes.isError, false);
   assert.ok((diffRes.structuredContent.diffStats?.addedTriangles ?? 0) > 0);
 
-  // save_pins commits pins.json cleanly
+  const commitCountAfterV1 = Number(git(['rev-list', '--count', 'HEAD']));
+
+  // save_pins stores draft pins locally WITHOUT creating a Git commit or dirtying git status
   await send({
     jsonrpc: '2.0',
     id: 4,
@@ -264,12 +266,143 @@ test('existing Git workspace reuses repo, preserves user staged files & HEAD bas
         action: 'save_pins',
         modelKey,
         projectId,
-        pins: [{ id: 'pin-1', number: 1, point: [10, 5, 5], note: 'Check wall thickness', iterationId, iterationLabel: 'v1' }],
+        pins: [
+          {
+            uid: 'pin_1',
+            number: 1,
+            point: [10, 5, 5],
+            normal: [0, 0, 1],
+            faceLabel: 'Top',
+            note: 'Widen boss by 4mm',
+            priorTurn: false,
+            iterationId,
+            iterationLabel: 'v1',
+          },
+          {
+            uid: 'pin_2',
+            number: 2,
+            point: [0, 5, 5],
+            normal: [-1, 0, 0],
+            faceLabel: 'Left',
+            note: 'Add fillet on left wall',
+            priorTurn: false,
+            iterationId,
+            iterationLabel: 'v1',
+          },
+        ],
       },
     },
   });
   assert.equal((messages.find((m) => m.id === 4)?.result as { isError: boolean }).isError, false);
+  assert.equal(
+    Number(git(['rev-list', '--count', 'HEAD'])),
+    commitCountAfterV1,
+    'save_pins must NOT create a Git commit'
+  );
   assert.ok(!git(['status', '--porcelain']).includes('.openscad_history'));
+
+  // Re-rendering unchanged code (dedup) creates ZERO Git commits and leaves active pins unconsumed
+  await send({
+    jsonrpc: '2.0',
+    id: 41,
+    method: 'tools/call',
+    params: { name: 'preview_openscad', arguments: { filePath: scadPath } },
+  });
+  assert.equal(
+    Number(git(['rev-list', '--count', 'HEAD'])),
+    commitCountAfterV1,
+    'deduplicated re-render must NOT create a Git commit'
+  );
+
+  // Rendering a syntax error creates ZERO Git commits and does NOT consume active pins
+  writeFileSync(scadPath, 'cube([20, 10, 10;\n', 'utf8');
+  await send({
+    jsonrpc: '2.0',
+    id: 42,
+    method: 'tools/call',
+    params: { name: 'preview_openscad', arguments: { filePath: scadPath } },
+  });
+  assert.equal(
+    Number(git(['rev-list', '--count', 'HEAD'])),
+    commitCountAfterV1,
+    'failed/error render must NOT create a Git commit'
+  );
+
+  // Simulate an older plugin version that had tracked pins.json in Git so we verify it gets untracked cleanly
+  const pinsRelPath = `.openscad_history/${modelKey}/pins.json`;
+  git(['add', '-f', '--', pinsRelPath]);
+  git(['commit', '--only', '--no-verify', '-m', 'legacy: tracked pins.json', '--', pinsRelPath]);
+  const commitCountBeforeV2 = Number(git(['rev-list', '--count', 'HEAD']));
+
+  // Now the LLM returns with the actual model modification -> commits ONCE with triggeringPins stored in bundle!
+  writeFileSync(scadPath, 'cube([24, 10, 10]);\n', 'utf8');
+  await send({
+    jsonrpc: '2.0',
+    id: 43,
+    method: 'tools/call',
+    params: {
+      name: 'preview_openscad',
+      arguments: { filePath: scadPath, changeDescription: 'Widen boss and add fillet' },
+    },
+  });
+  const rV2 = messages.find((m) => m.id === 43)?.result as {
+    isError: boolean;
+    structuredContent: {
+      iterationId: string;
+      timeline?: {
+        iterations: Array<{ id: string; label: string; triggeringPinCount?: number }>;
+        persistedPins?: Array<{ uid: string; priorTurn: boolean }>;
+      };
+    };
+  };
+  assert.equal(rV2.isError, false);
+  const v2Id = rV2.structuredContent.iterationId;
+  assert.equal(
+    Number(git(['rev-list', '--count', 'HEAD'])),
+    commitCountBeforeV2 + 1,
+    'successful model change must create exactly 1 Git commit'
+  );
+  assert.match(git(['log', '-1', '--format=%s']), /Widen boss and add fillet \(2 pins\)/);
+
+  // Verify triggeringPins are stored inside v2's plain JSON bundle and pins.json is untracked (but still on disk)
+  const v2Bundle = JSON.parse(
+    readFileSync(join(repoDir, WORKSPACE_HISTORY_DIR_NAME, modelKey, 'items', `${v2Id}.bundle.json`), 'utf8')
+  ) as { triggeringPins?: Array<{ uid: string; note: string; priorTurn: boolean }> };
+  assert.equal(v2Bundle.triggeringPins?.length, 2);
+  assert.equal(v2Bundle.triggeringPins?.[0]?.note, 'Widen boss by 4mm');
+  assert.equal(v2Bundle.triggeringPins?.[1]?.note, 'Add fillet on left wall');
+  const v2Summary = rV2.structuredContent.timeline?.iterations.find((it) => it.id === v2Id);
+  assert.equal(v2Summary?.triggeringPinCount, 2);
+
+  // pins.json is no longer tracked in Git, still exists on disk with priorTurn=true, and edits keep git status clean
+  assert.equal(git(['ls-files', '--', pinsRelPath]), '');
+  assert.equal(existsSync(join(repoDir, pinsRelPath)), true);
+  assert.equal(rV2.structuredContent.timeline?.persistedPins?.every((p) => p.priorTurn), true);
+  assert.ok(!git(['status', '--porcelain']).includes('.openscad_history'));
+
+  // Subsequent model modification with NO new pins does NOT re-attach old prior-turn pins
+  writeFileSync(scadPath, 'cube([24, 14, 10]);\n', 'utf8');
+  await send({
+    jsonrpc: '2.0',
+    id: 44,
+    method: 'tools/call',
+    params: {
+      name: 'preview_openscad',
+      arguments: { filePath: scadPath, changeDescription: 'Increase depth to 14mm' },
+    },
+  });
+  const rV3 = messages.find((m) => m.id === 44)?.result as {
+    isError: boolean;
+    structuredContent: { iterationId: string };
+  };
+  assert.equal(rV3.isError, false);
+  const v3Bundle = JSON.parse(
+    readFileSync(
+      join(repoDir, WORKSPACE_HISTORY_DIR_NAME, modelKey, 'items', `${rV3.structuredContent.iterationId}.bundle.json`),
+      'utf8'
+    )
+  ) as { triggeringPins?: unknown[] };
+  assert.equal(v3Bundle.triggeringPins, undefined, 'prior-turn pins must not be duplicated onto unrelated iterations');
 
   // clear_iterations commits tracked deletions cleanly
   await send({
