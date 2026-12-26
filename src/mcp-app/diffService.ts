@@ -700,9 +700,17 @@ export async function evaluateScadDiff(params: {
 
     const modelIdentity = computeModelKey({ filePath: absEntry, displayName });
     let readOnlyTimeline: TimelineMetadata | undefined;
+    let readOnlyStore: ReturnType<ServerContext['getIterationStore']> | undefined;
     let toDescription: string | undefined;
     try {
-      const existingIters = ctx.getIterationStore().listIterations(modelIdentity.modelKey);
+      const storeHandle = await ctx.resolveIterationStoreForModelAsync({
+        absEntry,
+        modelKey: modelIdentity.modelKey,
+        projectId,
+        ensureGit: false,
+      });
+      readOnlyStore = storeHandle.store;
+      const existingIters = storeHandle.store.listIterations(modelIdentity.modelKey);
       if (existingIters.length > 0) {
         const built = await serverBuildTimelineMetadata({
           modelKey: modelIdentity.modelKey,
@@ -712,6 +720,7 @@ export async function evaluateScadDiff(params: {
           activeIterationId: existingIters[existingIters.length - 1].id,
           recordedIterations: existingIters,
           preloadedLocalBundle: localBundle,
+          store: storeHandle.store,
         });
         readOnlyTimeline = built.timeline;
         for (let i = existingIters.length - 1; i >= 0; i--) {
@@ -840,6 +849,7 @@ export async function evaluateScadDiff(params: {
               : ['git_head'],
             inlineMeshes: { git_head: headText },
             inlineSources: { git_head: headSource },
+            store: readOnlyStore,
           });
           htmlTimeline = {
             ...readOnlyTimeline,
@@ -1038,7 +1048,13 @@ export async function serverLoadIterationOperand(params: {
     };
   }
 
-  const store = (params.serverContext ?? getDefaultServerContext()).getIterationStore();
+  const sctx = params.serverContext ?? getDefaultServerContext();
+  const storeHandle = await sctx.resolveIterationStoreForModelAsync({
+    absEntry: params.absEntry,
+    modelKey: params.modelKey,
+    ensureGit: false,
+  });
+  const store = storeHandle.store;
   const loaded = store.getIteration(params.modelKey, params.iterationId);
   if (!loaded) {
     throw new Error(`Iteration "${params.iterationId}" not found for model "${params.modelKey}".`);

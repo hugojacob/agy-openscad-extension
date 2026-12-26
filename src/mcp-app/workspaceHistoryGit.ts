@@ -1,0 +1,620 @@
+// Copyright (c) 2026 Hugo Drumond Jacob
+// SPDX-License-Identifier: MIT
+// Licensed under the MIT License. See LICENSE for details.
+
+import { execFile } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { access, lstat, mkdir, readdir, readFile, realpath } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { promisify } from 'node:util';
+import { writeFileAtomicSafe, writeFileAtomicSafeAsync } from './atomicFs.ts';
+import { isValidModelKey } from './iterationStore.ts';
+import { defaultServerLogger, type ServerLogger } from './logger.ts';
+import {
+  clearWorkspaceDepsCaches,
+  resolveCachedGitTopLevelAsync,
+} from './workspaceDeps.ts';
+
+const wsHistExecFileAsync = promisify(execFile);
+
+export const WORKSPACE_HISTORY_DIR_NAME = '.openscad_history';
+export const WORKSPACE_HISTORY_README_NAME = 'README.md';
+export const WORKSPACE_HISTORY_GIT_TIMEOUT_MS = 10_000;
+const WORKSPACE_HISTORY_INDEX_MAX_ENTRIES = 512;
+
+export const WORKSPACE_HISTORY_README_CONTENT = `# OpenSCAD 3D Preview Design History (\`.openscad_history/\`)
+
+This directory is managed automatically by the **OpenSCAD 3D Preview** plugin for Google Antigravity.
+It stores per-model design revision history, parameter snapshots, spatial pins, and local render caches so you can inspect, diff, and restore earlier iterations of your \`.scad\` models directly in the previewer.
+
+## Directory Structure
+
+\`\`\`text
+.openscad_history/
+├── README.md                              # This documentation file
+└── <modelKey>/                            # SHA-256 hash of the canonical .scad file path
+    ├── manifest.json                      # Ordered revision timeline (v1..vN), bounds & parameter summaries
+    ├── pins.json                          # Optional 3D spatial annotation pins attached to revisions
+    ├── items/
+    │   └── <iterId>.bundle.json           # Plain UTF-8 JSON snapshot (source, dependencies, parameters, logs)
+    └── cache/
+        └── <iterId>.<off|svg>.gz          # Untracked local rendered mesh cache (regenerated on demand)
+\`\`\`
+
+## How Git Integration Works
+
+- **Workspace Git repository**: If this workspace was not already inside a Git repository, the plugin initializes one automatically (\`git init\`). If a Git repository already existed, the plugin reuses it.
+- **Local exclude (\`.git/info/exclude\`)**: The plugin adds \`.openscad_history/\` to \`.git/info/exclude\` (local to this clone — your tracked \`.gitignore\` is never modified) so untracked derived mesh caches under \`cache/\` never clutter \`git status\`.
+- **Current-branch history commits**: Whenever a design iteration, pin set, or history update is recorded, the plugin commits **only** the metadata under \`.openscad_history/\` (\`README.md\`, \`manifest.json\`, \`pins.json\`, and \`items/*.bundle.json\`) on the current branch via \`git commit --only\`. Your own working-tree \`.scad\` edits and staged files in \`.git/index\` are never touched or committed automatically.
+- **Plain UTF-8 JSON metadata (no \`.gz\`)**: Files in \`items/\` are stored as uncompressed UTF-8 JSON because Git already zlib-compresses and delta-packs plain text efficiently across commits (pre-gzipping metadata breaks Git delta compression). Derived 3D/2D render meshes in \`cache/\` remain untracked and gzipped on local disk and are regenerated automatically if deleted.
+
+## Useful Commands
+
+- View design-history commits: \`git log -- .openscad_history\`
+- Inspect a specific revision bundle: open \`.openscad_history/<modelKey>/items/<iterId>.bundle.json\`
+- Clear local render caches safely: remove \`.openscad_history/<modelKey>/cache/\` (rebuilt lazily on demand)
+`;
+
+export interface EnsureWorkspaceGitRepoResult {
+  ok: boolean;
+  repoRoot?: string;
+  workspaceRoot?: string;
+  gitCommonDir?: string;
+  historyDir?: string;
+  createdRepo?: boolean;
+  reason?: string;
+}
+
+export interface CommitWorkspaceHistoryResult {
+  ok: boolean;
+  committed: boolean;
+  commitSha?: string;
+  repoRoot?: string;
+  createdRepo?: boolean;
+  reason?: string;
+}
+
+export interface WorkspaceHistoryIndexEntry {
+  workspaceRoot: string;
+  filePath?: string;
+  updatedAt: number;
+}
+
+const wsHistCommitQueues = new Map<string, Promise<unknown>>();
+
+function enqueuePerRepoCommit<T>(repoRoot: string, task: () => Promise<T>): Promise<T> {
+  const prev = wsHistCommitQueues.get(repoRoot) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(task);
+  const cleanup = next.finally(() => {
+    if (wsHistCommitQueues.get(repoRoot) === cleanup) {
+      wsHistCommitQueues.delete(repoRoot);
+    }
+  });
+  wsHistCommitQueues.set(repoRoot, cleanup);
+  return next;
+}
+
+async function wsHistRunGit(
+  cwd: string,
+  args: string[],
+  timeoutMs = WORKSPACE_HISTORY_GIT_TIMEOUT_MS
+): Promise<{ ok: true; stdout: string; stderr: string } | { ok: false; code?: number; message: string }> {
+  try {
+    const { stdout, stderr } = await wsHistExecFileAsync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      maxBuffer: 2 * 1024 * 1024,
+    });
+    return { ok: true, stdout, stderr };
+  } catch (err) {
+    const e = err as { code?: number; stderr?: string; message?: string };
+    return {
+      ok: false,
+      code: typeof e.code === 'number' ? e.code : undefined,
+      message: (e.stderr?.trim() || e.message || String(err)).slice(0, 500),
+    };
+  }
+}
+
+async function resolveGitCommonDirAsync(repoRoot: string): Promise<string | null> {
+  const res = await wsHistRunGit(repoRoot, ['rev-parse', '--git-common-dir']);
+  if (!res.ok) return null;
+  const raw = res.stdout.trim();
+  if (!raw) return null;
+  const resolved = isAbsolute(raw) ? raw : resolve(repoRoot, raw);
+  try {
+    return await realpath(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+async function ensureGitInfoExcludeAsync(
+  gitCommonDir: string,
+  logger: ServerLogger
+): Promise<void> {
+  const infoDir = join(gitCommonDir, 'info');
+  const excludePath = join(infoDir, 'exclude');
+  const pattern = `${WORKSPACE_HISTORY_DIR_NAME}/`;
+
+  try {
+    await mkdir(infoDir, { recursive: true });
+    let existing = '';
+    try {
+      const st = await lstat(excludePath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        logger.warn('Skipping non-regular .git/info/exclude path', {
+          component: 'workspaceHistoryGit',
+          excludePath,
+        });
+        return;
+      }
+      existing = await readFile(excludePath, 'utf8');
+    } catch (readErr) {
+      const code = (readErr as { code?: string }).code;
+      if (code !== 'ENOENT') {
+        throw readErr;
+      }
+    }
+
+    const hasPattern = existing
+      .split(/\r?\n/)
+      .some((line) => line.trim() === pattern || line.trim() === WORKSPACE_HISTORY_DIR_NAME);
+    if (hasPattern) {
+      return;
+    }
+
+    const prefix = existing.length === 0 ? '' : existing.endsWith('\n') ? '' : '\n';
+    const nextContent =
+      `${existing}${prefix}# OpenSCAD 3D Preview Antigravity plugin history\n${pattern}\n`;
+    await writeFileAtomicSafeAsync(excludePath, nextContent, { rootDir: gitCommonDir });
+  } catch (err) {
+    logger.warn('Could not update .git/info/exclude for .openscad_history', {
+      component: 'workspaceHistoryGit',
+      excludePath,
+      error: err,
+    });
+  }
+}
+
+async function ensureHistoryReadmeAsync(
+  realWorkspaceRoot: string,
+  logger: ServerLogger
+): Promise<string | null> {
+  const historyDir = join(realWorkspaceRoot, WORKSPACE_HISTORY_DIR_NAME);
+  const readmePath = join(historyDir, WORKSPACE_HISTORY_README_NAME);
+
+  try {
+    await mkdir(historyDir, { recursive: true });
+    const realHistoryDir = await realpath(historyDir);
+    let alreadyExists = false;
+    try {
+      const st = await lstat(readmePath);
+      if (st.isSymbolicLink()) {
+        logger.warn('Skipping symlinked .openscad_history/README.md', {
+          component: 'workspaceHistoryGit',
+          readmePath,
+        });
+        return realHistoryDir;
+      }
+      alreadyExists = st.isFile();
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      if (code !== 'ENOENT') {
+        throw err;
+      }
+    }
+
+    if (!alreadyExists) {
+      await writeFileAtomicSafeAsync(readmePath, WORKSPACE_HISTORY_README_CONTENT, {
+        rootDir: realHistoryDir,
+      });
+    }
+    return realHistoryDir;
+  } catch (err) {
+    logger.warn('Could not initialize .openscad_history/README.md', {
+      component: 'workspaceHistoryGit',
+      historyDir,
+      error: err,
+    });
+    return null;
+  }
+}
+
+/**
+ * Ensures the workspace containing a `.scad` file has a Git repository (`git init` if missing;
+ * reuses existing repo if present), excludes `.openscad_history/` in `.git/info/exclude`,
+ * and creates `<workspaceRoot>/.openscad_history/README.md`.
+ */
+export async function ensureWorkspaceGitRepoAsync(
+  workspaceRoot: string,
+  logger: ServerLogger = defaultServerLogger
+): Promise<EnsureWorkspaceGitRepoResult> {
+  let realWs: string;
+  try {
+    realWs = await realpath(workspaceRoot);
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `Workspace directory unavailable: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  let repoRoot = await resolveCachedGitTopLevelAsync(realWs);
+  let createdRepo = false;
+
+  if (!repoRoot) {
+    const initRes = await wsHistRunGit(realWs, ['init']);
+    if (!initRes.ok) {
+      logger.warn('Could not initialize Git repository in OpenSCAD workspace', {
+        component: 'workspaceHistoryGit',
+        workspaceRoot: realWs,
+        error: initRes.message,
+      });
+      // Still ensure .openscad_history/README.md so local history continues working even without git
+      const fallbackHistoryDir = await ensureHistoryReadmeAsync(realWs, logger);
+      return {
+        ok: false,
+        workspaceRoot: realWs,
+        historyDir: fallbackHistoryDir ?? join(realWs, WORKSPACE_HISTORY_DIR_NAME),
+        reason: initRes.message,
+      };
+    }
+    clearWorkspaceDepsCaches();
+    repoRoot = (await resolveCachedGitTopLevelAsync(realWs)) ?? realWs;
+    createdRepo = true;
+  }
+
+  const gitCommonDir = await resolveGitCommonDirAsync(repoRoot);
+  if (gitCommonDir) {
+    await ensureGitInfoExcludeAsync(gitCommonDir, logger);
+  }
+
+  const historyDir = (await ensureHistoryReadmeAsync(realWs, logger)) ?? join(realWs, WORKSPACE_HISTORY_DIR_NAME);
+  return {
+    ok: true,
+    repoRoot,
+    workspaceRoot: realWs,
+    gitCommonDir: gitCommonDir ?? undefined,
+    historyDir,
+    createdRepo,
+  };
+}
+
+async function resolveGitAuthorArgsAsync(repoRoot: string): Promise<string[]> {
+  const [nameRes, emailRes] = await Promise.all([
+    wsHistRunGit(repoRoot, ['config', '--get', 'user.name']),
+    wsHistRunGit(repoRoot, ['config', '--get', 'user.email']),
+  ]);
+  const args: string[] = [];
+  if (!nameRes.ok || !nameRes.stdout.trim()) {
+    args.push('-c', 'user.name=OpenSCAD Preview');
+  }
+  if (!emailRes.ok || !emailRes.stdout.trim()) {
+    args.push('-c', 'user.email=openscad-preview@local');
+  }
+  return args;
+}
+
+/**
+ * Commits ONLY metadata changes inside `<workspaceRoot>/.openscad_history/` (`README.md`,
+ * `manifest.json`, `pins.json`, and `items/*.bundle.json`, plus any deletions) on the current
+ * Git branch without touching the user's `.scad` working tree or unrelated staged files.
+ * Derived rendered mesh caches in `cache/` are never staged or committed.
+ */
+export async function commitWorkspaceHistoryAsync(params: {
+  workspaceRoot: string;
+  modelKey?: string;
+  commitMessage: string;
+  logger?: ServerLogger;
+}): Promise<CommitWorkspaceHistoryResult> {
+  const logger = params.logger ?? defaultServerLogger;
+  const ensured = await ensureWorkspaceGitRepoAsync(params.workspaceRoot, logger);
+  if (!ensured.ok || !ensured.repoRoot || !ensured.workspaceRoot) {
+    return {
+      ok: false,
+      committed: false,
+      reason: ensured.reason ?? 'Workspace Git repository unavailable.',
+    };
+  }
+
+  const repoRoot = ensured.repoRoot;
+  const realWs = ensured.workspaceRoot;
+  const createdRepo = Boolean(ensured.createdRepo);
+
+  return enqueuePerRepoCommit(repoRoot, async () => {
+    const historyAbs = join(realWs, WORKSPACE_HISTORY_DIR_NAME);
+    const historyRel = relative(repoRoot, historyAbs).replace(/\\/g, '/');
+    if (!historyRel || historyRel.startsWith('..') || isAbsolute(historyRel)) {
+      return {
+        ok: false,
+        committed: false,
+        repoRoot,
+        createdRepo,
+        reason: 'History directory lies outside the Git repository root.',
+      };
+    }
+
+    const wsHistPathExists = async (p: string): Promise<boolean> => {
+      try {
+        await access(p);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    const toStageFiles: string[] = [];
+    const readmeAbs = join(historyAbs, WORKSPACE_HISTORY_README_NAME);
+    if (await wsHistPathExists(readmeAbs)) {
+      toStageFiles.push(`${historyRel}/${WORKSPACE_HISTORY_README_NAME}`);
+    }
+
+    const targetModelKeys: string[] = [];
+    if (params.modelKey && isValidModelKey(params.modelKey)) {
+      targetModelKeys.push(params.modelKey);
+    } else {
+      try {
+        const entries = await readdir(historyAbs, { withFileTypes: true });
+        for (const e of entries) {
+          if (e.isDirectory() && isValidModelKey(e.name)) {
+            targetModelKeys.push(e.name);
+          }
+        }
+      } catch (err) {
+        logger.debug('Skipped enumerating .openscad_history model dirs for commit', {
+          component: 'workspaceHistoryGit',
+          historyAbs,
+          error: err,
+        });
+      }
+    }
+
+    for (const mKey of targetModelKeys) {
+      const modelAbs = join(historyAbs, mKey);
+      const modelRel = `${historyRel}/${mKey}`;
+      if (!(await wsHistPathExists(modelAbs))) {
+        continue;
+      }
+      if (await wsHistPathExists(join(modelAbs, 'manifest.json'))) {
+        toStageFiles.push(`${modelRel}/manifest.json`);
+      }
+      if (await wsHistPathExists(join(modelAbs, 'pins.json'))) {
+        toStageFiles.push(`${modelRel}/pins.json`);
+      }
+      const itemsAbs = join(modelAbs, 'items');
+      if (await wsHistPathExists(itemsAbs)) {
+        try {
+          const itemEntries = await readdir(itemsAbs, { withFileTypes: true });
+          for (const item of itemEntries) {
+            if (!item.isFile()) continue;
+            // Stage only metadata bundles (.bundle.json / legacy .bundle.json.gz), never derived mesh caches
+            if (item.name.endsWith('.bundle.json') || item.name.endsWith('.bundle.json.gz')) {
+              toStageFiles.push(`${modelRel}/items/${item.name}`);
+            }
+          }
+        } catch (err) {
+          logger.debug('Skipped reading .openscad_history items dir for staging', {
+            component: 'workspaceHistoryGit',
+            itemsAbs,
+            error: err,
+          });
+        }
+      }
+    }
+
+    if (toStageFiles.length > 0) {
+      const addRes = await wsHistRunGit(repoRoot, ['add', '-f', '--', ...toStageFiles]);
+      if (!addRes.ok) {
+        logger.warn('Failed to stage .openscad_history metadata files', {
+          component: 'workspaceHistoryGit',
+          repoRoot,
+          error: addRes.message,
+        });
+        return { ok: false, committed: false, repoRoot, createdRepo, reason: addRes.message };
+      }
+    }
+
+    // Stage deletions of previously tracked metadata files (e.g., FIFO rollover or clear_iterations)
+    // `git add -u` only updates tracked paths and never stages untracked cache/ files.
+    const updateRes = await wsHistRunGit(repoRoot, ['add', '-u', '--', historyRel]);
+    if (!updateRes.ok) {
+      logger.debug('git add -u under .openscad_history skipped', {
+        component: 'workspaceHistoryGit',
+        historyRel,
+        error: updateRes.message,
+      });
+    }
+
+    const headCheck = await wsHistRunGit(repoRoot, ['rev-parse', '--verify', 'HEAD']);
+    const hasHead = headCheck.ok;
+    const headSha = hasHead ? headCheck.stdout.trim() : undefined;
+    const authorArgs = await resolveGitAuthorArgsAsync(repoRoot);
+    const safeMsg = (params.commitMessage || 'openscad: update design history').slice(0, 240);
+
+    if (hasHead) {
+      const diffCheck = await wsHistRunGit(repoRoot, [
+        'diff',
+        '--cached',
+        '--quiet',
+        '--',
+        historyRel,
+      ]);
+      if (diffCheck.ok) {
+        return { ok: true, committed: false, commitSha: headSha, repoRoot, createdRepo };
+      }
+
+      const commitRes = await wsHistRunGit(repoRoot, [
+        ...authorArgs,
+        'commit',
+        '--only',
+        '--no-verify',
+        '-q',
+        '-m',
+        safeMsg,
+        '--',
+        historyRel,
+      ]);
+      if (!commitRes.ok) {
+        logger.warn('Failed to commit .openscad_history on current branch', {
+          component: 'workspaceHistoryGit',
+          repoRoot,
+          error: commitRes.message,
+        });
+        return { ok: false, committed: false, repoRoot, createdRepo, reason: commitRes.message };
+      }
+    } else {
+      // Unborn HEAD (0 commits yet): verify we only commit .openscad_history paths and never user-staged files
+      const stagedList = await wsHistRunGit(repoRoot, ['diff', '--cached', '--name-only']);
+      if (!stagedList.ok) {
+        return { ok: false, committed: false, repoRoot, createdRepo, reason: stagedList.message };
+      }
+      const stagedFiles = stagedList.stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (stagedFiles.length === 0) {
+        return { ok: true, committed: false, repoRoot, createdRepo };
+      }
+      const prefix = `${historyRel}/`;
+      const hasUnrelatedStaged = stagedFiles.some((f) => f !== historyRel && !f.startsWith(prefix));
+      if (hasUnrelatedStaged) {
+        logger.debug('Deferring initial .openscad_history commit while unborn HEAD has user-staged files', {
+          component: 'workspaceHistoryGit',
+          repoRoot,
+        });
+        return { ok: true, committed: false, repoRoot, createdRepo };
+      }
+
+      const commitRes = await wsHistRunGit(repoRoot, [
+        ...authorArgs,
+        'commit',
+        '--no-verify',
+        '-q',
+        '-m',
+        safeMsg,
+      ]);
+      if (!commitRes.ok) {
+        logger.warn('Failed to create initial .openscad_history commit', {
+          component: 'workspaceHistoryGit',
+          repoRoot,
+          error: commitRes.message,
+        });
+        return { ok: false, committed: false, repoRoot, createdRepo, reason: commitRes.message };
+      }
+    }
+
+    const newHead = await wsHistRunGit(repoRoot, ['rev-parse', '--verify', 'HEAD']);
+    return {
+      ok: true,
+      committed: true,
+      commitSha: newHead.ok ? newHead.stdout.trim() : undefined,
+      repoRoot,
+      createdRepo,
+    };
+  });
+}
+
+/**
+ * Lightweight persistent index mapping `modelKey -> { workspaceRoot, filePath }` inside
+ * `${PLUGIN_DATA}/iterations/workspace-index.json` so server restarts can immediately locate
+ * `<workspaceRoot>/.openscad_history/` even when an RPC caller supplies only `modelKey`.
+ */
+export class WorkspaceHistoryIndex {
+  private readonly indexPath: string;
+  private readonly rootDir: string;
+  private entries = new Map<string, WorkspaceHistoryIndexEntry>();
+  private loaded = false;
+
+  constructor(baseDataDir: string) {
+    this.rootDir = resolve(baseDataDir);
+    this.indexPath = join(this.rootDir, 'workspace-index.json');
+  }
+
+  private ensureLoaded(): void {
+    if (this.loaded) return;
+    this.loaded = true;
+    if (!existsSync(this.indexPath)) return;
+    try {
+      const raw = readFileSync(this.indexPath, 'utf8');
+      const parsed = JSON.parse(raw) as { entries?: Record<string, unknown> };
+      if (!parsed || typeof parsed !== 'object' || !parsed.entries || typeof parsed.entries !== 'object') {
+        return;
+      }
+      for (const [k, v] of Object.entries(parsed.entries)) {
+        if (!isValidModelKey(k) || !v || typeof v !== 'object') continue;
+        const obj = v as Record<string, unknown>;
+        if (typeof obj.workspaceRoot !== 'string' || !obj.workspaceRoot.trim()) continue;
+        this.entries.set(k, {
+          workspaceRoot: obj.workspaceRoot,
+          ...(typeof obj.filePath === 'string' && obj.filePath.trim() ? { filePath: obj.filePath } : {}),
+          updatedAt: typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) ? obj.updatedAt : 0,
+        });
+      }
+    } catch (err) {
+      defaultServerLogger.debug('Ignoring corrupt workspace-index.json', {
+        component: 'workspaceHistoryGit',
+        indexPath: this.indexPath,
+        error: err,
+      });
+    }
+  }
+
+  private flush(): void {
+    const obj: Record<string, WorkspaceHistoryIndexEntry> = {};
+    for (const [k, v] of this.entries.entries()) {
+      obj[k] = v;
+    }
+    try {
+      const dir = dirname(this.indexPath);
+      writeFileAtomicSafe(
+        this.indexPath,
+        JSON.stringify({ schemaVersion: 1, entries: obj }, null, 2) + '\n',
+        { rootDir: dir }
+      );
+    } catch (err) {
+      defaultServerLogger.debug('Could not persist workspace-index.json', {
+        component: 'workspaceHistoryGit',
+        indexPath: this.indexPath,
+        error: err,
+      });
+    }
+  }
+
+  register(modelKey: string, workspaceRoot: string, filePath?: string): void {
+    if (!isValidModelKey(modelKey) || !workspaceRoot.trim()) return;
+    this.ensureLoaded();
+    const prev = this.entries.get(modelKey);
+    if (prev && prev.workspaceRoot === workspaceRoot && prev.filePath === filePath) {
+      return;
+    }
+    this.entries.delete(modelKey);
+    this.entries.set(modelKey, {
+      workspaceRoot,
+      ...(filePath ? { filePath } : {}),
+      updatedAt: Date.now(),
+    });
+    while (this.entries.size > WORKSPACE_HISTORY_INDEX_MAX_ENTRIES) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+    this.flush();
+  }
+
+  lookup(modelKey: string): WorkspaceHistoryIndexEntry | undefined {
+    if (!isValidModelKey(modelKey)) return undefined;
+    this.ensureLoaded();
+    return this.entries.get(modelKey);
+  }
+
+  listWorkspaceRoots(): string[] {
+    this.ensureLoaded();
+    const roots = new Set<string>();
+    for (const entry of this.entries.values()) {
+      roots.add(entry.workspaceRoot);
+    }
+    return [...roots];
+  }
+}

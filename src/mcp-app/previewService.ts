@@ -140,6 +140,7 @@ export async function evaluateScad(params: EvaluateScadParams) {
   let bundleWarningLogs: LogEntry[] = [];
   let projectId: string | undefined = params.projectId;
   let absEntry: string | undefined;
+  let workspaceRoot: string | undefined;
   let localBundle: LocalFileBundle | undefined;
 
   if (!params.filePath && !projectId && !sourceCode.trim()) {
@@ -179,6 +180,7 @@ export async function evaluateScad(params: EvaluateScadParams) {
       });
       localBundle = wsBundle;
       absEntry = wsBundle.absEntry;
+      workspaceRoot = wsBundle.workspaceRoot;
       entryFile = wsBundle.entryFile;
       sourceCode = wsBundle.sourceCode;
       files = wsBundle.files;
@@ -248,7 +250,14 @@ export async function evaluateScad(params: EvaluateScadParams) {
       let recordedErrorId: string | undefined;
       if (shouldRecord && !result.cancelled && !result.superseded && params.recordTrigger) {
         try {
-          const rec = await ctx.getIterationStore().recordIterationAsync({
+          const storeHandle = await ctx.resolveIterationStoreForModelAsync({
+            absEntry,
+            workspaceRoot,
+            modelKey: modelIdentity.modelKey,
+            projectId,
+            ensureGit: Boolean(absEntry),
+          });
+          const rec = await storeHandle.store.recordIterationAsync({
             filePath: absEntry,
             displayName,
             trigger: params.recordTrigger,
@@ -266,6 +275,12 @@ export async function evaluateScad(params: EvaluateScadParams) {
             errorSummary: errText,
             ...(params.changeDescription ? { description: params.changeDescription } : {}),
           });
+          if (storeHandle.isWorkspaceHistory && (!rec.deduplicated || rec.evictedIterations > 0)) {
+            await storeHandle.commitHistoryAsync(
+              `openscad(${displayName}): ${rec.iteration.label} (error)${rec.iteration.description ? ` — ${rec.iteration.description}` : ''}`,
+              rec.modelKey
+            );
+          }
           recordedErrorId = rec.iteration.id;
           const built = await serverBuildTimelineMetadata({
             modelKey: rec.modelKey,
@@ -275,6 +290,7 @@ export async function evaluateScad(params: EvaluateScadParams) {
             activeIterationId: rec.iteration.id,
             recordedIterations: rec.iterations,
             preloadedLocalBundle: localBundle,
+            store: storeHandle.store,
           });
           errorTimeline = built.timeline;
         } catch (storeErr) {
@@ -344,6 +360,7 @@ export async function evaluateScad(params: EvaluateScadParams) {
     let resolvedGitHead: ResolvedGitHeadSummary | null = null;
     let activeIterationId: string | undefined;
     let recordedModelKey: string | undefined;
+    let recordedStore: ReturnType<ServerContext['getIterationStore']> | undefined;
     let activeDescription: string | undefined = normalizeIterationDescription(
       params.changeDescription
     );
@@ -355,7 +372,15 @@ export async function evaluateScad(params: EvaluateScadParams) {
       fullDataText !== undefined
     ) {
       try {
-        const rec = await ctx.getIterationStore().recordIterationAsync({
+        const storeHandle = await ctx.resolveIterationStoreForModelAsync({
+          absEntry,
+          workspaceRoot,
+          modelKey: modelIdentity.modelKey,
+          projectId,
+          ensureGit: Boolean(absEntry),
+        });
+        recordedStore = storeHandle.store;
+        const rec = await storeHandle.store.recordIterationAsync({
           filePath: absEntry,
           displayName,
           trigger: params.recordTrigger,
@@ -375,6 +400,12 @@ export async function evaluateScad(params: EvaluateScadParams) {
           ...(params.changeDescription ? { description: params.changeDescription } : {}),
           dataText: fullDataText,
         });
+        if (storeHandle.isWorkspaceHistory && (!rec.deduplicated || rec.evictedIterations > 0)) {
+          await storeHandle.commitHistoryAsync(
+            `openscad(${displayName}): ${rec.iteration.label}${rec.iteration.description ? ` — ${rec.iteration.description}` : ''}`,
+            rec.modelKey
+          );
+        }
         recordedModelKey = rec.modelKey;
         activeIterationId = rec.iteration.id;
         activeDescription = rec.iteration.description ?? activeDescription;
@@ -386,6 +417,7 @@ export async function evaluateScad(params: EvaluateScadParams) {
           activeIterationId: rec.iteration.id,
           recordedIterations: rec.iterations,
           preloadedLocalBundle: localBundle,
+          store: storeHandle.store,
         });
         timeline = built.timeline;
         resolvedGitHead = built.gitHead;
@@ -465,6 +497,7 @@ export async function evaluateScad(params: EvaluateScadParams) {
             activeIds: activeIterationId ? [activeIterationId] : [],
             inlineMeshes: activeIterationId ? { [activeIterationId]: fullDataText } : undefined,
             inlineSources,
+            store: recordedStore,
           });
           htmlTimeline = {
             ...timeline,

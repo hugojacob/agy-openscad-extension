@@ -1034,8 +1034,8 @@ export class E2eSandbox {
    * Opaquely evicts cached OFF/SVG mesh artifacts inside `${PLUGIN_DATA}/iterations`
    * without hardcoding internal filenames — leaves manifests and `.scad` bundles intact.
    */
-  evictCachedMeshArtifacts(iterationsDir = this.iterationsDir): number {
-    return this.removeMatchingFiles(iterationsDir, (absPath, relPath) => {
+  evictCachedMeshArtifacts(iterationsDir?: string): number {
+    const matcher = (absPath: string, relPath: string): boolean => {
       const lower = relPath.toLowerCase();
       const lowerBase = basename(absPath).toLowerCase();
       if (
@@ -1044,6 +1044,7 @@ export class E2eSandbox {
         lower.endsWith('.bundle.gz') ||
         lower.endsWith('.scad') ||
         lower.endsWith('.scad.gz') ||
+        lower.endsWith('.md') ||
         lowerBase.includes('manifest') ||
         lowerBase.includes('pins') ||
         lowerBase.includes('bundle')
@@ -1104,7 +1105,28 @@ export class E2eSandbox {
         // Ignore unreadable or non-mesh files.
       }
       return false;
-    });
+    };
+
+    if (iterationsDir !== undefined) {
+      return this.removeMatchingFiles(iterationsDir, matcher);
+    }
+
+    let total = this.removeMatchingFiles(this.iterationsDir, matcher);
+    const scanWorkspaceHistoryDirs = (dir: string, depth: number): void => {
+      if (depth > 4 || !existsSync(dir)) return;
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        if (entry.name === '.git' || entry.name === 'plugin-data') continue;
+        const full = join(dir, entry.name);
+        if (entry.name === '.openscad_history') {
+          total += this.removeMatchingFiles(full, matcher);
+        } else {
+          scanWorkspaceHistoryDirs(full, depth + 1);
+        }
+      }
+    };
+    scanWorkspaceHistoryDirs(this.rootDir, 0);
+    return total;
   }
 
   findManifestFiles(iterationsDir = this.iterationsDir): string[] {
