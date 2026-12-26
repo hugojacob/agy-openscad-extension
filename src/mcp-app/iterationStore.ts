@@ -124,6 +124,7 @@ export interface RecordIterationInput {
   bounds?: BoundingBox;
   errorSummary?: string;
   description?: string;
+  triggeringPins?: SpatialPin[];
   dataText?: string;
   timestamp?: number;
 }
@@ -149,6 +150,7 @@ export interface LoadedIterationRecord {
   parameters: CustomizerParameter[];
   parameterState: Record<string, ParameterValue>;
   parameterMetadataMissing?: boolean;
+  triggeringPins?: SpatialPin[];
   logs: LogEntry[];
   dataText?: string;
   needsRerender: boolean;
@@ -189,6 +191,7 @@ interface StoredIterationMeta {
   parameterState?: Record<string, ParameterValue>;
   parameterCount?: number;
   parameterMetadataMissing?: boolean;
+  triggeringPinCount?: number;
   hasCachedMesh: boolean;
   meshFileName?: string;
   meshBytesDisk?: number;
@@ -218,6 +221,7 @@ interface StoredIterationBundle {
   backend: RenderBackend;
   parameters?: CustomizerParameter[];
   parameterState?: Record<string, ParameterValue>;
+  triggeringPins?: SpatialPin[];
   logs: LogEntry[];
   errorSummary?: string;
   description?: string;
@@ -805,6 +809,12 @@ function iterStoreSanitizeMetaEntry(raw: unknown): StoredIterationMeta | null {
         ? Object.keys(rawParamState).length
         : undefined;
   const parameterMetadataMissing = obj.parameterMetadataMissing === true;
+  const triggeringPinCount =
+    typeof obj.triggeringPinCount === 'number' &&
+    Number.isFinite(obj.triggeringPinCount) &&
+    obj.triggeringPinCount > 0
+      ? Math.min(MAX_SPATIAL_PINS, Math.floor(obj.triggeringPinCount))
+      : undefined;
   const meshBytesDisk =
     typeof obj.meshBytesDisk === 'number' && Number.isFinite(obj.meshBytesDisk)
       ? Math.max(0, Math.floor(obj.meshBytesDisk))
@@ -834,6 +844,7 @@ function iterStoreSanitizeMetaEntry(raw: unknown): StoredIterationMeta | null {
     ...(rawParamState ? { parameterState: rawParamState } : {}),
     ...(parameterCount !== undefined ? { parameterCount } : {}),
     ...(parameterMetadataMissing ? { parameterMetadataMissing: true } : {}),
+    ...(triggeringPinCount !== undefined ? { triggeringPinCount } : {}),
     hasCachedMesh,
     ...(hasCachedMesh && meshFileName ? { meshFileName } : {}),
     meshBytesDisk: hasCachedMesh ? meshBytesDisk : 0,
@@ -1089,7 +1100,38 @@ export class IterationStore {
     if (meta.parameterMetadataMissing) {
       summary.parameterMetadataMissing = true;
     }
+    if (meta.triggeringPinCount !== undefined && meta.triggeringPinCount > 0) {
+      summary.triggeringPinCount = meta.triggeringPinCount;
+    }
     return summary;
+  }
+
+  /**
+   * Resolves active (non-prior-turn) spatial pins that triggered a new successful model change
+   * and marks them as prior-turn in local `pins.json` so subsequent unrelated edits do not
+   * re-attach the same pins. Error renders never consume active pins.
+   */
+  private consumeTriggeringPins(modelKey: string, input: RecordIterationInput): SpatialPin[] {
+    if (input.status !== 'ok') {
+      return [];
+    }
+    if (input.triggeringPins !== undefined) {
+      return sanitizePersistedPins(input.triggeringPins);
+    }
+    const existing = this.getPins(modelKey);
+    const active = existing.filter((pin) => !pin.priorTurn);
+    if (active.length === 0) {
+      return [];
+    }
+    try {
+      const transitioned = existing.map((pin) =>
+        pin.priorTurn ? pin : { ...pin, priorTurn: true }
+      );
+      this.savePins(modelKey, transitioned);
+    } catch {
+      // Non-fatal if local pins.json cannot be updated; active pins are still archived in the bundle
+    }
+    return active;
   }
 
   private readBundleSourceCode(itemsDir: string, meta: StoredIterationMeta): string | undefined {
@@ -1276,6 +1318,7 @@ export class IterationStore {
       : parseCustomizerParameters(input.sourceCode ?? '');
     const { parameterState } = buildIterationParameterSnapshot(resolvedParameters, cleanOverrides);
     const parameterCount = Object.keys(parameterState).length;
+    const triggeringPins = this.consumeTriggeringPins(identity.modelKey, input);
 
     const bundle: StoredIterationBundle = {
       schemaVersion: 1,
@@ -1287,6 +1330,7 @@ export class IterationStore {
       backend,
       parameters: resolvedParameters,
       parameterState,
+      ...(triggeringPins.length > 0 ? { triggeringPins } : {}),
       logs: cleanLogs,
       ...(normalizedErrorSummary ? { errorSummary: normalizedErrorSummary } : {}),
       ...(resolvedDescription ? { description: resolvedDescription } : {}),
@@ -1335,6 +1379,7 @@ export class IterationStore {
       ...(resolvedDescription ? { description: resolvedDescription } : {}),
       parameterState,
       parameterCount,
+      ...(triggeringPins.length > 0 ? { triggeringPinCount: triggeringPins.length } : {}),
       hasCachedMesh,
       ...(meshFileName ? { meshFileName } : {}),
       meshBytesDisk,
@@ -1540,6 +1585,7 @@ export class IterationStore {
         : parseCustomizerParameters(input.sourceCode ?? '');
       const { parameterState } = buildIterationParameterSnapshot(resolvedParameters, cleanOverrides);
       const parameterCount = Object.keys(parameterState).length;
+      const triggeringPins = this.consumeTriggeringPins(identity.modelKey, input);
 
       const bundle: StoredIterationBundle = {
         schemaVersion: 1,
@@ -1551,6 +1597,7 @@ export class IterationStore {
         backend,
         parameters: resolvedParameters,
         parameterState,
+        ...(triggeringPins.length > 0 ? { triggeringPins } : {}),
         logs: cleanLogs,
         ...(normalizedErrorSummary ? { errorSummary: normalizedErrorSummary } : {}),
         ...(resolvedDescription ? { description: resolvedDescription } : {}),
@@ -1603,6 +1650,7 @@ export class IterationStore {
         ...(resolvedDescription ? { description: resolvedDescription } : {}),
         parameterState,
         parameterCount,
+        ...(triggeringPins.length > 0 ? { triggeringPinCount: triggeringPins.length } : {}),
         hasCachedMesh,
         ...(meshFileName ? { meshFileName } : {}),
         meshBytesDisk,
@@ -1969,6 +2017,9 @@ export class IterationStore {
           !Array.isArray(parsed.parameterState)
             ? iterStoreSanitizeOverrides(parsed.parameterState)
             : undefined,
+        triggeringPins: Array.isArray(parsed.triggeringPins)
+          ? sanitizePersistedPins(parsed.triggeringPins)
+          : undefined,
         logs: iterStoreSanitizeLogs(parsed.logs),
         errorSummary:
           typeof parsed.errorSummary === 'string' ? parsed.errorSummary : meta.errorSummary,
@@ -1993,6 +2044,8 @@ export class IterationStore {
     const parameterState =
       bundle.parameterState ??
       buildIterationParameterSnapshot(parameters, bundle.overrides).parameterState;
+    const triggeringPins =
+      bundle.triggeringPins && bundle.triggeringPins.length > 0 ? bundle.triggeringPins : undefined;
     const baseSummary = this.toSummary(modelDir, meta);
     const hydratedSummary: IterationSummary = {
       ...baseSummary,
@@ -2002,6 +2055,9 @@ export class IterationStore {
             parameterState: baseSummary.parameterState ?? parameterState,
             parameterCount: baseSummary.parameterCount ?? Object.keys(parameterState).length,
           }),
+      ...(triggeringPins && baseSummary.triggeringPinCount === undefined
+        ? { triggeringPinCount: triggeringPins.length }
+        : {}),
     };
 
     if (meta.status === 'error') {
@@ -2016,6 +2072,7 @@ export class IterationStore {
         parameters,
         parameterState,
         ...(parameterMetadataMissing ? { parameterMetadataMissing: true } : {}),
+        ...(triggeringPins ? { triggeringPins } : {}),
         logs: bundle.logs,
         dataText: undefined,
         needsRerender: false,
@@ -2040,6 +2097,7 @@ export class IterationStore {
               parameters,
               parameterState,
               ...(parameterMetadataMissing ? { parameterMetadataMissing: true } : {}),
+              ...(triggeringPins ? { triggeringPins } : {}),
               logs: bundle.logs,
               dataText,
               needsRerender: false,
@@ -2072,6 +2130,7 @@ export class IterationStore {
       parameters,
       parameterState,
       ...(parameterMetadataMissing ? { parameterMetadataMissing: true } : {}),
+      ...(triggeringPins ? { triggeringPins } : {}),
       logs: bundle.logs,
       dataText: undefined,
       needsRerender: true,

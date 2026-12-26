@@ -1343,12 +1343,8 @@ async function handleRenderSavePinsAction(
     }
 
     const saved = store.savePins(modelKey, args.pins);
-    if (storeHandle.isWorkspaceHistory) {
-      await storeHandle.commitHistoryAsync(
-        `openscad: save ${saved.length} spatial pin(s)`,
-        modelKey
-      );
-    }
+    // Keep pins.json as an untracked local draft (excluded via .git/info/exclude);
+    // active pins are snapshotted into the next model-changing iteration's bundle as triggeringPins.
     ctx.transport.send({
       jsonrpc: '2.0',
       id: ctx.id,

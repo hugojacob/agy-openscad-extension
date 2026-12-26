@@ -275,12 +275,8 @@ export async function evaluateScad(params: EvaluateScadParams) {
             errorSummary: errText,
             ...(params.changeDescription ? { description: params.changeDescription } : {}),
           });
-          if (storeHandle.isWorkspaceHistory && (!rec.deduplicated || rec.evictedIterations > 0)) {
-            await storeHandle.commitHistoryAsync(
-              `openscad(${displayName}): ${rec.iteration.label} (error)${rec.iteration.description ? ` — ${rec.iteration.description}` : ''}`,
-              rec.modelKey
-            );
-          }
+          // Error iterations are not committed to Git so only real, successful model changes
+          // appear in commit history (and active pins remain unconsumed until a valid render lands).
           recordedErrorId = rec.iteration.id;
           const built = await serverBuildTimelineMetadata({
             modelKey: rec.modelKey,
@@ -400,9 +396,12 @@ export async function evaluateScad(params: EvaluateScadParams) {
           ...(params.changeDescription ? { description: params.changeDescription } : {}),
           dataText: fullDataText,
         });
-        if (storeHandle.isWorkspaceHistory && (!rec.deduplicated || rec.evictedIterations > 0)) {
+        if (storeHandle.isWorkspaceHistory && !rec.deduplicated) {
+          const pinCount = rec.iteration.triggeringPinCount ?? 0;
+          const pinSuffix =
+            pinCount > 0 ? ` (${pinCount} ${pinCount === 1 ? 'pin' : 'pins'})` : '';
           await storeHandle.commitHistoryAsync(
-            `openscad(${displayName}): ${rec.iteration.label}${rec.iteration.description ? ` — ${rec.iteration.description}` : ''}`,
+            `openscad(${displayName}): ${rec.iteration.label}${rec.iteration.description ? ` — ${rec.iteration.description}` : ''}${pinSuffix}`,
             rec.modelKey
           );
         }

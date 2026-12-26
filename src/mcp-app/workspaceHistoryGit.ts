@@ -3,8 +3,10 @@
 // Licensed under the MIT License. See LICENSE for details.
 
 import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
-import { access, lstat, mkdir, readdir, readFile, realpath } from 'node:fs/promises';
+import { access, lstat, mkdir, readdir, readFile, realpath, unlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { writeFileAtomicSafe, writeFileAtomicSafeAsync } from './atomicFs.ts';
@@ -34,9 +36,9 @@ It stores per-model design revision history, parameter snapshots, spatial pins, 
 ├── README.md                              # This documentation file
 └── <modelKey>/                            # SHA-256 hash of the canonical .scad file path
     ├── manifest.json                      # Ordered revision timeline (v1..vN), bounds & parameter summaries
-    ├── pins.json                          # Optional 3D spatial annotation pins attached to revisions
+    ├── pins.json                          # Untracked local draft pins active in the viewer
     ├── items/
-    │   └── <iterId>.bundle.json           # Plain UTF-8 JSON snapshot (source, dependencies, parameters, logs)
+    │   └── <iterId>.bundle.json           # Plain UTF-8 JSON snapshot (source, deps, params, logs, triggeringPins)
     └── cache/
         └── <iterId>.<off|svg>.gz          # Untracked local rendered mesh cache (regenerated on demand)
 \`\`\`
@@ -44,14 +46,14 @@ It stores per-model design revision history, parameter snapshots, spatial pins, 
 ## How Git Integration Works
 
 - **Workspace Git repository**: If this workspace was not already inside a Git repository, the plugin initializes one automatically (\`git init\`). If a Git repository already existed, the plugin reuses it.
-- **Local exclude (\`.git/info/exclude\`)**: The plugin adds \`.openscad_history/\` to \`.git/info/exclude\` (local to this clone — your tracked \`.gitignore\` is never modified) so untracked derived mesh caches under \`cache/\` never clutter \`git status\`.
-- **Current-branch history commits**: Whenever a design iteration, pin set, or history update is recorded, the plugin commits **only** the metadata under \`.openscad_history/\` (\`README.md\`, \`manifest.json\`, \`pins.json\`, and \`items/*.bundle.json\`) on the current branch via \`git commit --only\`. Your own working-tree \`.scad\` edits and staged files in \`.git/index\` are never touched or committed automatically.
+- **Local exclude (\`.git/info/exclude\`)**: The plugin adds \`.openscad_history/\` to \`.git/info/exclude\` (local to this clone — your tracked \`.gitignore\` is never modified) so untracked draft \`pins.json\` files and derived mesh caches under \`cache/\` never clutter \`git status\`.
+- **Current-branch history commits (model changes only)**: The plugin commits **only** when a successful iteration actually changes the model (or when history is migrated/cleared), staging \`README.md\`, \`manifest.json\`, and \`items/*.bundle.json\` on the current branch via \`git commit --only\`. Adding or editing spatial pins in the viewer does **not** create Git commits — instead, the active pins that triggered a modification are stored inside that iteration's \`items/<iterId>.bundle.json\` (\`triggeringPins\`) when the modified model lands. Your own working-tree \`.scad\` edits and staged files in \`.git/index\` are never touched or committed automatically.
 - **Plain UTF-8 JSON metadata (no \`.gz\`)**: Files in \`items/\` are stored as uncompressed UTF-8 JSON because Git already zlib-compresses and delta-packs plain text efficiently across commits (pre-gzipping metadata breaks Git delta compression). Derived 3D/2D render meshes in \`cache/\` remain untracked and gzipped on local disk and are regenerated automatically if deleted.
 
 ## Useful Commands
 
 - View design-history commits: \`git log -- .openscad_history\`
-- Inspect a specific revision bundle: open \`.openscad_history/<modelKey>/items/<iterId>.bundle.json\`
+- Inspect a specific revision bundle (including any \`triggeringPins\`): open \`.openscad_history/<modelKey>/items/<iterId>.bundle.json\`
 - Clear local render caches safely: remove \`.openscad_history/<modelKey>/cache/\` (rebuilt lazily on demand)
 `;
 
@@ -97,7 +99,8 @@ function enqueuePerRepoCommit<T>(repoRoot: string, task: () => Promise<T>): Prom
 async function wsHistRunGit(
   cwd: string,
   args: string[],
-  timeoutMs = WORKSPACE_HISTORY_GIT_TIMEOUT_MS
+  timeoutMs = WORKSPACE_HISTORY_GIT_TIMEOUT_MS,
+  env?: NodeJS.ProcessEnv
 ): Promise<{ ok: true; stdout: string; stderr: string } | { ok: false; code?: number; message: string }> {
   try {
     const { stdout, stderr } = await wsHistExecFileAsync('git', args, {
@@ -105,6 +108,7 @@ async function wsHistRunGit(
       encoding: 'utf8',
       timeout: timeoutMs,
       maxBuffer: 2 * 1024 * 1024,
+      ...(env ? { env } : {}),
     });
     return { ok: true, stdout, stderr };
   } catch (err) {
@@ -305,10 +309,11 @@ async function resolveGitAuthorArgsAsync(repoRoot: string): Promise<string[]> {
 }
 
 /**
- * Commits ONLY metadata changes inside `<workspaceRoot>/.openscad_history/` (`README.md`,
- * `manifest.json`, `pins.json`, and `items/*.bundle.json`, plus any deletions) on the current
- * Git branch without touching the user's `.scad` working tree or unrelated staged files.
- * Derived rendered mesh caches in `cache/` are never staged or committed.
+ * Commits ONLY model-change metadata inside `<workspaceRoot>/.openscad_history/` (`README.md`,
+ * `manifest.json`, and `items/*.bundle.json`, plus tracked deletions) on the current Git branch
+ * without touching the user's `.scad` working tree or unrelated staged files.
+ * Local draft `pins.json` files and derived rendered mesh caches in `cache/` are never tracked
+ * (active pins that triggered a modification are stored inside each iteration's `.bundle.json`).
  */
 export async function commitWorkspaceHistoryAsync(params: {
   workspaceRoot: string;
@@ -359,8 +364,9 @@ export async function commitWorkspaceHistoryAsync(params: {
     }
 
     const targetModelKeys: string[] = [];
-    if (params.modelKey && isValidModelKey(params.modelKey)) {
-      targetModelKeys.push(params.modelKey);
+    const hasExplicitModelKey = Boolean(params.modelKey && isValidModelKey(params.modelKey));
+    if (hasExplicitModelKey) {
+      targetModelKeys.push(params.modelKey!);
     } else {
       try {
         const entries = await readdir(historyAbs, { withFileTypes: true });
@@ -387,9 +393,6 @@ export async function commitWorkspaceHistoryAsync(params: {
       if (await wsHistPathExists(join(modelAbs, 'manifest.json'))) {
         toStageFiles.push(`${modelRel}/manifest.json`);
       }
-      if (await wsHistPathExists(join(modelAbs, 'pins.json'))) {
-        toStageFiles.push(`${modelRel}/pins.json`);
-      }
       const itemsAbs = join(modelAbs, 'items');
       if (await wsHistPathExists(itemsAbs)) {
         try {
@@ -411,115 +414,172 @@ export async function commitWorkspaceHistoryAsync(params: {
       }
     }
 
-    if (toStageFiles.length > 0) {
-      const addRes = await wsHistRunGit(repoRoot, ['add', '-f', '--', ...toStageFiles]);
-      if (!addRes.ok) {
-        logger.warn('Failed to stage .openscad_history metadata files', {
-          component: 'workspaceHistoryGit',
-          repoRoot,
-          error: addRes.message,
-        });
-        return { ok: false, committed: false, repoRoot, createdRepo, reason: addRes.message };
-      }
-    }
-
-    // Stage deletions of previously tracked metadata files (e.g., FIFO rollover or clear_iterations)
-    // `git add -u` only updates tracked paths and never stages untracked cache/ files.
-    const updateRes = await wsHistRunGit(repoRoot, ['add', '-u', '--', historyRel]);
-    if (!updateRes.ok) {
-      logger.debug('git add -u under .openscad_history skipped', {
-        component: 'workspaceHistoryGit',
-        historyRel,
-        error: updateRes.message,
-      });
-    }
-
     const headCheck = await wsHistRunGit(repoRoot, ['rev-parse', '--verify', 'HEAD']);
     const hasHead = headCheck.ok;
     const headSha = hasHead ? headCheck.stdout.trim() : undefined;
-    const authorArgs = await resolveGitAuthorArgsAsync(repoRoot);
-    const safeMsg = (params.commitMessage || 'openscad: update design history').slice(0, 240);
+    let headTree: string | undefined;
+    if (hasHead && headSha) {
+      const treeRes = await wsHistRunGit(repoRoot, ['rev-parse', '--verify', `${headSha}^{tree}`]);
+      if (!treeRes.ok) {
+        return { ok: false, committed: false, repoRoot, createdRepo, reason: treeRes.message };
+      }
+      headTree = treeRes.stdout.trim();
+    }
 
-    if (hasHead) {
-      const diffCheck = await wsHistRunGit(repoRoot, [
-        'diff',
-        '--cached',
-        '--quiet',
-        '--',
-        historyRel,
-      ]);
-      if (diffCheck.ok) {
+    if (!hasHead && toStageFiles.length === 0) {
+      return { ok: true, committed: false, repoRoot, createdRepo };
+    }
+
+    // Build the commit tree in an isolated temporary GIT_INDEX_FILE seeded from HEAD^{tree}.
+    // This guarantees:
+    //  1) User staged files in .git/index and unstaged working-tree edits are never touched.
+    //  2) Legacy tracked pins.json and deleted/evicted items are cleanly removed from Git tracking
+    //     without deleting local working-tree draft files.
+    const tempIndexPath = join(
+      tmpdir(),
+      `openscad-git-index-${process.pid}-${Date.now()}-${randomBytes(8).toString('hex')}`
+    );
+    const tempEnv: NodeJS.ProcessEnv = { ...process.env, GIT_INDEX_FILE: tempIndexPath };
+
+    try {
+      if (hasHead && headTree) {
+        const readRes = await wsHistRunGit(
+          repoRoot,
+          ['read-tree', headTree],
+          WORKSPACE_HISTORY_GIT_TIMEOUT_MS,
+          tempEnv
+        );
+        if (!readRes.ok) {
+          return { ok: false, committed: false, repoRoot, createdRepo, reason: readRes.message };
+        }
+
+        // Clear target scope from temp index so deletions, evictions, and legacy pins.json are untracked
+        const clearScope = hasExplicitModelKey
+          ? `${historyRel}/${params.modelKey!}`
+          : historyRel;
+        const clearRes = await wsHistRunGit(
+          repoRoot,
+          ['rm', '-q', '-r', '--cached', '-f', '--ignore-unmatch', '--', clearScope],
+          WORKSPACE_HISTORY_GIT_TIMEOUT_MS,
+          tempEnv
+        );
+        if (!clearRes.ok) {
+          logger.debug('Clearing temp index scope under .openscad_history skipped', {
+            component: 'workspaceHistoryGit',
+            clearScope,
+            error: clearRes.message,
+          });
+        }
+      }
+
+      if (toStageFiles.length > 0) {
+        const addRes = await wsHistRunGit(
+          repoRoot,
+          ['add', '-f', '--', ...toStageFiles],
+          WORKSPACE_HISTORY_GIT_TIMEOUT_MS,
+          tempEnv
+        );
+        if (!addRes.ok) {
+          logger.warn('Failed to stage .openscad_history metadata files', {
+            component: 'workspaceHistoryGit',
+            repoRoot,
+            error: addRes.message,
+          });
+          return { ok: false, committed: false, repoRoot, createdRepo, reason: addRes.message };
+        }
+      }
+
+      const writeTreeRes = await wsHistRunGit(
+        repoRoot,
+        ['write-tree'],
+        WORKSPACE_HISTORY_GIT_TIMEOUT_MS,
+        tempEnv
+      );
+      if (!writeTreeRes.ok) {
+        return { ok: false, committed: false, repoRoot, createdRepo, reason: writeTreeRes.message };
+      }
+      const newTree = writeTreeRes.stdout.trim();
+      if (hasHead && newTree === headTree) {
         return { ok: true, committed: false, commitSha: headSha, repoRoot, createdRepo };
       }
 
-      const commitRes = await wsHistRunGit(repoRoot, [
+      const authorArgs = await resolveGitAuthorArgsAsync(repoRoot);
+      const safeMsg = (params.commitMessage || 'openscad: update design history').slice(0, 240);
+      const commitTreeArgs = [
         ...authorArgs,
-        'commit',
-        '--only',
-        '--no-verify',
-        '-q',
+        'commit-tree',
+        newTree,
+        ...(hasHead && headSha ? ['-p', headSha] : []),
         '-m',
         safeMsg,
-        '--',
-        historyRel,
-      ]);
-      if (!commitRes.ok) {
-        logger.warn('Failed to commit .openscad_history on current branch', {
+      ];
+      const commitTreeRes = await wsHistRunGit(
+        repoRoot,
+        commitTreeArgs,
+        WORKSPACE_HISTORY_GIT_TIMEOUT_MS,
+        tempEnv
+      );
+      if (!commitTreeRes.ok) {
+        logger.warn('Failed to create .openscad_history commit object', {
           component: 'workspaceHistoryGit',
           repoRoot,
-          error: commitRes.message,
+          error: commitTreeRes.message,
         });
-        return { ok: false, committed: false, repoRoot, createdRepo, reason: commitRes.message };
+        return { ok: false, committed: false, repoRoot, createdRepo, reason: commitTreeRes.message };
       }
-    } else {
-      // Unborn HEAD (0 commits yet): verify we only commit .openscad_history paths and never user-staged files
-      const stagedList = await wsHistRunGit(repoRoot, ['diff', '--cached', '--name-only']);
-      if (!stagedList.ok) {
-        return { ok: false, committed: false, repoRoot, createdRepo, reason: stagedList.message };
-      }
-      const stagedFiles = stagedList.stdout
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      if (stagedFiles.length === 0) {
-        return { ok: true, committed: false, repoRoot, createdRepo };
-      }
-      const prefix = `${historyRel}/`;
-      const hasUnrelatedStaged = stagedFiles.some((f) => f !== historyRel && !f.startsWith(prefix));
-      if (hasUnrelatedStaged) {
-        logger.debug('Deferring initial .openscad_history commit while unborn HEAD has user-staged files', {
+      const newCommitSha = commitTreeRes.stdout.trim();
+
+      const symRefRes = await wsHistRunGit(repoRoot, ['symbolic-ref', '-q', 'HEAD']);
+      const symRef = symRefRes.ok ? symRefRes.stdout.trim() : '';
+      const updateRefArgs = symRef
+        ? [
+            'update-ref',
+            '-m',
+            safeMsg,
+            symRef,
+            newCommitSha,
+            hasHead && headSha ? headSha : '0'.repeat(40),
+          ]
+        : [
+            'update-ref',
+            '--no-deref',
+            '-m',
+            safeMsg,
+            'HEAD',
+            newCommitSha,
+            ...(hasHead && headSha ? [headSha] : []),
+          ];
+      const updateRefRes = await wsHistRunGit(repoRoot, updateRefArgs);
+      if (!updateRefRes.ok) {
+        logger.warn('Failed to advance current branch ref for .openscad_history commit', {
           component: 'workspaceHistoryGit',
           repoRoot,
+          error: updateRefRes.message,
         });
-        return { ok: true, committed: false, repoRoot, createdRepo };
+        return { ok: false, committed: false, repoRoot, createdRepo, reason: updateRefRes.message };
       }
 
-      const commitRes = await wsHistRunGit(repoRoot, [
-        ...authorArgs,
-        'commit',
-        '--no-verify',
-        '-q',
-        '-m',
-        safeMsg,
-      ]);
-      if (!commitRes.ok) {
-        logger.warn('Failed to create initial .openscad_history commit', {
+      // Synchronize ONLY .openscad_history entries in the real .git/index with the new HEAD
+      // (leaves user staged files and unstaged working-tree edits completely untouched).
+      const syncRes = await wsHistRunGit(repoRoot, ['reset', '-q', 'HEAD', '--', historyRel]);
+      if (!syncRes.ok) {
+        logger.debug('Post-commit index sync for .openscad_history returned non-zero', {
           component: 'workspaceHistoryGit',
-          repoRoot,
-          error: commitRes.message,
+          historyRel,
+          error: syncRes.message,
         });
-        return { ok: false, committed: false, repoRoot, createdRepo, reason: commitRes.message };
       }
+
+      return {
+        ok: true,
+        committed: true,
+        commitSha: newCommitSha,
+        repoRoot,
+        createdRepo,
+      };
+    } finally {
+      await unlink(tempIndexPath).catch(() => undefined);
     }
-
-    const newHead = await wsHistRunGit(repoRoot, ['rev-parse', '--verify', 'HEAD']);
-    return {
-      ok: true,
-      committed: true,
-      commitSha: newHead.ok ? newHead.stdout.trim() : undefined,
-      repoRoot,
-      createdRepo,
-    };
   });
 }
 
