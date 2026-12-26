@@ -3044,4 +3044,87 @@ body.theme-light .measure-loupe-canvas {
   flex-shrink: 0;
 }
 
+/* Background legacy history metadata migration banner (Issue #75) */
+.history-migration-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: #bae6fd;
+  background: rgba(14, 165, 233, 0.14);
+  border-bottom: 1px solid rgba(56, 189, 248, 0.35);
+  flex-shrink: 0;
+}
+
+.history-migration-spinner {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border: 2px solid rgba(56, 189, 248, 0.32);
+  border-top-color: #38bdf8;
+  border-radius: 50%;
+  animation: spin 0.75s linear infinite;
+  flex-shrink: 0;
+}
+
+.history-migration-text {
+  flex: 1;
+  min-width: 0;
+}
+
+:root[data-theme='light'] .history-migration-banner,
+body.theme-light .history-migration-banner {
+  color: #075985;
+  background: rgba(2, 132, 199, 0.1);
+  border-bottom-color: rgba(2, 132, 199, 0.28);
+}
+
+:root[data-theme='light'] .history-migration-spinner,
+body.theme-light .history-migration-spinner {
+  border-color: rgba(2, 132, 199, 0.24);
+  border-top-color: #0284c7;
+}
+
+/* Missing historical metadata callout inside Params panel */
+.param-missing-metadata-note {
+  margin: 4px 0 10px;
+  padding: 9px 10px;
+  border-radius: 6px;
+  border: 1px dashed rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.1);
+  color: #fde68a;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.param-missing-metadata-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+  font-size: 11px;
+  margin-bottom: 4px;
+  color: #fbbf24;
+}
+
+.param-missing-metadata-body {
+  margin: 0;
+  opacity: 0.95;
+}
+
+:root[data-theme='light'] .param-missing-metadata-note,
+body.theme-light .param-missing-metadata-note {
+  border-color: rgba(180, 83, 9, 0.45);
+  background: rgba(245, 158, 11, 0.12);
+  color: #78350f;
+}
+
+:root[data-theme='light'] .param-missing-metadata-title,
+body.theme-light .param-missing-metadata-title {
+  color: #92400e;
+}
+
+
 

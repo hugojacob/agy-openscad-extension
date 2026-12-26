@@ -675,6 +675,7 @@ function serverBuildTimelineMetadata(params: {
     : null;
 
   const iterations: IterationSummary[] = gitHead ? [gitHead.summary, ...recorded] : [...recorded];
+  const legacyMigrationCount = store.countPendingLegacyParameterMigration(params.modelKey);
 
   return {
     modelKey: params.modelKey,
@@ -682,6 +683,7 @@ function serverBuildTimelineMetadata(params: {
     isInline: params.isInline,
     iterations,
     ...(params.activeIterationId ? { activeIterationId: params.activeIterationId } : {}),
+    ...(legacyMigrationCount > 0 ? { needsParameterMigration: true, legacyMigrationCount } : {}),
     persistedPins,
   };
 }
@@ -2499,6 +2501,7 @@ interface ResolvedDiffOperand {
   parameters: CustomizerParameter[];
   overrides: Record<string, CustomizerOverrideValue>;
   parameterState: Record<string, ParameterValue>;
+  parameterMetadataMissing?: boolean;
   bounds?: BoundingBox;
   triangleCount?: number;
   logs: LogEntry[];
@@ -2651,6 +2654,7 @@ async function serverLoadIterationOperand(params: {
       parameters: loaded.parameters,
       overrides: loaded.overrides,
       parameterState: loaded.parameterState,
+      ...(loaded.parameterMetadataMissing ? { parameterMetadataMissing: true } : {}),
       logs: loaded.logs,
       errorSummary: loaded.summary.errorSummary,
       depsSha256: loaded.summary.depsSha256,
@@ -2675,6 +2679,7 @@ async function serverLoadIterationOperand(params: {
       parameters: loaded.parameters,
       overrides: loaded.overrides,
       parameterState: loaded.parameterState,
+      ...(loaded.parameterMetadataMissing ? { parameterMetadataMissing: true } : {}),
       bounds: loaded.summary.bounds,
       triangleCount: loaded.summary.triangleCount,
       logs: loaded.logs,
@@ -2724,6 +2729,7 @@ async function serverLoadIterationOperand(params: {
       parameters: loaded.parameters,
       overrides: loaded.overrides,
       parameterState: loaded.parameterState,
+      ...(loaded.parameterMetadataMissing ? { parameterMetadataMissing: true } : {}),
       logs: rendered.result.logs,
       errorSummary: errText,
       depsSha256: loaded.summary.depsSha256,
@@ -2764,6 +2770,7 @@ async function serverLoadIterationOperand(params: {
     parameters: loaded.parameters,
     overrides: loaded.overrides,
     parameterState: loaded.parameterState,
+    ...(loaded.parameterMetadataMissing ? { parameterMetadataMissing: true } : {}),
     bounds,
     triangleCount,
     logs: rendered.result.logs,
@@ -3813,6 +3820,7 @@ const TOOLS = [
             'restore_iteration',
             'save_pins',
             'get_iteration_diff_context',
+            'migrate_history_metadata',
           ],
           default: 'render',
           description: 'Viewer operation to execute.',
@@ -4308,6 +4316,72 @@ async function handleRenderScadAction(
             isInline: Boolean(timeline.isInline),
             iterations: timeline.iterations,
             persistedPins: timeline.persistedPins ?? [],
+            ...(timeline.needsParameterMigration
+              ? {
+                  needsParameterMigration: true,
+                  legacyMigrationCount: timeline.legacyMigrationCount ?? 0,
+                }
+              : {}),
+          },
+        },
+      });
+    } catch (err) {
+      sendToolError(id, err instanceof Error ? err.message : String(err));
+    }
+    return true;
+  }
+
+  if (action === 'migrate_history_metadata') {
+    try {
+      const modelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
+      const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
+      const rawDisplayName = typeof args.displayName === 'string' ? args.displayName : undefined;
+      const ref = typeof args.ref === 'string' ? args.ref : 'HEAD';
+
+      if (!modelKey || !isValidModelKey(modelKey)) {
+        throw new Error(`Invalid or missing modelKey for migrate_history_metadata: "${modelKey}"`);
+      }
+
+      const absEntry = serverResolveAuthorizedFileForModel(modelKey, projectId);
+      const info = getIterationStore().getModelInfo(modelKey);
+      const isInline = info ? info.isInline : !absEntry;
+      const displayName = rawDisplayName?.trim() || info?.displayName || 'model.scad';
+
+      const migration = await getIterationStore().migrateLegacyParameterMetadata(modelKey);
+      const timeline = serverBuildTimelineMetadata({
+        modelKey,
+        isInline,
+        absFilePath: absEntry,
+        displayName,
+        recordedIterations: migration.iterations,
+        ref,
+      });
+
+      sendJsonRpc({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          isError: false,
+          content: [
+            {
+              type: 'text',
+              text:
+                `Converted history metadata for ${displayName}: ` +
+                `${migration.migratedCount} migrated, ${migration.missingCount} without metadata.`,
+            },
+          ],
+          structuredContent: {
+            ok: true,
+            modelKey: timeline.modelKey,
+            hasGitHead: timeline.hasGitHead,
+            isInline: Boolean(timeline.isInline),
+            migratedCount: migration.migratedCount,
+            missingCount: migration.missingCount,
+            totalCount: migration.totalCount,
+            needsParameterMigration: false,
+            legacyMigrationCount: 0,
+            iterations: timeline.iterations,
+            persistedPins: timeline.persistedPins ?? [],
           },
         },
       });
@@ -4404,6 +4478,7 @@ async function handleRenderScadAction(
               parameters: loaded.parameters,
               overrides: loaded.overrides,
               parameterState: loaded.parameterState,
+              ...(loaded.parameterMetadataMissing ? { parameterMetadataMissing: true } : {}),
               logs: loaded.logs,
               errorSummary: loaded.errorSummary,
               depsSha256: loaded.depsSha256,
@@ -4454,6 +4529,7 @@ async function handleRenderScadAction(
             parameters: loaded.parameters,
             overrides: loaded.overrides,
             parameterState: loaded.parameterState,
+            ...(loaded.parameterMetadataMissing ? { parameterMetadataMissing: true } : {}),
             ...(loaded.bounds ? { bounds: loaded.bounds } : {}),
             ...(loaded.triangleCount !== undefined ? { triangleCount: loaded.triangleCount } : {}),
             logs: loaded.logs,
@@ -4675,9 +4751,11 @@ async function handleRenderScadAction(
         fromParameters: fromOp.parameters,
         fromOverrides: fromOp.overrides,
         fromParameterState: fromOp.parameterState,
+        ...(fromOp.parameterMetadataMissing ? { fromParameterMetadataMissing: true } : {}),
         parameters: toOp.parameters,
         overrides: toOp.overrides,
         parameterState: toOp.parameterState,
+        ...(toOp.parameterMetadataMissing ? { parameterMetadataMissing: true } : {}),
         ...(diffComp.diffStats ? { bounds: diffComp.diffStats.combinedBounds } : {}),
         ...(diffComp.diffStats ? { triangleCount: diffComp.diffStats.currentTriangles } : {}),
         ...(diffComp.diffStats ? { diffStats: diffComp.diffStats } : {}),

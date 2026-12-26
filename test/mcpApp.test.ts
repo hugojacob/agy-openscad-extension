@@ -18,6 +18,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { gunzipSync, gzipSync } from 'node:zlib';
 
 const ROOT = resolve(import.meta.dirname, '..');
 const PLUGIN_DIR = join(ROOT, 'antigravity-plugin');
@@ -1404,7 +1405,7 @@ function openMcpSession(serverPath: string, extraEnv: NodeJS.ProcessEnv = {}) {
   return { call, callTool, close };
 }
 
-test('mcp-server exposes strictly 5 tools with all 11 consolidated render_scad actions and parameter schemas', async () => {
+test('mcp-server exposes strictly 5 tools with all 12 consolidated render_scad actions and parameter schemas', async () => {
   const serverPath = join(PLUGIN_DIR, 'scripts/mcp-server.mjs');
   const session = openMcpSession(serverPath);
   try {
@@ -1433,6 +1434,7 @@ test('mcp-server exposes strictly 5 tools with all 11 consolidated render_scad a
       'restore_iteration',
       'save_pins',
       'get_iteration_diff_context',
+      'migrate_history_metadata',
     ]);
     for (const key of [
       'recordTrigger',
@@ -3093,5 +3095,157 @@ test('Issue #75: Design History persists complete model parameter state across v
     rmSync(tmpPluginData, { recursive: true, force: true });
   }
 });
+
+test('Issue #75 legacy workspaces: detects missing history metadata, migrates in background via migrate_history_metadata, and surfaces missing-metadata notes', async (t) => {
+  const serverPath = join(PLUGIN_DIR, 'scripts', 'mcp-server.mjs');
+  const wasmBinary = join(PLUGIN_DIR, 'wasm', 'openscad.wasm');
+  const viewerHtmlPath = join(PLUGIN_DIR, 'scripts', 'viewer.html');
+  if (!existsSync(serverPath) || !existsSync(wasmBinary) || !existsSync(viewerHtmlPath)) {
+    t.skip('Skipping live legacy migration test because antigravity-plugin/ build artifacts are missing');
+    return;
+  }
+
+  // Verify viewer.html exposes spinner banners + missing historical metadata callout classes
+  const viewerHtml = readFileSync(viewerHtmlPath, 'utf8');
+  assert.ok(viewerHtml.includes('id="history-migration-banner"'), 'viewer.html must include #history-migration-banner');
+  assert.ok(viewerHtml.includes('id="customizer-migration-banner"'), 'viewer.html must include #customizer-migration-banner');
+  assert.ok(viewerHtml.includes('history-migration-spinner'), 'viewer.html must include migration spinner');
+  assert.ok(viewerHtml.includes('param-missing-metadata-note'), 'viewer.html must style missing historical metadata callout');
+  assert.ok(viewerHtml.includes('No historical metadata'), 'viewer.html must display missing historical metadata note');
+
+  const tmpWork = mkdtempSync(join(tmpdir(), 'openscad-legacy-mig-work-'));
+  const tmpPluginData = mkdtempSync(join(tmpdir(), 'openscad-legacy-mig-data-'));
+  try {
+    const modelPath = join(tmpWork, 'legacy_part.scad');
+    const session = openMcpSession(serverPath, { PLUGIN_DATA: tmpPluginData });
+    let modelKey = '';
+    let v1Id = '';
+    let v2Id = '';
+    try {
+      await session.call('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: { extensions: { 'io.modelcontextprotocol/ui': {} } },
+      });
+
+      writeFileSync(modelPath, 'width = 36;\ndepth = 24;\ncube([width, depth, 10]);\n', 'utf8');
+      const r1 = await session.callTool('preview_openscad', { filePath: modelPath });
+      assert.equal(r1.isError, false);
+      modelKey = r1.structuredContent.modelKey as string;
+      v1Id = r1.structuredContent.iterationId as string;
+
+      writeFileSync(modelPath, 'width = 52;\ndepth = 24;\nchamfer = 2;\ncube([width, depth, 12]);\n', 'utf8');
+      const r2 = await session.callTool('preview_openscad', {
+        filePath: modelPath,
+        overrides: { width: 58 },
+      });
+      assert.equal(r2.isError, false);
+      v2Id = r2.structuredContent.iterationId as string;
+    } finally {
+      await session.close();
+    }
+
+    // Mutate persisted store on disk to simulate an existing pre-1.9.0 workspace:
+    // - Strip parameterState/parameterCount from manifest.json
+    // - Strip v1 bundle metadata completely (no historical metadata available)
+    // - Strip v2 bundle parameters/parameterState while keeping sourceCode + overrides (recoverable)
+    const iterRoot = join(tmpPluginData, 'iterations', modelKey);
+    const manifestPath = join(iterRoot, 'manifest.json');
+    const rawManifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+      iterations: Array<Record<string, unknown>>;
+    };
+    for (const it of rawManifest.iterations) {
+      delete it.parameterState;
+      delete it.parameterCount;
+      delete it.parameterMetadataMissing;
+    }
+    writeFileSync(manifestPath, JSON.stringify(rawManifest), 'utf8');
+
+    const v1BundlePath = join(iterRoot, 'items', `${v1Id}.bundle.json.gz`);
+    const v1Bundle = JSON.parse(gunzipSync(readFileSync(v1BundlePath)).toString('utf8')) as Record<string, unknown>;
+    v1Bundle.sourceCode = '';
+    delete v1Bundle.parameters;
+    delete v1Bundle.parameterState;
+    v1Bundle.overrides = {};
+    writeFileSync(v1BundlePath, gzipSync(Buffer.from(JSON.stringify(v1Bundle), 'utf8')));
+
+    const v2BundlePath = join(iterRoot, 'items', `${v2Id}.bundle.json.gz`);
+    const v2Bundle = JSON.parse(gunzipSync(readFileSync(v2BundlePath)).toString('utf8')) as Record<string, unknown>;
+    delete v2Bundle.parameters;
+    delete v2Bundle.parameterState;
+    writeFileSync(v2BundlePath, gzipSync(Buffer.from(JSON.stringify(v2Bundle), 'utf8')));
+
+    const session2 = openMcpSession(serverPath, { PLUGIN_DATA: tmpPluginData });
+    try {
+      await session2.call('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: { extensions: { 'io.modelcontextprotocol/ui': {} } },
+      });
+
+      // 1. list_iterations reports needsParameterMigration without blocking on bundle decompression
+      const listBefore = await session2.callTool('render_scad', {
+        action: 'list_iterations',
+        modelKey,
+      });
+      assert.equal(listBefore.isError, false);
+      assert.equal(listBefore.structuredContent.needsParameterMigration, true);
+      assert.equal(listBefore.structuredContent.legacyMigrationCount, 2);
+
+      // 2. Background migrate_history_metadata converts v2 and marks v1 as missing metadata
+      const migrated = await session2.callTool('render_scad', {
+        action: 'migrate_history_metadata',
+        modelKey,
+      });
+      assert.equal(migrated.isError, false);
+      assert.equal(migrated.structuredContent.migratedCount, 1);
+      assert.equal(migrated.structuredContent.missingCount, 1);
+      assert.equal(migrated.structuredContent.needsParameterMigration, false);
+      const iters = migrated.structuredContent.iterations as Array<{
+        id: string;
+        parameterState?: Record<string, unknown>;
+        parameterMetadataMissing?: boolean;
+      }>;
+      assert.equal(iters.find((i) => i.id === v1Id)?.parameterMetadataMissing, true);
+      assert.deepEqual(iters.find((i) => i.id === v2Id)?.parameterState, {
+        width: 58,
+        depth: 24,
+        chamfer: 2,
+      });
+
+      // 3. Subsequent list_iterations reports migration complete (no longer pending)
+      const listAfter = await session2.callTool('render_scad', {
+        action: 'list_iterations',
+        modelKey,
+      });
+      assert.equal(listAfter.isError, false);
+      assert.equal(listAfter.structuredContent.needsParameterMigration, undefined);
+
+      // 4. get_iteration(v1) and diff_iterations(v1 -> v2) propagate parameterMetadataMissing flags
+      const getV1 = await session2.callTool('render_scad', {
+        action: 'get_iteration',
+        modelKey,
+        iterationId: v1Id,
+      });
+      assert.equal(getV1.isError, false);
+      assert.equal(getV1.structuredContent.parameterMetadataMissing, true);
+
+      const diffV1V2 = await session2.callTool('render_scad', {
+        action: 'diff_iterations',
+        modelKey,
+        fromIterationId: v1Id,
+        toIterationId: v2Id,
+        mode: 'overlay',
+      });
+      assert.equal(diffV1V2.isError, false);
+      assert.equal(diffV1V2.structuredContent.fromParameterMetadataMissing, true);
+      assert.equal(diffV1V2.structuredContent.parameterMetadataMissing, undefined);
+    } finally {
+      await session2.close();
+    }
+  } finally {
+    rmSync(tmpWork, { recursive: true, force: true });
+    rmSync(tmpPluginData, { recursive: true, force: true });
+  }
+});
+
 
 

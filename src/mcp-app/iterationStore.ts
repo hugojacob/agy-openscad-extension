@@ -125,9 +125,17 @@ export interface LoadedIterationRecord {
   format: 'off' | 'svg';
   parameters: CustomizerParameter[];
   parameterState: Record<string, ParameterValue>;
+  parameterMetadataMissing?: boolean;
   logs: LogEntry[];
   dataText?: string;
   needsRerender: boolean;
+}
+
+export interface LegacyParameterMigrationResult {
+  migratedCount: number;
+  missingCount: number;
+  totalCount: number;
+  iterations: IterationSummary[];
 }
 
 export interface IterationDiffContextItem {
@@ -157,6 +165,7 @@ interface StoredIterationMeta {
   description?: string;
   parameterState?: Record<string, ParameterValue>;
   parameterCount?: number;
+  parameterMetadataMissing?: boolean;
   hasCachedMesh: boolean;
   meshFileName?: string;
   meshBytesDisk?: number;
@@ -770,6 +779,7 @@ function iterStoreSanitizeMetaEntry(raw: unknown): StoredIterationMeta | null {
       : rawParamState
         ? Object.keys(rawParamState).length
         : undefined;
+  const parameterMetadataMissing = obj.parameterMetadataMissing === true;
   const meshBytesDisk =
     typeof obj.meshBytesDisk === 'number' && Number.isFinite(obj.meshBytesDisk)
       ? Math.max(0, Math.floor(obj.meshBytesDisk))
@@ -798,6 +808,7 @@ function iterStoreSanitizeMetaEntry(raw: unknown): StoredIterationMeta | null {
     ...(description ? { description } : {}),
     ...(rawParamState ? { parameterState: rawParamState } : {}),
     ...(parameterCount !== undefined ? { parameterCount } : {}),
+    ...(parameterMetadataMissing ? { parameterMetadataMissing: true } : {}),
     hasCachedMesh,
     ...(hasCachedMesh && meshFileName ? { meshFileName } : {}),
     meshBytesDisk: hasCachedMesh ? meshBytesDisk : 0,
@@ -1002,6 +1013,9 @@ export class IterationStore {
     }
     if (meta.parameterCount !== undefined) {
       summary.parameterCount = meta.parameterCount;
+    }
+    if (meta.parameterMetadataMissing) {
+      summary.parameterMetadataMissing = true;
     }
     return summary;
   }
@@ -1307,6 +1321,125 @@ export class IterationStore {
     return this.buildSummaries(modelDir, manifest);
   }
 
+  /**
+   * Fast manifest-only check (0 bundle reads) returning how many legacy iterations lack
+   * stored parameterState metadata and have not yet been marked as unrecoverable.
+   */
+  countPendingLegacyParameterMigration(modelKey: string): number {
+    this.assertModelKey(modelKey);
+    const manifest = this.readManifest(modelKey);
+    if (!manifest) {
+      return 0;
+    }
+    let count = 0;
+    for (const meta of manifest.iterations) {
+      if (meta.parameterState === undefined && !meta.parameterMetadataMissing) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  /**
+   * Asynchronously migrates legacy pre-1.9.0 history entries in background chunks (yielding
+   * between entries via setImmediate so the MCP stdio event loop stays responsive), recovering
+   * full parameterState from each archived bundle or marking missing/corrupt entries cleanly.
+   */
+  async migrateLegacyParameterMetadata(modelKey: string): Promise<LegacyParameterMigrationResult> {
+    this.assertModelKey(modelKey);
+    const modelDir = this.getModelDir(modelKey);
+    const manifest = this.readManifest(modelKey);
+    if (!manifest) {
+      return { migratedCount: 0, missingCount: 0, totalCount: 0, iterations: [] };
+    }
+
+    const itemsDir = join(modelDir, 'items');
+    let migratedCount = 0;
+    let missingCount = 0;
+    let dirty = false;
+
+    for (const meta of manifest.iterations) {
+      if (meta.parameterState !== undefined || meta.parameterMetadataMissing) {
+        continue;
+      }
+
+      // Yield to event loop between gzipped bundle reads so ping/render/cancel never stall
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      let recovered = false;
+      if (meta.bundleFileName && ITERATION_SAFE_FILENAME_RE.test(meta.bundleFileName)) {
+        const bundlePath = join(itemsDir, meta.bundleFileName);
+        if (iterStoreIsRegularFile(this.realRoot, bundlePath)) {
+          try {
+            const rawJson = gunzipSync(readFileSync(bundlePath)).toString('utf8');
+            const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              const sourceCode = typeof parsed.sourceCode === 'string' ? parsed.sourceCode : '';
+              const rawOverrides = iterStoreSanitizeOverrides(parsed.overrides);
+              const rawParams = Array.isArray(parsed.parameters)
+                ? (parsed.parameters as CustomizerParameter[])
+                : undefined;
+              const rawParamState =
+                parsed.parameterState &&
+                typeof parsed.parameterState === 'object' &&
+                !Array.isArray(parsed.parameterState)
+                  ? iterStoreSanitizeOverrides(parsed.parameterState)
+                  : undefined;
+
+              const hasRecoverableContent = Boolean(
+                rawParamState ||
+                  rawParams !== undefined ||
+                  sourceCode.trim().length > 0 ||
+                  Object.keys(rawOverrides).length > 0
+              );
+
+              if (hasRecoverableContent) {
+                const resolvedParams =
+                  rawParams && rawParams.length > 0
+                    ? rawParams
+                    : sourceCode.trim().length > 0
+                      ? parseCustomizerParameters(sourceCode)
+                      : (rawParams ?? []);
+                const parameterState =
+                  rawParamState ??
+                  buildIterationParameterSnapshot(resolvedParams, rawOverrides).parameterState;
+                meta.parameterState = parameterState;
+                meta.parameterCount = Object.keys(parameterState).length;
+                delete meta.parameterMetadataMissing;
+                migratedCount++;
+                dirty = true;
+                recovered = true;
+              }
+            }
+          } catch {
+            // Corrupt/unreadable bundle -> mark metadata missing below
+          }
+        }
+      }
+
+      if (!recovered) {
+        meta.parameterMetadataMissing = true;
+        missingCount++;
+        dirty = true;
+      }
+    }
+
+    if (dirty) {
+      try {
+        this.writeManifest(modelDir, manifest);
+      } catch {
+        // Non-fatal if storage directory is read-only
+      }
+    }
+
+    return {
+      migratedCount,
+      missingCount,
+      totalCount: manifest.iterations.length,
+      iterations: this.buildSummaries(modelDir, manifest),
+    };
+  }
+
   getModelInfo(modelKey: string): StoredModelInfo | null {
     this.assertModelKey(modelKey);
     const manifest = this.readManifest(modelKey);
@@ -1503,15 +1636,31 @@ export class IterationStore {
       return null;
     }
 
-    const parameters = bundle.parameters ?? parseCustomizerParameters(bundle.sourceCode);
+    const hasRecoverableMetadata = Boolean(
+      bundle.parameterState ||
+        bundle.parameters !== undefined ||
+        bundle.sourceCode.trim().length > 0 ||
+        Object.keys(bundle.overrides).length > 0
+    );
+    const parameterMetadataMissing = !hasRecoverableMetadata || (meta.parameterMetadataMissing === true && !hasRecoverableMetadata);
+    const parameters =
+      bundle.parameters && bundle.parameters.length > 0
+        ? bundle.parameters
+        : bundle.sourceCode.trim().length > 0
+          ? parseCustomizerParameters(bundle.sourceCode)
+          : (bundle.parameters ?? []);
     const parameterState =
       bundle.parameterState ??
       buildIterationParameterSnapshot(parameters, bundle.overrides).parameterState;
     const baseSummary = this.toSummary(itemsDir, meta);
     const hydratedSummary: IterationSummary = {
       ...baseSummary,
-      parameterState: baseSummary.parameterState ?? parameterState,
-      parameterCount: baseSummary.parameterCount ?? Object.keys(parameterState).length,
+      ...(parameterMetadataMissing
+        ? { parameterMetadataMissing: true }
+        : {
+            parameterState: baseSummary.parameterState ?? parameterState,
+            parameterCount: baseSummary.parameterCount ?? Object.keys(parameterState).length,
+          }),
     };
 
     if (meta.status === 'error') {
@@ -1525,6 +1674,7 @@ export class IterationStore {
         format: meta.format,
         parameters,
         parameterState,
+        ...(parameterMetadataMissing ? { parameterMetadataMissing: true } : {}),
         logs: bundle.logs,
         dataText: undefined,
         needsRerender: false,
@@ -1550,6 +1700,7 @@ export class IterationStore {
             format: meta.format,
             parameters,
             parameterState,
+            ...(parameterMetadataMissing ? { parameterMetadataMissing: true } : {}),
             logs: bundle.logs,
             dataText,
             needsRerender: false,
@@ -1580,6 +1731,7 @@ export class IterationStore {
       format: meta.format,
       parameters,
       parameterState,
+      ...(parameterMetadataMissing ? { parameterMetadataMissing: true } : {}),
       logs: bundle.logs,
       dataText: undefined,
       needsRerender: true,

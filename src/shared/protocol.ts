@@ -126,6 +126,8 @@ export interface IterationSummary {
   parameterState?: Record<string, ParameterValue>;
   /** Count of user-configurable model variables stored for this version */
   parameterCount?: number;
+  /** True when historical parameter metadata was unavailable or unrecoverable for this version */
+  parameterMetadataMissing?: boolean;
   /** True when the rendered OFF/SVG artifact is cached on disk (false if evicted and needs re-render) */
   hasCachedMesh: boolean;
 }
@@ -156,6 +158,10 @@ export interface TimelineMetadata {
   activeIterationId?: string;
   /** Persisted unified cross-iteration pins for this model */
   persistedPins?: SpatialPin[];
+  /** True when legacy pre-1.9.0 iterations lack parameterState metadata and should be migrated in background */
+  needsParameterMigration?: boolean;
+  /** Number of legacy iterations awaiting background parameter metadata conversion */
+  legacyMigrationCount?: number;
   /** Offline-embedded iteration payloads for standalone CLI HTML (strictly <= 10 entries) */
   standaloneEntries?: StandaloneTimelineEntry[];
 }
@@ -175,7 +181,8 @@ export type RenderScadAction =
   | 'clear_iterations'
   | 'restore_iteration'
   | 'save_pins'
-  | 'get_iteration_diff_context';
+  | 'get_iteration_diff_context'
+  | 'migrate_history_metadata';
 
 export interface ThreeWayDiffPayload {
   ok: boolean;
@@ -204,12 +211,16 @@ export interface ThreeWayDiffPayload {
   fromOverrides?: Record<string, ParameterValue>;
   /** Complete resolved variable state for the Before (A) operand */
   fromParameterState?: Record<string, ParameterValue>;
+  /** True when the Before (A) operand has no stored historical parameter metadata */
+  fromParameterMetadataMissing?: boolean;
   /** Full Customizer parameters for the After (B) operand */
   parameters?: CustomizerParameter[];
   /** Active overrides for the After (B) operand */
   overrides?: Record<string, ParameterValue>;
   /** Complete resolved variable state for the After (B) operand */
   parameterState?: Record<string, ParameterValue>;
+  /** True when the After (B) operand has no stored historical parameter metadata */
+  parameterMetadataMissing?: boolean;
   bounds?: BoundingBox;
   triangleCount?: number;
   diffStats?: ThreeWayDiffStats;

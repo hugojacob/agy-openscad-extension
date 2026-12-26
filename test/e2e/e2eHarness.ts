@@ -69,6 +69,7 @@ export const EXPECTED_CONSOLIDATED_ACTIONS: readonly string[] = [
   'restore_iteration',
   'save_pins',
   'get_iteration_diff_context',
+  'migrate_history_metadata',
 ];
 
 export function hasLiveWasmAndBuild(): boolean {

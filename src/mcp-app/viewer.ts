@@ -160,9 +160,11 @@ interface RenderPayload {
   fromParameters?: CustomizerParameter[];
   fromOverrides?: Record<string, ParameterValue>;
   fromParameterState?: Record<string, ParameterValue>;
+  fromParameterMetadataMissing?: boolean;
   parameters?: CustomizerParameter[];
   overrides?: Record<string, ParameterValue>;
   parameterState?: Record<string, ParameterValue>;
+  parameterMetadataMissing?: boolean;
   bounds?: BoundingBox;
   triangleCount?: number;
   diffStats?: ThreeWayDiffStats | DiffStats;
@@ -324,6 +326,12 @@ const customizerReadonlyBadge = document.getElementById(
 const customizerReadonlyBanner = document.getElementById(
   'customizer-readonly-banner'
 ) as HTMLDivElement | null;
+const customizerMigrationBanner = document.getElementById(
+  'customizer-migration-banner'
+) as HTMLDivElement | null;
+const customizerMigrationText = document.getElementById(
+  'customizer-migration-text'
+) as HTMLSpanElement | null;
 const customizerBody = document.getElementById('customizer-body') as HTMLDivElement;
 const btnCustomizerReset = document.getElementById('btn-customizer-reset') as HTMLButtonElement;
 const btnCustomizerSave = document.getElementById('btn-customizer-save') as HTMLButtonElement;
@@ -336,6 +344,8 @@ const historyCompareReadout = document.getElementById('history-compare-readout')
 const historyReadoutFrom = document.getElementById('history-readout-from') as HTMLSpanElement | null;
 const historyReadoutTo = document.getElementById('history-readout-to') as HTMLSpanElement | null;
 const historySingleReadout = document.getElementById('history-single-readout') as HTMLDivElement | null;
+const historyMigrationBanner = document.getElementById('history-migration-banner') as HTMLDivElement | null;
+const historyMigrationText = document.getElementById('history-migration-text') as HTMLSpanElement | null;
 const historyDiffNotes = document.getElementById('history-diff-notes') as HTMLDivElement | null;
 const timelineRangeBadge = document.getElementById('timeline-range-badge') as HTMLSpanElement | null;
 const timelineFollowPill = document.getElementById('timeline-follow-pill') as HTMLButtonElement | null;
@@ -2678,26 +2688,87 @@ function buildBaselineParametersForDiff(
   return { params: synth, overrides: {} };
 }
 
+interface CustomizerRenderOptions {
+  missingMetadata?: boolean;
+  baselineMissingMetadata?: boolean;
+  versionLabel?: string;
+  baselineLabel?: string;
+}
+
+let lastCustomizerRenderArgs: {
+  parameters: CustomizerParameter[];
+  activeOverrides: Record<string, ParameterValue>;
+  diffCtx?: CustomizerRenderDiffContext;
+  options?: CustomizerRenderOptions;
+} | null = null;
+
+function createMissingMetadataNote(titleText: string, bodyText: string): HTMLDivElement {
+  const box = document.createElement('div');
+  box.className = 'param-missing-metadata-note';
+  box.dataset.missingMetadata = 'true';
+  const titleEl = document.createElement('div');
+  titleEl.className = 'param-missing-metadata-title';
+  titleEl.textContent = titleText;
+  box.appendChild(titleEl);
+  const bodyEl = document.createElement('p');
+  bodyEl.className = 'param-missing-metadata-body';
+  bodyEl.textContent = bodyText;
+  box.appendChild(bodyEl);
+  return box;
+}
+
 function renderCustomizerUI(
   parameters: CustomizerParameter[],
   activeOverrides: Record<string, ParameterValue> = customizerOverrides,
-  diffCtx?: CustomizerRenderDiffContext
+  diffCtx?: CustomizerRenderDiffContext,
+  options?: CustomizerRenderOptions
 ): void {
+  lastCustomizerRenderArgs = {
+    parameters,
+    activeOverrides: { ...activeOverrides },
+    diffCtx,
+    options,
+  };
   customizerBody.innerHTML = '';
   btnCustomizerSave.classList.toggle('hidden', !canWriteFile || !currentFileUri);
 
+  if (options?.missingMetadata) {
+    const label = options.versionLabel || getActiveIterationSummary()?.label || 'this version';
+    customizerBody.appendChild(
+      createMissingMetadataNote(
+        'No historical metadata',
+        `No historical parameter metadata is stored for ${label}. Older versions without stored parameter metadata cannot display variable states or parameter diffs.`
+      )
+    );
+    updateHistoricalCustomizerGuard();
+    updateExportStlButtonState();
+    return;
+  }
+
+  if (options?.baselineMissingMetadata) {
+    const fromLbl = options.baselineLabel || diffCtx?.fromLabel || 'the base version';
+    const toLbl = options.versionLabel || diffCtx?.toLabel || 'the target version';
+    customizerBody.appendChild(
+      createMissingMetadataNote(
+        'No historical metadata for base version',
+        `No historical parameter metadata is stored for ${fromLbl}. Showing ${toLbl}'s parameters without a variable diff.`
+      )
+    );
+  }
+
   const snapshot = buildIterationParameterSnapshot(parameters, activeOverrides);
-  const diffItems: ParameterDiffItem[] | null = diffCtx
-    ? (() => {
-        const baseline = buildBaselineParametersForDiff(diffCtx);
-        return diffIterationParameters(
-          baseline.params,
-          baseline.overrides,
-          parameters,
-          activeOverrides
-        );
-      })()
-    : null;
+  const diffItems: ParameterDiffItem[] | null =
+    diffCtx && !options?.baselineMissingMetadata
+      ? (() => {
+          const baseline = buildBaselineParametersForDiff(diffCtx);
+          return diffIterationParameters(
+            baseline.params,
+            baseline.overrides,
+            parameters,
+            activeOverrides
+          );
+        })()
+      : null;
   const diffByName = new Map<string, ParameterDiffItem>();
   if (diffItems) {
     for (const item of diffItems) {
@@ -3873,9 +3944,17 @@ async function loadIterationById(iterId: string, preserveCamera: boolean): Promi
     if (!entry) return;
     activeIterationId = entry.id;
     activeDiffRangeLabel = null;
+    const entryMissingMeta = Boolean(
+      entry.parameterMetadataMissing ||
+        (entry.parameters === undefined &&
+          (typeof entry.sourceCode !== 'string' || entry.sourceCode.trim().length === 0) &&
+          entry.parameterState === undefined)
+    );
     const entryParams =
       entry.parameters ??
-      (typeof entry.sourceCode === 'string' ? parseCustomizerParameters(entry.sourceCode) : []);
+      (typeof entry.sourceCode === 'string' && entry.sourceCode.trim().length > 0
+        ? parseCustomizerParameters(entry.sourceCode)
+        : []);
     const entryOverrides = entry.overrides ?? {};
     if (entry.status === 'error') {
       exitDiffMode(false);
@@ -3885,7 +3964,12 @@ async function loadIterationById(iterId: string, preserveCamera: boolean): Promi
       hudStats.textContent = `Error (${entry.label})`;
       updateHudChangeDescription();
       customizerSchemaKey = '';
-      renderCustomizerUI(entryParams, entryOverrides, buildPreviousIterationDiffContext(entry.id));
+      renderCustomizerUI(
+        entryParams,
+        entryOverrides,
+        entryMissingMeta ? undefined : buildPreviousIterationDiffContext(entry.id),
+        { missingMetadata: entryMissingMeta, versionLabel: entry.label }
+      );
       showEmptyState(`Failed Iteration (${entry.label})`, entry.errorSummary || 'OpenSCAD render failed.');
       rebuildPinMarkers();
       updateHistoricalCustomizerGuard();
@@ -3901,9 +3985,10 @@ async function loadIterationById(iterId: string, preserveCamera: boolean): Promi
           description: entry.description,
           sourceCode: entry.sourceCode,
           dataText: entry.dataText,
-          parameters: entryParams,
+          parameters: entryMissingMeta ? undefined : entryParams,
           overrides: entryOverrides,
           parameterState: entry.parameterState,
+          ...(entryMissingMeta ? { parameterMetadataMissing: true } : {}),
           logs: entry.logs ?? [],
           durationMs: 0,
           depsSha256: entry.depsSha256,
@@ -3946,6 +4031,10 @@ async function loadIterationById(iterId: string, preserveCamera: boolean): Promi
   } catch (err) {
     if (gen !== renderGeneration) return;
     setSpinner(false);
+    activeIterationId = iterId;
+    activeDiffRangeLabel = null;
+    customizerSchemaKey = '';
+    renderCustomizerUI([], {}, undefined, { missingMetadata: true, versionLabel: iter.label });
     showEmptyState('Iteration Load Error', err instanceof Error ? err.message : String(err));
   }
 }
@@ -4176,6 +4265,124 @@ async function handleClearInlineTimeline(): Promise<void> {
   }
 }
 
+const migratingHistoryModelKeys = new Set<string>();
+let activeMigrationModelKey: string | null = null;
+
+function setHistoryMigrationBanner(active: boolean, legacyCount?: number): void {
+  const msg =
+    legacyCount && legacyCount > 0
+      ? `Converting history metadata (${legacyCount} legacy version${legacyCount === 1 ? '' : 's'}) in background…`
+      : 'Converting history metadata in background…';
+  if (historyMigrationText) {
+    historyMigrationText.textContent = msg;
+  }
+  if (customizerMigrationText) {
+    customizerMigrationText.textContent = msg;
+  }
+  historyMigrationBanner?.classList.toggle('hidden', !active);
+  customizerMigrationBanner?.classList.toggle('hidden', !active);
+}
+
+function maybeStartBackgroundHistoryMigration(
+  modelKey: string | null | undefined,
+  needsMigration: boolean | undefined,
+  legacyCount: number | undefined
+): void {
+  if (isStandaloneMode || !modelKey || !needsMigration) {
+    if (!modelKey || activeMigrationModelKey !== modelKey) {
+      if (!activeMigrationModelKey) {
+        setHistoryMigrationBanner(false);
+      }
+    }
+    return;
+  }
+  if (migratingHistoryModelKeys.has(modelKey)) {
+    if (currentModelKey === modelKey) {
+      setHistoryMigrationBanner(true, legacyCount);
+    }
+    return;
+  }
+
+  migratingHistoryModelKeys.add(modelKey);
+  activeMigrationModelKey = modelKey;
+  setHistoryMigrationBanner(true, legacyCount);
+
+  void (async () => {
+    try {
+      const res = await rpcRequest('tools/call', {
+        name: 'render_scad',
+        arguments: {
+          action: 'migrate_history_metadata',
+          modelKey,
+          projectId: currentProjectId ?? undefined,
+          displayName: currentDisplayName,
+        },
+      });
+      const sc = res.structuredContent as
+        | {
+            ok?: boolean;
+            modelKey?: string;
+            hasGitHead?: boolean;
+            isInline?: boolean;
+            migratedCount?: number;
+            missingCount?: number;
+            iterations?: IterationSummary[];
+            persistedPins?: SpatialPin[];
+          }
+        | undefined;
+      if (currentModelKey === modelKey && sc?.ok && Array.isArray(sc.iterations)) {
+        timelineIterations = sc.iterations;
+        timelineHasGitHead = Boolean(sc.hasGitHead);
+        if (typeof sc.isInline === 'boolean') timelineIsInline = sc.isInline;
+        renderTimelineBar(false);
+        const migrated = sc.migratedCount ?? 0;
+        const missing = sc.missingCount ?? 0;
+        if (migrated > 0 && missing > 0) {
+          showActionToast(
+            `History metadata converted (${migrated} updated, ${missing} without metadata)`
+          );
+        } else if (migrated > 0) {
+          showActionToast(
+            `History metadata converted (${migrated} version${migrated === 1 ? '' : 's'})`
+          );
+        } else if (missing > 0) {
+          showActionToast(
+            `History check complete (${missing} version${missing === 1 ? '' : 's'} without metadata)`
+          );
+        }
+        // Refresh Params panel live if inspecting a historical version so newly converted diff badges appear
+        if (isViewingHistoricalIteration() && lastCustomizerRenderArgs) {
+          const activeSummary = getActiveIterationSummary();
+          const refreshedDiffCtx = activeDiffRangeLabel
+            ? lastCustomizerRenderArgs.diffCtx
+            : buildPreviousIterationDiffContext(activeIterationId);
+          customizerSchemaKey = '';
+          renderCustomizerUI(
+            lastCustomizerRenderArgs.parameters,
+            lastCustomizerRenderArgs.activeOverrides,
+            refreshedDiffCtx,
+            {
+              ...lastCustomizerRenderArgs.options,
+              missingMetadata: Boolean(
+                lastCustomizerRenderArgs.options?.missingMetadata ||
+                  activeSummary?.parameterMetadataMissing
+              ),
+            }
+          );
+        }
+      }
+    } catch {
+      // Non-fatal: keep existing timeline intact
+    } finally {
+      migratingHistoryModelKeys.delete(modelKey);
+      if (activeMigrationModelKey === modelKey) {
+        activeMigrationModelKey = null;
+        setHistoryMigrationBanner(false);
+      }
+    }
+  })();
+}
+
 async function refreshTimelineListFromServer(): Promise<void> {
   if (isStandaloneMode || !currentModelKey) return;
   try {
@@ -4193,6 +4400,8 @@ async function refreshTimelineListFromServer(): Promise<void> {
           modelKey?: string;
           hasGitHead?: boolean;
           isInline?: boolean;
+          needsParameterMigration?: boolean;
+          legacyMigrationCount?: number;
           iterations?: IterationSummary[];
           persistedPins?: SpatialPin[];
         }
@@ -4205,6 +4414,11 @@ async function refreshTimelineListFromServer(): Promise<void> {
         hydratePersistedPins(sc.persistedPins);
       }
       renderTimelineBar(false);
+      maybeStartBackgroundHistoryMigration(
+        sc.modelKey ?? currentModelKey,
+        sc.needsParameterMigration,
+        sc.legacyMigrationCount
+      );
     }
   } catch {
     // Non-fatal
@@ -4233,6 +4447,8 @@ async function hydrateHistoryForOpenedFile(
           modelKey?: string;
           hasGitHead?: boolean;
           isInline?: boolean;
+          needsParameterMigration?: boolean;
+          legacyMigrationCount?: number;
           iterations?: IterationSummary[];
           persistedPins?: SpatialPin[];
         }
@@ -4260,6 +4476,11 @@ async function hydrateHistoryForOpenedFile(
       if (!historyDrawerUserToggled && !historyDrawerOpen) {
         setHistoryDrawerOpen(true, false);
       }
+      maybeStartBackgroundHistoryMigration(
+        currentModelKey,
+        sc.needsParameterMigration,
+        sc.legacyMigrationCount
+      );
     } else {
       historyLoadedViaFileOpen = false;
       renderTimelineBar(false);
@@ -4323,6 +4544,19 @@ function syncTimelineFromPayload(
   timelineIsInline = Boolean(tl.isInline);
   if (isExternalToolResult) {
     historyLoadedViaFileOpen = false;
+  }
+
+  if (tl.needsParameterMigration) {
+    if (!historyDrawerUserToggled && !historyDrawerOpen) {
+      setHistoryDrawerOpen(true, false);
+    }
+    maybeStartBackgroundHistoryMigration(
+      currentModelKey,
+      tl.needsParameterMigration,
+      tl.legacyMigrationCount
+    );
+  } else if (activeMigrationModelKey !== currentModelKey) {
+    setHistoryMigrationBanner(false);
   }
 
   const latestIter = getLatestTimelineIteration();
@@ -4524,9 +4758,23 @@ function applyRenderResult(
     viewingHistorical || payload.isDiff ? { ...(payload.overrides ?? {}) } : customizerOverrides;
   const resolvedParams: CustomizerParameter[] | undefined =
     payload.parameters ??
-    (typeof payload.sourceCode === 'string' ? parseCustomizerParameters(payload.sourceCode) : undefined);
+    (typeof payload.sourceCode === 'string' && payload.sourceCode.trim().length > 0
+      ? parseCustomizerParameters(payload.sourceCode)
+      : payload.parameterState !== undefined
+        ? []
+        : undefined);
+  const activeSummaryForParams = getActiveIterationSummary();
+  const isMissingMetadata = Boolean(
+    payload.parameterMetadataMissing ||
+      (viewingHistorical &&
+        !payload.isDiff &&
+        (activeSummaryForParams?.parameterMetadataMissing ||
+          (resolvedParams === undefined && !payload.parameterState)))
+  );
 
   let customizerDiffCtx: CustomizerRenderDiffContext | undefined;
+  let baselineMissingMetadata = false;
+  let baselineLabelForNote: string | undefined;
   if (payload.isDiff) {
     const fromIterSummary = payload.fromIterationId
       ? timelineIterations.find((it) => it.id === payload.fromIterationId)
@@ -4534,29 +4782,42 @@ function applyRenderResult(
     const fromEntry = payload.fromIterationId
       ? standaloneTimelineMap.get(payload.fromIterationId)
       : undefined;
+    baselineLabelForNote = payload.fromLabel || payload.headRef || fromIterSummary?.label || 'Before';
+    baselineMissingMetadata = Boolean(
+      payload.fromParameterMetadataMissing ||
+        fromIterSummary?.parameterMetadataMissing ||
+        fromEntry?.parameterMetadataMissing
+    );
     const hasBaseline = Boolean(
-      (payload.fromParameters && payload.fromParameters.length > 0) ||
-        payload.fromParameterState ||
-        fromEntry?.parameters?.length ||
-        fromEntry?.parameterState ||
-        fromIterSummary?.parameterState
+      !baselineMissingMetadata &&
+        ((payload.fromParameters && payload.fromParameters.length > 0) ||
+          payload.fromParameterState ||
+          fromEntry?.parameters?.length ||
+          fromEntry?.parameterState ||
+          fromIterSummary?.parameterState)
     );
     if (hasBaseline) {
       customizerDiffCtx = {
-        fromLabel: payload.fromLabel || payload.headRef || fromIterSummary?.label || 'Before',
-        toLabel: payload.toLabel || getActiveIterationSummary()?.label || 'After',
+        fromLabel: baselineLabelForNote,
+        toLabel: payload.toLabel || activeSummaryForParams?.label || 'After',
         fromParameters: payload.fromParameters ?? fromEntry?.parameters,
         fromOverrides: payload.fromOverrides ?? fromEntry?.overrides,
         fromParameterState:
           payload.fromParameterState ?? fromEntry?.parameterState ?? fromIterSummary?.parameterState,
       };
     }
-  } else if (viewingHistorical) {
+  } else if (viewingHistorical && !isMissingMetadata) {
     customizerDiffCtx = buildPreviousIterationDiffContext(activeIterationId);
   }
 
-  if (resolvedParams !== undefined || customizerDiffCtx) {
+  if (resolvedParams !== undefined || customizerDiffCtx || isMissingMetadata || baselineMissingMetadata) {
     const paramsForUi = resolvedParams ?? [];
+    const customizerUiOptions: CustomizerRenderOptions = {
+      ...(isMissingMetadata ? { missingMetadata: true } : {}),
+      ...(baselineMissingMetadata ? { baselineMissingMetadata: true } : {}),
+      versionLabel: payload.toLabel || activeSummaryForParams?.label || undefined,
+      baselineLabel: baselineLabelForNote,
+    };
     const key = JSON.stringify({
       name: currentDisplayName,
       proj: currentProjectId,
@@ -4566,10 +4827,11 @@ function applyRenderResult(
       params: paramsForUi,
       overrides: displayedOverrides,
       diffCtx: customizerDiffCtx ?? null,
+      opts: customizerUiOptions,
     });
     if (key !== customizerSchemaKey) {
       customizerSchemaKey = key;
-      renderCustomizerUI(paramsForUi, displayedOverrides, customizerDiffCtx);
+      renderCustomizerUI(paramsForUi, displayedOverrides, customizerDiffCtx, customizerUiOptions);
     }
   }
 

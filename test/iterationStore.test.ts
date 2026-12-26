@@ -17,6 +17,7 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import test from 'node:test';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import {
   IterationStore,
   MAX_ITERATIONS_PER_MODEL,
@@ -1412,4 +1413,96 @@ test('IterationStore persists complete per-iteration parameterState (added/remov
     rmSync(rootDir, { recursive: true, force: true });
   }
 });
+
+test('IterationStore.migrateLegacyParameterMetadata migrates pre-1.9.0 entries asynchronously and marks unrecoverable entries as parameterMetadataMissing', async () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'openscad-iter-migrate-'));
+  try {
+    const store1 = new IterationStore({ rootDir });
+    const v1 = store1.recordIteration({
+      displayName: 'legacy_ws.scad',
+      trigger: 'llm',
+      status: 'ok',
+      mode: '3d',
+      format: 'off',
+      backend: 'manifold',
+      depsSha256: '1'.repeat(64),
+      entryFile: 'legacy_ws.scad',
+      sourceCode: 'view = "base"; // [base, lid]\nwidth = 48;\ncube([width, 20, 10]);\n',
+      files: [{ path: 'legacy_ws.scad', content: 'view = "base";\nwidth = 48;\ncube([width, 20, 10]);\n', encoding: 'utf8' }],
+      overrides: { view: 'lid' },
+      dataText: SAMPLE_OFF,
+      timestamp: 1000,
+    });
+    const v2 = store1.recordIteration({
+      displayName: 'legacy_ws.scad',
+      trigger: 'llm',
+      status: 'ok',
+      mode: '3d',
+      format: 'off',
+      backend: 'manifold',
+      depsSha256: '2'.repeat(64),
+      entryFile: 'legacy_ws.scad',
+      sourceCode: 'width = 60;\ncube([width, 20, 10]);\n',
+      files: [{ path: 'legacy_ws.scad', content: 'width = 60;\ncube([width, 20, 10]);\n', encoding: 'utf8' }],
+      dataText: SAMPLE_OFF,
+      timestamp: 2000,
+    });
+
+    // Simulate pre-1.9.0 workspace: strip parameterState/parameterCount from manifest,
+    // strip parameters/parameterState from v1 bundle (retaining sourceCode+overrides),
+    // and strip sourceCode/parameters/parameterState/overrides from v2 bundle (no metadata at all).
+    const manifestPath = join(rootDir, v1.modelKey, 'manifest.json');
+    const rawManifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+      iterations: Array<Record<string, unknown>>;
+    };
+    for (const it of rawManifest.iterations) {
+      delete it.parameterState;
+      delete it.parameterCount;
+      delete it.parameterMetadataMissing;
+    }
+    writeFileSync(manifestPath, JSON.stringify(rawManifest), 'utf8');
+
+    const v1BundlePath = join(rootDir, v1.modelKey, 'items', `${v1.iteration.id}.bundle.json.gz`);
+    const v1Bundle = JSON.parse(gunzipSync(readFileSync(v1BundlePath)).toString('utf8')) as Record<string, unknown>;
+    delete v1Bundle.parameters;
+    delete v1Bundle.parameterState;
+    writeFileSync(v1BundlePath, gzipSync(Buffer.from(JSON.stringify(v1Bundle), 'utf8')));
+
+    const v2BundlePath = join(rootDir, v1.modelKey, 'items', `${v2.iteration.id}.bundle.json.gz`);
+    const v2Bundle = JSON.parse(gunzipSync(readFileSync(v2BundlePath)).toString('utf8')) as Record<string, unknown>;
+    v2Bundle.sourceCode = '';
+    delete v2Bundle.parameters;
+    delete v2Bundle.parameterState;
+    v2Bundle.overrides = {};
+    writeFileSync(v2BundlePath, gzipSync(Buffer.from(JSON.stringify(v2Bundle), 'utf8')));
+
+    const store2 = new IterationStore({ rootDir });
+    assert.equal(store2.countPendingLegacyParameterMigration(v1.modelKey), 2);
+
+    const mig = await store2.migrateLegacyParameterMetadata(v1.modelKey);
+    assert.equal(mig.migratedCount, 1);
+    assert.equal(mig.missingCount, 1);
+    assert.equal(mig.totalCount, 2);
+    assert.deepEqual(mig.iterations[0].parameterState, { view: 'lid', width: 48 });
+    assert.equal(mig.iterations[0].parameterCount, 2);
+    assert.equal(mig.iterations[0].parameterMetadataMissing, undefined);
+    assert.equal(mig.iterations[1].parameterMetadataMissing, true);
+    assert.equal(mig.iterations[1].parameterState, undefined);
+
+    // Persisted cleanly to manifest: subsequent reloads report 0 pending migrations
+    const store3 = new IterationStore({ rootDir });
+    assert.equal(store3.countPendingLegacyParameterMigration(v1.modelKey), 0);
+    const listed = store3.listIterations(v1.modelKey);
+    assert.deepEqual(listed[0].parameterState, { view: 'lid', width: 48 });
+    assert.equal(listed[1].parameterMetadataMissing, true);
+
+    const loadedMissing = store3.getIteration(v1.modelKey, v2.iteration.id);
+    assert.ok(loadedMissing);
+    assert.equal(loadedMissing.parameterMetadataMissing, true);
+    assert.equal(loadedMissing.summary.parameterMetadataMissing, true);
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
 

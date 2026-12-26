@@ -565,6 +565,10 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
           </div>
         </div>
         <div id="customizer-readonly-banner" class="customizer-readonly-banner hidden">Viewing historical iteration — Customizer is read-only. Switch to latest iteration to edit parameters.</div>
+        <div id="customizer-migration-banner" class="history-migration-banner hidden" role="status" aria-live="polite">
+          <span class="history-migration-spinner" aria-hidden="true"></span>
+          <span id="customizer-migration-text" class="history-migration-text">Converting history metadata in background&hellip;</span>
+        </div>
         <div id="customizer-body" class="drawer-body"></div>
       </aside>
 
@@ -596,6 +600,10 @@ exec "$NODE_BIN" "$SCRIPT_DIR/mcp-server.mjs" "$@"
             <button id="timeline-follow-pill" type="button" class="btn-mini timeline-follow-pill hidden" title="Jump to newest iteration">New &rarr;</button>
             <button id="btn-timeline-compare-toggle" type="button" class="btn-mini history-compare-btn" title="Toggle between Compare A → B and Single View">Compare A &rarr; B</button>
           </div>
+        </div>
+        <div id="history-migration-banner" class="history-migration-banner hidden" role="status" aria-live="polite">
+          <span class="history-migration-spinner" aria-hidden="true"></span>
+          <span id="history-migration-text" class="history-migration-text">Converting history metadata in background&hellip;</span>
         </div>
         <div id="history-diff-notes" class="history-diff-notes hidden" aria-live="polite"></div>
         <div id="timeline-track-scroll" class="drawer-body history-scroll">
