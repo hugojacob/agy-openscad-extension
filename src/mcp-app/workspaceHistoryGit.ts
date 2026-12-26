@@ -3,7 +3,7 @@
 // Licensed under the MIT License. See LICENSE for details.
 
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { access, lstat, mkdir, readdir, readFile, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -168,7 +168,12 @@ async function ensureGitInfoExcludeAsync(
     const prefix = existing.length === 0 ? '' : existing.endsWith('\n') ? '' : '\n';
     const nextContent =
       `${existing}${prefix}# OpenSCAD 3D Preview Antigravity plugin history\n${pattern}\n`;
-    await writeFileAtomicSafeAsync(excludePath, nextContent, { rootDir: gitCommonDir });
+    const realGitCommonDir = await realpath(gitCommonDir);
+    await writeFileAtomicSafeAsync(excludePath, nextContent, {
+      matchedRealRoot: realGitCommonDir,
+      label: '.git/info/exclude',
+      tempPrefix: 'openscad-exclude',
+    });
   } catch (err) {
     logger.warn('Could not update .git/info/exclude for .openscad_history', {
       component: 'workspaceHistoryGit',
@@ -208,7 +213,9 @@ async function ensureHistoryReadmeAsync(
 
     if (!alreadyExists) {
       await writeFileAtomicSafeAsync(readmePath, WORKSPACE_HISTORY_README_CONTENT, {
-        rootDir: realHistoryDir,
+        matchedRealRoot: realHistoryDir,
+        label: '.openscad_history/README.md',
+        tempPrefix: 'openscad-readme',
       });
     }
     return realHistoryDir;
@@ -568,10 +575,16 @@ export class WorkspaceHistoryIndex {
     }
     try {
       const dir = dirname(this.indexPath);
+      mkdirSync(dir, { recursive: true });
+      const realDir = realpathSync(dir);
       writeFileAtomicSafe(
         this.indexPath,
         JSON.stringify({ schemaVersion: 1, entries: obj }, null, 2) + '\n',
-        { rootDir: dir }
+        {
+          matchedRealRoot: realDir,
+          label: 'workspace-index.json',
+          tempPrefix: 'openscad-ws-index',
+        }
       );
     } catch (err) {
       defaultServerLogger.debug('Could not persist workspace-index.json', {

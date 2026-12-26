@@ -136,7 +136,7 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
     projectId?: string
   ): string | undefined => {
     const defaultStore = resolveStore();
-    const direct = authorizedProjects.resolveForModel(modelKey, projectId, defaultStore);
+    const direct = authorizedProjects.resolveForModel(modelKey ?? '', projectId, defaultStore);
     if (direct) return direct;
     if (modelKey) {
       const indexed = getWorkspaceIndex().lookup(modelKey);
