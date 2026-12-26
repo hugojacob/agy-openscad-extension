@@ -232,7 +232,7 @@ agy plugin install ./antigravity-plugin
 - **Quality Bar (`9.50 / 10.00`)**:
   - The target quality bar for the MCP implementation is **9.50 / 10.00** across the 8 weighted dimensions defined in `mcp-audit`.
   - **No Score Regressions**: No PR may lower the overall score or any individual dimension score below the recorded baseline (`9.66 / 10.00` as of the MCP 9.5+ hardening PR; up from `8.11 / 10.00` in PR #85).
-  - **PR Reporting & Gap Closure**: Include an `## MCP Audit` section in every MCP-touching PR description containing the 8-dimension scorecard, overall score, delta vs. the prior baseline, and remaining action items while the score is below **9.50 / 10.00**. Once the codebase reaches **≥ 9.50 / 10.00**, any PR that drops below **9.50** must be remediated before merge.
+  - **Full PR Report Upload & Gap Closure**: Every MCP-touching PR **MUST** include the **full MCP evaluation report** uploaded directly to the PR (in the PR description's `## MCP Audit` section, or as a dedicated PR comment if the full report would exceed GitHub's body size limit) — including the complete 8-dimension scorecard, `Before → After → Δ` progression, full finding-by-finding positive (`+0.xx`) and negative (`-0.xx`) assessments with GitHub-compatible file/line links (never local `file://` URIs), and any remaining action items/roadmap. Once the codebase reaches **≥ 9.50 / 10.00**, any PR that drops below **9.50** must be remediated before merge.
 
 ### Versioning & Tag Convention (IMPORTANT)
 - **Current baseline version**: `1.9.0`.
