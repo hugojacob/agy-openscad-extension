@@ -221,7 +221,7 @@ agy plugin install ./antigravity-plugin
 - **Asset Hosting (`docs-assets` orphan branch)**: Store PR screenshots and issue mockup PNGs on the dedicated orphan branch `docs-assets` (under `prs/pr-<N>/` and `issues/issue-<N>/`) via a temporary `git worktree` and reference them using immutable commit-SHA `https://raw.githubusercontent.com/hugojacob/agy-openscad-extension/<SHA>/...` URLs so binary assets never bloat `master` or pollute PR code diffs.
 
 ### MCP Audit Gate (Target Bar: 9.50 / 10.00)
-- **Mandatory Trigger**: Every time a change creates, modifies, or deletes any MCP App file (`src/mcp-app/**`, `antigravity-plugin/mcp_config.json`, `antigravity-plugin/plugin.json`, or MCP bundling/transport logic in `scripts/build-plugin.mjs`), the agent **MUST** invoke the `mcp-audit` skill (`lookup_skill("mcp-audit")`) before opening or finalizing the PR.
+- **Mandatory Trigger**: Every time a change creates, modifies, or deletes any MCP App file (`src/mcp-app/**`, `antigravity-plugin/mcp_config.json`, `antigravity-plugin/plugin.json`, or MCP bundling/transport logic in `scripts/build-plugin.mjs`), the agent **MUST** invoke the `mcp-audit` skill (`lookup_skill("mcp-audit")` / `.agent/skills/mcp-audit/SKILL.md`) before opening or finalizing the PR.
 - **Quality Bar (`9.50 / 10.00`)**:
   - The target quality bar for the MCP implementation is **9.50 / 10.00** across the 8 weighted dimensions defined in `mcp-audit`.
   - **No Score Regressions**: No PR may lower the overall score or any individual dimension score below the recorded baseline (`8.11 / 10.00` as of PR #85).
