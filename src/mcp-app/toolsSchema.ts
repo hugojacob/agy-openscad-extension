@@ -5,7 +5,7 @@
 import type { ToolInputSchema, ToolOutputSchema } from './protocolValidation.ts';
 
 export const VIEWER_RESOURCE_URI = 'ui://openscad/viewer.html';
-export const SERVER_INFO = { name: 'openscad-preview', version: '1.9.0' };
+export const SERVER_INFO = { name: 'openscad-preview', version: '1.10.0' };
 
 export interface ToolAnnotations {
   readOnlyHint: boolean;

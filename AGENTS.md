@@ -231,11 +231,11 @@ agy plugin install ./antigravity-plugin
 - **Mandatory Trigger**: Every time a change creates, modifies, or deletes any MCP App file (`src/mcp-app/**`, `antigravity-plugin/mcp_config.json`, `antigravity-plugin/plugin.json`, or MCP bundling/transport logic in `scripts/build-plugin.mjs`), the agent **MUST** invoke the `mcp-audit` skill (`lookup_skill("mcp-audit")` / `.agent/skills/mcp-audit/SKILL.md`) before opening or finalizing the PR.
 - **Quality Bar (`9.50 / 10.00`)**:
   - The target quality bar for the MCP implementation is **9.50 / 10.00** across the 8 weighted dimensions defined in `mcp-audit`.
-  - **No Score Regressions**: No PR may lower the overall score or any individual dimension score below the recorded baseline (`9.66 / 10.00` as of the MCP 9.5+ hardening PR; up from `8.11 / 10.00` in PR #85).
+  - **No Score Regressions**: No PR may lower the overall score or any individual dimension score below the recorded baseline (`9.66 / 10.00` as of PR #94; up from `8.11 / 10.00` in PR #85).
   - **Full PR Report Upload & Gap Closure**: Every MCP-touching PR **MUST** include the **full MCP evaluation report** uploaded directly to the PR (in the PR description's `## MCP Audit` section, or as a dedicated PR comment if the full report would exceed GitHub's body size limit) — including the complete 8-dimension scorecard, `Before → After → Δ` progression, full finding-by-finding positive (`+0.xx`) and negative (`-0.xx`) assessments with GitHub-compatible file/line links (never local `file://` URIs), and any remaining action items/roadmap. Once the codebase reaches **≥ 9.50 / 10.00**, any PR that drops below **9.50** must be remediated before merge.
 
 ### Versioning & Tag Convention (IMPORTANT)
-- **Current baseline version**: `1.9.0`.
+- **Current baseline version**: `1.10.0`.
 - **Plain SemVer tags ONLY — NO `v` prefix**: Use `1.0.0`, `1.0.1`, `1.1.0`, `2.0.0`, etc. (Do **not** tag `v1.0.0`.)
 - Keep the version synchronized in **all 4 places** before releasing:
   1. `package.json` (`"version"`)
