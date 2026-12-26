@@ -108,7 +108,11 @@ test('antigravity-plugin manifest, mcp_config, logo, rules, and skill conform to
     serverCfg.args.some((a: string) => a.includes('${PLUGIN_ROOT}/scripts/mcp-server.mjs'))
   );
   assert.equal(serverCfg.timeoutSeconds, 60);
-  assert.equal(serverCfg.env?.PLUGIN_DATA, '${PLUGIN_DATA}');
+  assert.equal(
+    serverCfg.env?.PLUGIN_DATA,
+    undefined,
+    'mcp_config.json must not declare PLUGIN_DATA in env (Antigravity sets it automatically and --strict warns)'
+  );
   assert.equal(serverCfg.tools?.preview_openscad?.eager, true);
   assert.equal(serverCfg.tools?.diff_openscad?.eager, true);
   assert.equal(serverCfg.variables, undefined, 'mcp_config.json must not declare required variables');
