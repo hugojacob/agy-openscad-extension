@@ -3,14 +3,11 @@
 // Licensed under the MIT License. See LICENSE for details.
 
 import { normalizeIterationDescription } from '../shared/iterationHistory.ts';
-import {
-  SERVER_ITER_DEFERRED_ID_RE,
-  cacheDeferredAsset,
-  serverGetDeferredAsset,
-} from './deferredAssets.ts';
+import { SERVER_ITER_DEFERRED_ID_RE } from './deferredAssets.ts';
 import { evaluateScadDiff } from './diffService.ts';
 import { evaluateScadExport } from './exportService.ts';
 import { VALID_MODEL_KEY_RE, isValidIterationId } from './iterationStore.ts';
+import { isValidMcpLogLevel } from './logger.ts';
 import { sanitizeOverrides } from './pathSecurity.ts';
 import { evaluateScad } from './previewService.ts';
 import {
@@ -18,7 +15,12 @@ import {
   validateToolArguments,
 } from './protocolValidation.ts';
 import { dispatchRenderScadAction } from './renderActions.ts';
-import { getViewerHtml } from './standaloneHtml.ts';
+import {
+  createServerContext,
+  getDefaultServerContext,
+  type ProgressReporter,
+  type ServerContext,
+} from './serverContext.ts';
 import {
   MCP_TOOLS,
   SERVER_INFO,
@@ -27,28 +29,36 @@ import {
 } from './toolsSchema.ts';
 import {
   JSONRPC_INVALID_PARAMS,
+  JSONRPC_INVALID_REQUEST,
   JSONRPC_METHOD_NOT_FOUND,
+  JSONRPC_SERVER_NOT_INITIALIZED,
   type JsonRpcRequest,
   type JsonRpcTransport,
 } from './transport.ts';
 import {
   NODE_RUNTIME_INFO,
-  getWasmPoolIfInitialized,
   serverResolvePersistedIterationMesh,
 } from './wasmRuntime.ts';
 
+export type McpLifecycleState = 'uninitialized' | 'initialized';
+
 export interface McpServerHandlerOptions {
   transport: JsonRpcTransport;
+  serverContext?: ServerContext;
   getViewerHtmlFn?: () => string;
+  enforceLifecycle?: boolean;
 }
 
 export interface McpServerHandler {
   handleRequest(req: JsonRpcRequest): Promise<void>;
   getClientSupportsUi(): boolean;
+  getLifecycleState(): McpLifecycleState;
+  getNegotiatedProtocolVersion(): string | null;
 }
 
 async function handleDeferredMeshLookup(
   transport: JsonRpcTransport,
+  sctx: ServerContext,
   id: string | number,
   args: Record<string, unknown>
 ): Promise<boolean> {
@@ -57,7 +67,7 @@ async function handleDeferredMeshLookup(
   }
 
   const deferredId = args.deferredMeshId;
-  const cached = serverGetDeferredAsset(deferredId);
+  const cached = sctx.deferredAssets.get(deferredId);
   if (cached) {
     transport.send({
       jsonrpc: '2.0',
@@ -86,7 +96,7 @@ async function handleDeferredMeshLookup(
         rpcRequestId: id,
       });
       if (resolved) {
-        cacheDeferredAsset(
+        sctx.deferredAssets.put(
           {
             mode: resolved.mode,
             format: resolved.format,
@@ -128,14 +138,50 @@ async function handleDeferredMeshLookup(
   return true;
 }
 
+function extractProgressToken(params: Record<string, unknown> | undefined): string | number | undefined {
+  const meta = params?._meta;
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) {
+    return undefined;
+  }
+  const token = (meta as Record<string, unknown>).progressToken;
+  if (typeof token === 'string' && token.length > 0) {
+    return token;
+  }
+  if (typeof token === 'number' && Number.isFinite(token)) {
+    return token;
+  }
+  return undefined;
+}
+
 /**
  * Creates a pure, directly testable MCP JSON-RPC 2.0 request router decoupled from
- * process.stdin/process.stdout and CLI signal handlers.
+ * process.stdin/process.stdout and CLI signal handlers, with lifecycle enforcement,
+ * structured logging (`logging/setLevel`), progress notifications, and full ServerContext DI.
  */
 export function createMcpServerHandler(options: McpServerHandlerOptions): McpServerHandler {
   const { transport } = options;
-  const resolveViewerHtml = options.getViewerHtmlFn ?? getViewerHtml;
+  const baseCtx = options.serverContext ?? getDefaultServerContext();
+  const sctx: ServerContext = options.getViewerHtmlFn
+    ? createServerContext({
+        getIterationStore: baseCtx.getIterationStore,
+        authorizedProjects: baseCtx.authorizedProjects,
+        deferredAssets: baseCtx.deferredAssets,
+        logger: baseCtx.logger,
+        getViewerHtml: options.getViewerHtmlFn,
+        getWasmPool: baseCtx.getWasmPool,
+        getWasmPoolIfInitialized: baseCtx.getWasmPoolIfInitialized,
+      })
+    : baseCtx;
+
+  const enforceLifecycle = options.enforceLifecycle ?? true;
+
+  sctx.logger.setNotificationSink(({ level, logger, data }) => {
+    transport.sendNotification('notifications/message', { level, logger, data });
+  });
+
   let clientSupportsUi = false;
+  let lifecycleState: McpLifecycleState = 'uninitialized';
+  let negotiatedProtocolVersion: string | null = null;
 
   async function handleToolsCall(
     id: string | number,
@@ -170,12 +216,32 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
       return;
     }
 
-    const validated = validateToolArguments(toolDef.inputSchema, rawArgs);
+    const validated = validateToolArguments(toolDef.inputSchema, rawArgs, toolDef.name);
     if (!validated.ok) {
       transport.sendToolError(id, validated.error);
       return;
     }
     const args = validated.args;
+
+    const progressToken = extractProgressToken(params);
+    const onProgress: ProgressReporter | undefined =
+      progressToken !== undefined
+        ? (progress, total, message) => {
+            transport.sendNotification('notifications/progress', {
+              progressToken,
+              progress,
+              total,
+              ...(message ? { message } : {}),
+            });
+          }
+        : undefined;
+
+    sctx.logger.debug(`Executing tool ${toolDef.name}`, {
+      component: 'requestRouter',
+      rpcId: id,
+      tool: toolDef.name,
+      action: typeof args.action === 'string' ? args.action : undefined,
+    });
 
     if (toolDef.name === 'view_scad_file') {
       const file = args.file as { name?: string; resourceUri?: string } | undefined;
@@ -193,12 +259,15 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
     }
 
     if (toolDef.name === 'render_scad') {
-      const handledAction = await dispatchRenderScadAction({ transport, id }, args);
+      const handledAction = await dispatchRenderScadAction(
+        { transport, id, serverContext: sctx, onProgress },
+        args
+      );
       if (handledAction) {
         return;
       }
 
-      const handledDeferred = await handleDeferredMeshLookup(transport, id, args);
+      const handledDeferred = await handleDeferredMeshLookup(transport, sctx, id, args);
       if (handledDeferred) {
         return;
       }
@@ -252,6 +321,8 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
         supersedeKey: typeof args.supersedeKey === 'string' ? args.supersedeKey : undefined,
         timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
         rpcRequestId: id,
+        serverContext: sctx,
+        onProgress,
       });
       transport.send({ jsonrpc: '2.0', id, result: evalResult });
       return;
@@ -276,6 +347,8 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
         supersedeKey: typeof args.supersedeKey === 'string' ? args.supersedeKey : undefined,
         timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
         rpcRequestId: id,
+        serverContext: sctx,
+        onProgress,
       });
       transport.send({ jsonrpc: '2.0', id, result: diffResult });
       return;
@@ -295,6 +368,8 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
         exportOptions: args.exportOptions,
         timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
         rpcRequestId: id,
+        serverContext: sctx,
+        onProgress,
       });
       transport.send({ jsonrpc: '2.0', id, result: exportResult });
       return;
@@ -307,8 +382,13 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
     if (method === 'notifications/cancelled') {
       const targetId = params?.requestId;
       if (typeof targetId === 'string' || typeof targetId === 'number') {
-        getWasmPoolIfInitialized()?.cancelByRpcId(targetId);
+        sctx.getWasmPoolIfInitialized()?.cancelByRpcId(targetId);
       }
+      return;
+    }
+
+    if (method === 'notifications/initialized') {
+      sctx.logger.debug('Received notifications/initialized', { component: 'requestRouter' });
       return;
     }
 
@@ -316,14 +396,34 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
       return;
     }
 
+    if (
+      enforceLifecycle &&
+      lifecycleState === 'uninitialized' &&
+      method !== 'initialize' &&
+      method !== 'ping'
+    ) {
+      transport.sendError(
+        id,
+        JSONRPC_SERVER_NOT_INITIALIZED,
+        `Server not initialized: call "initialize" before invoking "${method}".`
+      );
+      return;
+    }
+
     try {
       switch (method) {
         case 'initialize': {
+          if (enforceLifecycle && lifecycleState === 'initialized') {
+            transport.sendError(id, JSONRPC_INVALID_REQUEST, 'Server already initialized.');
+            return;
+          }
           const clientCaps = params?.capabilities as
             | { extensions?: Record<string, unknown> }
             | undefined;
           clientSupportsUi = Boolean(clientCaps?.extensions?.['io.modelcontextprotocol/ui']);
           const protocolVersion = negotiateProtocolVersion(params?.protocolVersion);
+          negotiatedProtocolVersion = protocolVersion;
+          lifecycleState = 'initialized';
           transport.send({
             jsonrpc: '2.0',
             id,
@@ -333,6 +433,7 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
               capabilities: {
                 tools: { listChanged: false },
                 resources: { subscribe: false, listChanged: false },
+                logging: {},
                 extensions: {
                   'io.modelcontextprotocol/ui': {},
                 },
@@ -356,6 +457,21 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
         }
 
         case 'ping': {
+          transport.send({ jsonrpc: '2.0', id, result: {} });
+          return;
+        }
+
+        case 'logging/setLevel': {
+          const level = params?.level;
+          if (!isValidMcpLogLevel(level)) {
+            transport.sendError(
+              id,
+              JSONRPC_INVALID_PARAMS,
+              `Invalid log level: ${JSON.stringify(level)}`
+            );
+            return;
+          }
+          sctx.logger.setClientLogLevel(level);
           transport.send({ jsonrpc: '2.0', id, result: {} });
           return;
         }
@@ -405,7 +521,7 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
                 {
                   uri: VIEWER_RESOURCE_URI,
                   mimeType: 'text/html;profile=mcp-app',
-                  text: resolveViewerHtml(),
+                  text: sctx.getViewerHtml(),
                   _meta: {
                     ui: {
                       csp: {
@@ -422,7 +538,16 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
         }
 
         case 'tools/call': {
+          const startedAt = performance.now();
           await handleToolsCall(id, params);
+          const pool = sctx.getWasmPoolIfInitialized();
+          sctx.logger.debug('Completed tools/call', {
+            component: 'requestRouter',
+            rpcId: id,
+            tool: typeof params?.name === 'string' ? params.name : undefined,
+            durationMs: Math.round(performance.now() - startedAt),
+            ...(pool ? { poolMetrics: pool.getMetrics() } : {}),
+          });
           return;
         }
 
@@ -431,6 +556,12 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
         }
       }
     } catch (err) {
+      sctx.logger.error('Unhandled error in MCP request handler', {
+        component: 'requestRouter',
+        rpcId: id,
+        method,
+        error: err,
+      });
       transport.sendError(id, -32000, err instanceof Error ? err.message : String(err));
     }
   }
@@ -438,5 +569,7 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
   return {
     handleRequest,
     getClientSupportsUi: () => clientSupportsUi,
+    getLifecycleState: () => lifecycleState,
+    getNegotiatedProtocolVersion: () => negotiatedProtocolVersion,
   };
 }

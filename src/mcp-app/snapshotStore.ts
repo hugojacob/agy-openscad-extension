@@ -4,14 +4,15 @@
 
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
-  statSync,
+  realpathSync,
   unlinkSync,
-  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
+import { writeFileAtomicSafe, writeFileAtomicSafeAsync } from './atomicFs.ts';
 
 export const MAX_SNAPSHOT_PNG_BYTES = 1024 * 1024; // 1 MiB hard ceiling
 export const SNAPSHOT_FIFO_LIMIT = 20;
@@ -41,6 +42,26 @@ export function resolveSnapshotDir(env: NodeJS.ProcessEnv = process.env): string
     return join(resolve(pluginData), 'snapshots');
   }
   return join(tmpdir(), 'openscad-snapshots');
+}
+
+function ensureSafeSnapshotRoot(rawDir: string): string {
+  try {
+    const st = lstatSync(rawDir);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to write snapshot: directory is a symlink ("${rawDir}")`);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`Refusing to write snapshot: path is not a directory ("${rawDir}")`);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT') {
+      mkdirSync(rawDir, { recursive: true });
+    } else {
+      throw err;
+    }
+  }
+  return realpathSync(rawDir);
 }
 
 /**
@@ -163,8 +184,8 @@ export function sanitizeSnapshotIterationLabel(iterationLabel?: string): string 
 }
 
 /**
- * Enforces FIFO retention on `.png` files in the snapshot directory, removing the oldest
- * files when count exceeds `limit` (default 20).
+ * Enforces FIFO retention on regular `.png` files in the snapshot directory using lstat
+ * (never following symlinks), removing the oldest files when count exceeds `limit` (default 20).
  */
 export function pruneSnapshotDirFifo(dir: string, limit = SNAPSHOT_FIFO_LIMIT): number {
   if (!existsSync(dir) || limit < 1) {
@@ -176,8 +197,8 @@ export function pruneSnapshotDirFifo(dir: string, limit = SNAPSHOT_FIFO_LIMIT): 
     if (!name.toLowerCase().endsWith('.png')) continue;
     const fullPath = join(dir, name);
     try {
-      const st = statSync(fullPath);
-      if (st.isFile()) {
+      const st = lstatSync(fullPath);
+      if (!st.isSymbolicLink() && st.isFile()) {
         entries.push({ name, fullPath, mtimeMs: st.mtimeMs });
       }
     } catch {
@@ -205,8 +226,17 @@ export function pruneSnapshotDirFifo(dir: string, limit = SNAPSHOT_FIFO_LIMIT): 
   return pruned;
 }
 
+function buildSnapshotFileName(displayName?: string, iterationLabel?: string): string {
+  const seq = String(++snapshotWriteSeq).padStart(4, '0');
+  const stem = sanitizeSnapshotStem(displayName);
+  const iterTag = sanitizeSnapshotIterationLabel(iterationLabel);
+  return iterTag
+    ? `snap-${Date.now()}-${seq}-${stem}-${iterTag}.png`
+    : `snap-${Date.now()}-${seq}-${stem}.png`;
+}
+
 /**
- * Validates and persists a PNG snapshot into the shared non-repo FIFO-20 snapshot directory.
+ * Validates and atomically persists a PNG snapshot into the shared non-repo FIFO-20 snapshot directory.
  */
 export function saveSnapshotPng(params: {
   pngBase64: string;
@@ -217,19 +247,48 @@ export function saveSnapshotPng(params: {
 }): SavedSnapshotResult {
   const buf = decodeSnapshotBase64(params.pngBase64);
   const { width, height } = validatePngBuffer(buf);
-  const dir = params.snapshotDir ? resolve(params.snapshotDir) : resolveSnapshotDir();
-  mkdirSync(dir, { recursive: true });
+  const rawDir = params.snapshotDir ? resolve(params.snapshotDir) : resolveSnapshotDir();
+  const realDir = ensureSafeSnapshotRoot(rawDir);
+  const targetPath = join(realDir, buildSnapshotFileName(params.displayName, params.iterationLabel));
 
-  const seq = String(++snapshotWriteSeq).padStart(4, '0');
-  const stem = sanitizeSnapshotStem(params.displayName);
-  const iterTag = sanitizeSnapshotIterationLabel(params.iterationLabel);
-  const fileName = iterTag
-    ? `snap-${Date.now()}-${seq}-${stem}-${iterTag}.png`
-    : `snap-${Date.now()}-${seq}-${stem}.png`;
-  const targetPath = join(dir, fileName);
+  writeFileAtomicSafe(targetPath, buf, {
+    matchedRealRoot: realDir,
+    label: 'snapshot PNG',
+    tempPrefix: 'openscad-snap',
+  });
+  const prunedCount = pruneSnapshotDirFifo(realDir, params.fifoLimit ?? SNAPSHOT_FIFO_LIMIT);
 
-  writeFileSync(targetPath, buf);
-  const prunedCount = pruneSnapshotDirFifo(dir, params.fifoLimit ?? SNAPSHOT_FIFO_LIMIT);
+  return {
+    path: targetPath,
+    width,
+    height,
+    bytes: buf.byteLength,
+    prunedCount,
+  };
+}
+
+/**
+ * Non-blocking async variant of saveSnapshotPng using atomic symlink-safe writes.
+ */
+export async function saveSnapshotPngAsync(params: {
+  pngBase64: string;
+  displayName?: string;
+  iterationLabel?: string;
+  snapshotDir?: string;
+  fifoLimit?: number;
+}): Promise<SavedSnapshotResult> {
+  const buf = decodeSnapshotBase64(params.pngBase64);
+  const { width, height } = validatePngBuffer(buf);
+  const rawDir = params.snapshotDir ? resolve(params.snapshotDir) : resolveSnapshotDir();
+  const realDir = ensureSafeSnapshotRoot(rawDir);
+  const targetPath = join(realDir, buildSnapshotFileName(params.displayName, params.iterationLabel));
+
+  await writeFileAtomicSafeAsync(targetPath, buf, {
+    matchedRealRoot: realDir,
+    label: 'snapshot PNG',
+    tempPrefix: 'openscad-snap',
+  });
+  const prunedCount = pruneSnapshotDirFifo(realDir, params.fifoLimit ?? SNAPSHOT_FIFO_LIMIT);
 
   return {
     path: targetPath,

@@ -118,15 +118,7 @@ import {
   type SurfacePickResult,
 } from '../webview/renderer3d.ts';
 import { Viewer2D } from '../webview/viewer2d.ts';
-
-interface JsonRpcMessage {
-  jsonrpc: '2.0';
-  id?: number;
-  method?: string;
-  params?: Record<string, unknown>;
-  result?: Record<string, unknown>;
-  error?: { code: number; message: string };
-}
+import { createViewerRpcClient } from './viewerRpc.ts';
 
 interface RenderPayload {
   ok?: boolean;
@@ -190,26 +182,42 @@ interface RenderPayload {
   standaloneTimeline?: StandaloneTimelineEntry[];
 }
 
-// Lightweight MCP Apps (io.modelcontextprotocol/ui) postMessage JSON-RPC 2.0 client
-let rpcId = 0;
-const pendingRpc = new Map<
-  number,
-  { resolve: (val: Record<string, unknown>) => void; reject: (err: Error) => void }
->();
+// Hardened MCP Apps (io.modelcontextprotocol/ui) postMessage JSON-RPC 2.0 client
+const viewerRpc = createViewerRpcClient({
+  defaultTimeoutMs: 60_000,
+  onNotification: (method, params) => {
+    if (method === 'ui/notifications/host-context-changed' && params) {
+      applyHostContext(params);
+    } else if (method === 'ui/notifications/tool-input') {
+      const args = (params?.arguments ?? params ?? {}) as Record<string, unknown>;
+      const file = args.file as { name?: string; resourceUri?: string } | undefined;
+      if (file?.resourceUri) {
+        void loadAntigravityFile(file.name || 'model.scad', file.resourceUri);
+      }
+    } else if (method === 'ui/notifications/tool-result') {
+      const rawParams = params as Record<string, unknown> | undefined;
+      const nestedResult = rawParams?.result as Record<string, unknown> | undefined;
+      const sc = (rawParams?.structuredContent ??
+        nestedResult?.structuredContent ??
+        rawParams) as RenderPayload | undefined;
+      if (sc && typeof sc.ok === 'boolean') {
+        renderGeneration++;
+        applyRenderResult(sc, false, true);
+      }
+    }
+  },
+});
 
 function rpcRequest(
   method: string,
-  params: Record<string, unknown> = {}
+  params: Record<string, unknown> = {},
+  timeoutMs?: number
 ): Promise<Record<string, unknown>> {
-  const id = ++rpcId;
-  return new Promise((resolve, reject) => {
-    pendingRpc.set(id, { resolve, reject });
-    window.parent.postMessage({ jsonrpc: '2.0', id, method, params }, '*');
-  });
+  return viewerRpc.request(method, params, timeoutMs ? { timeoutMs } : undefined);
 }
 
 function rpcNotify(method: string, params: Record<string, unknown> = {}): void {
-  window.parent.postMessage({ jsonrpc: '2.0', method, params }, '*');
+  viewerRpc.notify(method, params);
 }
 
 function triggerBrowserDownload(blob: Blob, filename: string): void {
@@ -7322,41 +7330,6 @@ btnConsoleClose.addEventListener('click', () => {
   renderer3d.resize();
 });
 
-// Listen for MCP Apps host JSON-RPC messages (strictly from window.parent)
-window.addEventListener('message', (event: MessageEvent<JsonRpcMessage>) => {
-  if (event.source !== window.parent) return;
-  const msg = event.data;
-  if (!msg || msg.jsonrpc !== '2.0') return;
-
-  if (msg.id !== undefined && pendingRpc.has(msg.id)) {
-    const entry = pendingRpc.get(msg.id)!;
-    pendingRpc.delete(msg.id);
-    if (msg.error) entry.reject(new Error(msg.error.message));
-    else entry.resolve(msg.result ?? {});
-    return;
-  }
-
-  if (msg.method === 'ui/notifications/host-context-changed' && msg.params) {
-    applyHostContext(msg.params);
-  } else if (msg.method === 'ui/notifications/tool-input') {
-    const args = (msg.params?.arguments ?? msg.params ?? {}) as Record<string, unknown>;
-    const file = args.file as { name?: string; resourceUri?: string } | undefined;
-    if (file?.resourceUri) {
-      void loadAntigravityFile(file.name || 'model.scad', file.resourceUri);
-    }
-  } else if (msg.method === 'ui/notifications/tool-result') {
-    const rawParams = msg.params as Record<string, unknown> | undefined;
-    const nestedResult = rawParams?.result as Record<string, unknown> | undefined;
-    const sc = (rawParams?.structuredContent ??
-      nestedResult?.structuredContent ??
-      rawParams) as RenderPayload | undefined;
-    if (sc && typeof sc.ok === 'boolean') {
-      renderGeneration++;
-      applyRenderResult(sc, false, true);
-    }
-  }
-});
-
 const resizeObserver = new ResizeObserver(() => {
   renderer3d.resize();
   syncResponsiveViewportLayout();
@@ -7380,6 +7353,7 @@ window.addEventListener('unload', () => {
   if (pinsSaveTimer) clearTimeout(pinsSaveTimer);
   if (customizerDebounce) clearTimeout(customizerDebounce);
   if (vcToastTimer) clearTimeout(vcToastTimer);
+  viewerRpc.dispose();
   resizeObserver.disconnect();
   renderer3d.dispose();
 });

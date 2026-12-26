@@ -31,17 +31,23 @@ import { loadGitRefBundleAsync } from './gitSource.ts';
 import { computeModelKey } from './iterationStore.ts';
 import {
   collectLocalFileBundle,
-  getAuthorizedProjectPath,
-  registerAuthorizedProject,
   type LocalFileBundle,
 } from './pathSecurity.ts';
-import { serverBuildStandaloneTimeline, writeStandalonePreviewHtml } from './standaloneHtml.ts';
+import {
+  getDefaultServerContext,
+  type ProgressReporter,
+  type ServerContext,
+} from './serverContext.ts';
+import {
+  serverBuildStandaloneTimeline,
+  writeStandalonePreviewHtmlAsync,
+} from './standaloneHtml.ts';
 import {
   computeThreeWay3mfMeshDiff,
   computeThreeWayMeshDiff,
   computeTwoWaySvgDiff,
-  type CustomizerOverrideValue,
-} from './wasmEngine.ts';
+} from './wasmDiffEngine.ts';
+import type { CustomizerOverrideValue } from './wasmEngine.ts';
 import {
   NODE_RUNTIME_INFO,
   getIterationStore,
@@ -371,8 +377,11 @@ export async function evaluateScadDiff(params: {
   supersedeKey?: string;
   timeoutMs?: number;
   rpcRequestId?: string | number;
+  serverContext?: ServerContext;
+  onProgress?: ProgressReporter;
 }) {
   const start = performance.now();
+  const ctx = params.serverContext ?? getDefaultServerContext();
   const backend: RenderBackend = params.backend === 'cgal' ? 'cgal' : 'manifold';
   const overrides = params.overrides ?? {};
   const requestedRef = params.ref?.trim() || 'HEAD';
@@ -392,8 +401,9 @@ export async function evaluateScadDiff(params: {
   let headDescription: string | undefined;
 
   try {
+    params.onProgress?.(0, 4, 'Resolving diff sources');
     const resolvedFilePath =
-      params.filePath ?? (projectId ? getAuthorizedProjectPath(projectId) : undefined);
+      params.filePath ?? (projectId ? ctx.authorizedProjects.get(projectId) : undefined);
 
     if (projectId && !resolvedFilePath) {
       throw new Error(`Unknown or expired projectId: "${projectId}"`);
@@ -406,7 +416,7 @@ export async function evaluateScadDiff(params: {
       currentSource = localBundle.sourceCode;
       currentFiles = localBundle.files;
       displayName = params.displayName || entryFile;
-      projectId = registerAuthorizedProject(localBundle.absEntry);
+      projectId = ctx.authorizedProjects.register(localBundle.absEntry);
 
       const gitBundle = await loadGitRefBundleAsync(localBundle.absEntry, requestedRef, localBundle);
       if (!gitBundle.ok) {
@@ -573,6 +583,7 @@ export async function evaluateScadDiff(params: {
     const currentText = Buffer.from(currentRender.data).toString('utf8');
     const headText = Buffer.from(headRender.data).toString('utf8');
 
+    params.onProgress?.(2, 4, `Computing ${requestedMode} visual geometry diff`);
     const diffComp = await serverExecuteDiffComputation({
       mode: diffMode,
       requestedMode,
@@ -608,25 +619,29 @@ export async function evaluateScadDiff(params: {
       };
     }
 
+    params.onProgress?.(3, 4, 'Packaging diff geometry');
     const combinedLogs = [...currentRender.logs, ...headRender.logs, ...diffComp.logs];
     const parameters = parseCustomizerParameters(currentSource);
-    const budget = serverApplyDiffInlineBudget({
-      mode: diffMode,
-      format: diffFormat,
-      computationMode: diffComp.computationMode,
-      omitLargeMesh: Boolean(params.omitLargeMesh),
-      afterText: currentText,
-      beforeText: headText,
-      unchangedText: diffComp.unchangedText,
-      addedText: diffComp.addedText,
-      removedText: diffComp.removedText,
-    });
+    const budget = serverApplyDiffInlineBudget(
+      {
+        mode: diffMode,
+        format: diffFormat,
+        computationMode: diffComp.computationMode,
+        omitLargeMesh: Boolean(params.omitLargeMesh),
+        afterText: currentText,
+        beforeText: headText,
+        unchangedText: diffComp.unchangedText,
+        addedText: diffComp.addedText,
+        removedText: diffComp.removedText,
+      },
+      ctx.deferredAssets
+    );
 
     const modelIdentity = computeModelKey({ filePath: absEntry, displayName });
     let readOnlyTimeline: TimelineMetadata | undefined;
     let toDescription: string | undefined;
     try {
-      const existingIters = getIterationStore().listIterations(modelIdentity.modelKey);
+      const existingIters = ctx.getIterationStore().listIterations(modelIdentity.modelKey);
       if (existingIters.length > 0) {
         const built = await serverBuildTimelineMetadata({
           modelKey: modelIdentity.modelKey,
@@ -648,8 +663,12 @@ export async function evaluateScadDiff(params: {
           }
         }
       }
-    } catch {
-      // Ignore read-only timeline lookup errors
+    } catch (timelineErr) {
+      ctx.logger.debug('Skipped optional read-only timeline hydration during diff_openscad', {
+        component: 'diffService',
+        rpcId: params.rpcRequestId,
+        error: timelineErr,
+      });
     }
 
     if (!toDescription) {
@@ -767,7 +786,7 @@ export async function evaluateScadDiff(params: {
           };
         }
 
-        const previewHtmlPath = writeStandalonePreviewHtml(
+        const previewHtmlPath = await writeStandalonePreviewHtmlAsync(
           {
             ...structuredContent,
             dataText: currentText,
@@ -794,16 +813,23 @@ export async function evaluateScadDiff(params: {
           },
           `${displayName}.diff`,
           params.outputHtmlPath,
-          absEntry ? dirname(absEntry) : undefined
+          absEntry ? dirname(absEntry) : undefined,
+          ctx.getViewerHtml
         );
         structuredContent.previewHtmlPath = previewHtmlPath;
         summary += `\nStandalone interactive diff preview HTML: ${previewHtmlPath}`;
       } catch (htmlErr) {
         const msg = htmlErr instanceof Error ? htmlErr.message : String(htmlErr);
+        ctx.logger.warn('Could not write standalone HTML diff preview', {
+          component: 'diffService',
+          rpcId: params.rpcRequestId,
+          error: htmlErr,
+        });
         summary += `\n(Warning: could not write standalone HTML diff preview: ${msg})`;
       }
     }
 
+    params.onProgress?.(4, 4, 'Diff complete');
     return {
       isError: false,
       content: [{ type: 'text', text: summary }],

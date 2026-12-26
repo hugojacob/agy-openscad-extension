@@ -16,20 +16,22 @@ import type {
   TimelineMetadata,
   WorkspaceFilePayload,
 } from '../shared/protocol.ts';
-import { MAX_INLINE_MESH_BYTES, cacheDeferredAsset } from './deferredAssets.ts';
+import { MAX_INLINE_MESH_BYTES } from './deferredAssets.ts';
 import type { ResolvedGitHeadSummary } from './gitSource.ts';
 import { computeModelKey } from './iterationStore.ts';
+import { collectLocalFileBundle, type LocalFileBundle } from './pathSecurity.ts';
 import {
-  collectLocalFileBundle,
-  getAuthorizedProjectPath,
-  registerAuthorizedProject,
-  type LocalFileBundle,
-} from './pathSecurity.ts';
-import { serverBuildStandaloneTimeline, writeStandalonePreviewHtml } from './standaloneHtml.ts';
+  getDefaultServerContext,
+  type ProgressReporter,
+  type ServerContext,
+} from './serverContext.ts';
+import {
+  serverBuildStandaloneTimeline,
+  writeStandalonePreviewHtmlAsync,
+} from './standaloneHtml.ts';
 import type { CustomizerOverrideValue, WasmRenderResponse } from './wasmEngine.ts';
 import {
   NODE_RUNTIME_INFO,
-  getIterationStore,
   runOpenScad,
   serverBuildDefineArgs,
   serverBuildTimelineMetadata,
@@ -54,6 +56,8 @@ export interface EvaluateScadParams {
   supersedeKey?: string;
   timeoutMs?: number;
   rpcRequestId?: string | number;
+  serverContext?: ServerContext;
+  onProgress?: ProgressReporter;
 }
 
 async function previewExecuteRender(params: {
@@ -112,6 +116,7 @@ async function previewExecuteRender(params: {
 
 export async function evaluateScad(params: EvaluateScadParams) {
   const start = performance.now();
+  const ctx = params.serverContext ?? getDefaultServerContext();
   const backend: RenderBackend = params.backend === 'cgal' ? 'cgal' : 'manifold';
   const overrides = params.overrides ?? {};
 
@@ -146,8 +151,9 @@ export async function evaluateScad(params: EvaluateScadParams) {
   }
 
   try {
+    params.onProgress?.(0, 3, 'Preparing OpenSCAD sources');
     const resolvedFilePath =
-      params.filePath ?? (projectId ? getAuthorizedProjectPath(projectId) : undefined);
+      params.filePath ?? (projectId ? ctx.authorizedProjects.get(projectId) : undefined);
 
     if (projectId && !resolvedFilePath) {
       throw new Error(`Unknown or expired projectId: "${projectId}"`);
@@ -160,7 +166,7 @@ export async function evaluateScad(params: EvaluateScadParams) {
       sourceCode = localBundle.sourceCode;
       files = localBundle.files;
       displayName = params.displayName || entryFile;
-      projectId = registerAuthorizedProject(localBundle.absEntry);
+      projectId = ctx.authorizedProjects.register(localBundle.absEntry);
     } else {
       files = [{ path: entryFile, content: sourceCode, encoding: 'utf8' }];
     }
@@ -174,6 +180,7 @@ export async function evaluateScad(params: EvaluateScadParams) {
     });
 
     const parameters = parseCustomizerParameters(sourceCode);
+    params.onProgress?.(1, 3, `Rendering ${displayName} via OpenSCAD WASM`);
     const { result, mode, actualFormat } = await previewExecuteRender({
       files,
       entryFile,
@@ -203,7 +210,7 @@ export async function evaluateScad(params: EvaluateScadParams) {
       let recordedErrorId: string | undefined;
       if (shouldRecord && !result.cancelled && !result.superseded && params.recordTrigger) {
         try {
-          const rec = getIterationStore().recordIteration({
+          const rec = await ctx.getIterationStore().recordIterationAsync({
             filePath: absEntry,
             displayName,
             trigger: params.recordTrigger,
@@ -232,8 +239,12 @@ export async function evaluateScad(params: EvaluateScadParams) {
             preloadedLocalBundle: localBundle,
           });
           errorTimeline = built.timeline;
-        } catch {
-          // Never mask original render error if timeline storage fails
+        } catch (storeErr) {
+          ctx.logger.warn('Failed to persist error iteration in timeline store', {
+            component: 'previewService',
+            rpcId: params.rpcRequestId,
+            error: storeErr,
+          });
         }
       }
 
@@ -263,6 +274,7 @@ export async function evaluateScad(params: EvaluateScadParams) {
       };
     }
 
+    params.onProgress?.(2, 3, 'Parsing geometry & updating Design History');
     let summary = `Rendered ${displayName} (${mode.toUpperCase()} ${actualFormat.toUpperCase()}) in ${durationMs} ms.`;
     let bounds: BoundingBox | undefined;
     let triangleCount: number | undefined;
@@ -305,7 +317,7 @@ export async function evaluateScad(params: EvaluateScadParams) {
       fullDataText !== undefined
     ) {
       try {
-        const rec = getIterationStore().recordIteration({
+        const rec = await ctx.getIterationStore().recordIterationAsync({
           filePath: absEntry,
           displayName,
           trigger: params.recordTrigger,
@@ -339,8 +351,12 @@ export async function evaluateScad(params: EvaluateScadParams) {
         });
         timeline = built.timeline;
         resolvedGitHead = built.gitHead;
-      } catch {
-        // Proceed without failing render if disk store is unavailable
+      } catch (storeErr) {
+        ctx.logger.warn('Failed to persist design iteration in timeline store', {
+          component: 'previewService',
+          rpcId: params.rpcRequestId,
+          error: storeErr,
+        });
       }
     }
 
@@ -353,7 +369,7 @@ export async function evaluateScad(params: EvaluateScadParams) {
           recordedModelKey && activeIterationId
             ? `iter:${recordedModelKey}:${activeIterationId}`
             : undefined;
-        deferredMeshId = cacheDeferredAsset(
+        deferredMeshId = ctx.deferredAssets.put(
           { mode, format: actualFormat, dataText: fullDataText },
           iterDeferredKey
         );
@@ -418,7 +434,7 @@ export async function evaluateScad(params: EvaluateScadParams) {
           };
         }
 
-        const previewHtmlPath = writeStandalonePreviewHtml(
+        const previewHtmlPath = await writeStandalonePreviewHtmlAsync(
           {
             ...structuredContent,
             dataText: fullDataText,
@@ -429,16 +445,23 @@ export async function evaluateScad(params: EvaluateScadParams) {
           },
           displayName,
           params.outputHtmlPath,
-          absEntry ? dirname(absEntry) : undefined
+          absEntry ? dirname(absEntry) : undefined,
+          ctx.getViewerHtml
         );
         structuredContent.previewHtmlPath = previewHtmlPath;
         summary += `\nStandalone interactive preview HTML: ${previewHtmlPath}`;
       } catch (htmlErr) {
         const msg = htmlErr instanceof Error ? htmlErr.message : String(htmlErr);
+        ctx.logger.warn('Could not write standalone HTML preview', {
+          component: 'previewService',
+          rpcId: params.rpcRequestId,
+          error: htmlErr,
+        });
         summary += `\n(Warning: could not write standalone HTML preview: ${msg})`;
       }
     }
 
+    params.onProgress?.(3, 3, 'Render complete');
     return {
       isError: false,
       content: [{ type: 'text', text: summary }],

@@ -2,22 +2,21 @@
 // SPDX-License-Identifier: MIT
 // Licensed under the MIT License. See LICENSE for details.
 
-import { randomBytes } from 'node:crypto';
-import {
-  copyFileSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  realpathSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { extractDependencies } from '../shared/openscadParser.ts';
 import type { ParameterValue, WorkspaceFilePayload } from '../shared/protocol.ts';
+import {
+  serverAssertNoSymlinkBelowRoot,
+  writeFileAtomicSafe,
+  writeFileAtomicSafeAsync,
+  type AtomicWriteOptions,
+} from './atomicFs.ts';
 import { computeModelKey, isValidModelKey, type IterationStore } from './iterationStore.ts';
+
+export { serverAssertNoSymlinkBelowRoot, writeFileAtomicSafe, writeFileAtomicSafeAsync };
+export type { AtomicWriteOptions };
 
 export const PATH_SEC_VALID_DEFINE_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export const PATH_SEC_TEXT_EXTENSIONS = new Set([
@@ -33,6 +32,9 @@ export const PATH_SEC_TEXT_EXTENSIONS = new Set([
 export const MAX_BUNDLE_FILES = 200;
 export const MAX_BUNDLE_SINGLE_FILE_BYTES = 8 * 1024 * 1024; // 8 MiB per file
 export const MAX_BUNDLE_TOTAL_BYTES = 32 * 1024 * 1024; // 32 MiB aggregate bundle cap
+export const MAX_OVERRIDE_KEYS = 128;
+export const MAX_OVERRIDE_STRING_LENGTH = 2048;
+export const MAX_OVERRIDE_VECTOR_LENGTH = 64;
 
 export interface LocalFileBundle {
   absEntry: string;
@@ -55,28 +57,37 @@ export interface ContainedTargetPathOptions {
   outsideErrorMessage: string;
 }
 
-export interface AtomicWriteOptions {
-  matchedRealRoot?: string;
-  label?: string;
-  tempPrefix?: string;
-}
-
 export function sanitizeOverrides(raw: unknown): Record<string, ParameterValue> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return {};
   }
   const clean: Record<string, ParameterValue> = {};
+  let count = 0;
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (count >= MAX_OVERRIDE_KEYS) {
+      break;
+    }
     if (!PATH_SEC_VALID_DEFINE_KEY.test(k)) {
       continue;
     }
-    if (
-      typeof v === 'number' ||
-      typeof v === 'boolean' ||
-      typeof v === 'string' ||
-      (Array.isArray(v) && v.every((item) => typeof item === 'number'))
+    if (typeof v === 'number') {
+      if (Number.isFinite(v)) {
+        clean[k] = v;
+        count++;
+      }
+    } else if (typeof v === 'boolean') {
+      clean[k] = v;
+      count++;
+    } else if (typeof v === 'string') {
+      clean[k] = v.length > MAX_OVERRIDE_STRING_LENGTH ? v.slice(0, MAX_OVERRIDE_STRING_LENGTH) : v;
+      count++;
+    } else if (
+      Array.isArray(v) &&
+      v.length <= MAX_OVERRIDE_VECTOR_LENGTH &&
+      v.every((item) => typeof item === 'number' && Number.isFinite(item))
     ) {
-      clean[k] = v as ParameterValue;
+      clean[k] = [...(v as number[])];
+      count++;
     }
   }
   return clean;
@@ -108,50 +119,6 @@ export async function isWithinRealRootAsync(
     return { relPath: rel, realPath: realCand };
   } catch {
     return null;
-  }
-}
-
-/**
- * Verifies that no path segment strictly below matchedRealRoot is a symlink.
- * Stops at matchedRealRoot so OS-level symlinks above the root (e.g. /var -> /private/var)
- * are not treated as user symlinks.
- */
-export function serverAssertNoSymlinkBelowRoot(
-  candidatePath: string,
-  matchedRealRoot: string,
-  label = 'output file'
-): void {
-  let cur = resolve(candidatePath);
-  for (;;) {
-    let st: ReturnType<typeof lstatSync>;
-    try {
-      st = lstatSync(cur);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | undefined)?.code;
-      if (code === 'ENOENT' || code === 'ENOTDIR') {
-        const parent = dirname(cur);
-        if (parent === cur) {
-          return;
-        }
-        cur = parent;
-        continue;
-      }
-      throw err;
-    }
-
-    if (st.isSymbolicLink()) {
-      throw new Error(`Refusing to write ${label} through symlink: "${cur}"`);
-    }
-
-    if (realpathSync(cur) === matchedRealRoot) {
-      return;
-    }
-
-    const parent = dirname(cur);
-    if (parent === cur) {
-      return;
-    }
-    cur = parent;
   }
 }
 
@@ -214,73 +181,6 @@ export function resolveContainedTargetPath(options: ContainedTargetPathOptions):
   serverAssertNoSymlinkBelowRoot(canonicalTarget, matchedRealRoot, label);
 
   return { canonicalTarget, matchedRealRoot };
-}
-
-/**
- * Unified atomic file writer with cryptographic temp-file nonce, pre-write symlink
- * verification, and Windows EPERM/EBUSY/EEXIST rename fallback.
- */
-export function writeFileAtomicSafe(
-  targetPath: string,
-  data: string | Uint8Array,
-  options: AtomicWriteOptions = {}
-): void {
-  const label = options.label ?? 'file';
-  const dir = dirname(targetPath);
-  mkdirSync(dir, { recursive: true });
-
-  if (options.matchedRealRoot) {
-    serverAssertNoSymlinkBelowRoot(targetPath, options.matchedRealRoot, label);
-  } else {
-    try {
-      const existingSt = lstatSync(targetPath);
-      if (existingSt.isSymbolicLink()) {
-        throw new Error(`Refusing to overwrite symlink for ${label}: "${targetPath}"`);
-      }
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | undefined)?.code;
-      if (code !== 'ENOENT') {
-        throw err;
-      }
-    }
-  }
-
-  const nonce = randomBytes(8).toString('hex');
-  const prefix = options.tempPrefix ?? 'openscad-atomic';
-  const tmpPath = join(dir, `.${prefix}-${process.pid}-${Date.now()}-${nonce}.tmp`);
-
-  try {
-    if (typeof data === 'string') {
-      writeFileSync(tmpPath, data, 'utf8');
-    } else {
-      writeFileSync(tmpPath, data);
-    }
-
-    if (options.matchedRealRoot) {
-      serverAssertNoSymlinkBelowRoot(targetPath, options.matchedRealRoot, label);
-    }
-
-    try {
-      renameSync(tmpPath, targetPath);
-    } catch (renameErr) {
-      const code = (renameErr as NodeJS.ErrnoException | undefined)?.code;
-      if (code === 'EPERM' || code === 'EBUSY' || code === 'EEXIST') {
-        copyFileSync(tmpPath, targetPath);
-        unlinkSync(tmpPath);
-      } else {
-        throw renameErr;
-      }
-    }
-  } catch (err) {
-    try {
-      if (existsSync(tmpPath)) {
-        unlinkSync(tmpPath);
-      }
-    } catch {
-      // Best-effort temp cleanup
-    }
-    throw err;
-  }
 }
 
 /**
@@ -453,6 +353,15 @@ export class AuthorizedProjectRegistry {
 
   has(projectId: string): boolean {
     return this.projects.has(projectId);
+  }
+
+  hasPath(absFilePath: string): boolean {
+    for (const existing of this.projects.values()) {
+      if (existing === absFilePath) {
+        return true;
+      }
+    }
+    return false;
   }
 
   clear(): void {

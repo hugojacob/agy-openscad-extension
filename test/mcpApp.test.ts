@@ -402,6 +402,12 @@ test('mcp-server live WASM tools/call renders 3D with -D overrides, multi-file i
     const responses = await sendMcpRequests(serverPath, [
       {
         jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-03-26', capabilities: {} },
+      },
+      {
+        jsonrpc: '2.0',
         id: 10,
         method: 'tools/call',
         params: {

@@ -17,6 +17,7 @@ import type {
 } from '../shared/protocol.ts';
 import { resolveGitHeadSummaryAsync, type ResolvedGitHeadSummary } from './gitSource.ts';
 import { IterationStore, isValidIterationId, isValidModelKey } from './iterationStore.ts';
+import { defaultServerLogger } from './logger.ts';
 import { PATH_SEC_VALID_DEFINE_KEY, type LocalFileBundle } from './pathSecurity.ts';
 import {
   WasmWorkerPool,
@@ -143,9 +144,13 @@ export function loadAvailableFonts(): BundledFontData[] {
         seen.add(entry);
         found.push({ name: entry, bytes: new Uint8Array(readFileSync(full)) });
       }
-    } catch {
-      // Ignore unreadable font dirs
-    }
+      } catch (fontErr) {
+        defaultServerLogger.debug('Skipped unreadable font directory', {
+          component: 'wasmRuntime',
+          dir,
+          error: fontErr,
+        });
+      }
     if (found.length > 0 && dir === join(getPluginRoot(), 'fonts')) {
       break;
     }
@@ -411,8 +416,13 @@ export async function serverResolvePersistedIterationMesh(
       const parsed = parseOffMesh(dataText);
       bounds = parsed.bounds;
       triangleCount = parsed.triangleCount;
-    } catch {
-      // Preserve prior metadata if parse fails
+    } catch (parseErr) {
+      defaultServerLogger.debug('Preserving prior iteration bounds after OFF parse failure', {
+        component: 'wasmRuntime',
+        modelKey,
+        iterationId,
+        error: parseErr,
+      });
     }
   }
 

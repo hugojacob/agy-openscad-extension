@@ -17,9 +17,7 @@ import type {
 } from '../shared/protocol.ts';
 import {
   MAX_INLINE_MESH_BYTES,
-  cacheDeferredAsset,
   serverApplyDiffInlineBudget,
-  serverEvictModelDeferredAssets,
   serverMakeDiffDeferredKey,
 } from './deferredAssets.ts';
 import { serverExecuteDiffComputation, serverLoadIterationOperand } from './diffService.ts';
@@ -28,17 +26,18 @@ import { loadGitRefBundleAsync, readFileAtGitRefAsync } from './gitSource.ts';
 import { computeModelKey, isValidIterationId, isValidModelKey } from './iterationStore.ts';
 import {
   collectLocalFileBundle,
-  defaultAuthorizedProjects,
   sanitizeOverrides,
-  writeFileAtomicSafe,
+  writeFileAtomicSafeAsync,
 } from './pathSecurity.ts';
-import { saveSnapshotPng } from './snapshotStore.ts';
+import {
+  getDefaultServerContext,
+  type ProgressReporter,
+  type ServerContext,
+} from './serverContext.ts';
+import { saveSnapshotPngAsync } from './snapshotStore.ts';
 import type { JsonRpcTransport } from './transport.ts';
 import { computeDepsSha256 } from './wasmEngine.ts';
 import {
-  getIterationStore,
-  getWasmPool,
-  getWasmPoolIfInitialized,
   serverBuildTimelineMetadata,
   serverIsValidIterationId,
 } from './wasmRuntime.ts';
@@ -48,14 +47,21 @@ const RENDER_ACTIONS_MAX_DIFF_CONTEXT_IDS = 16;
 export interface RenderActionContext {
   transport: JsonRpcTransport;
   id: string | number;
+  serverContext?: ServerContext;
+  onProgress?: ProgressReporter;
+}
+
+function getActionServerContext(ctx: RenderActionContext): ServerContext {
+  return ctx.serverContext ?? getDefaultServerContext();
 }
 
 async function handleRenderCancelAction(
   ctx: RenderActionContext,
   args: Record<string, unknown>
 ): Promise<void> {
+  const sctx = getActionServerContext(ctx);
   const reqKey = typeof args.requestKey === 'string' ? args.requestKey : undefined;
-  const pool = getWasmPoolIfInitialized();
+  const pool = sctx.getWasmPoolIfInitialized();
   const cancelledCount = pool ? pool.cancel(reqKey) : 0;
   ctx.transport.send({
     jsonrpc: '2.0',
@@ -93,7 +99,8 @@ async function handleRenderExportAction(
       return;
     }
 
-    const store = getIterationStore();
+    const sctx = getActionServerContext(ctx);
+    const store = sctx.getIterationStore();
     const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
     const rawModelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
     const rawDisplayName = typeof args.displayName === 'string' ? args.displayName.trim() : '';
@@ -105,7 +112,7 @@ async function handleRenderExportAction(
     let absEntry: string | undefined;
     let resolvedModelKey = rawModelKey && isValidModelKey(rawModelKey) ? rawModelKey : '';
     if (projectId || rawModelKey) {
-      absEntry = defaultAuthorizedProjects.resolveForModel(rawModelKey, projectId, store);
+      absEntry = sctx.authorizedProjects.resolveForModel(rawModelKey, projectId, store);
       if (!resolvedModelKey && absEntry) {
         resolvedModelKey = computeModelKey({ filePath: absEntry }).modelKey;
       }
@@ -113,7 +120,7 @@ async function handleRenderExportAction(
       const matched = store.findModelByDisplayName(rawDisplayName, rawCode);
       if (matched) {
         resolvedModelKey = matched.modelKey;
-        absEntry = defaultAuthorizedProjects.resolveForModel(matched.modelKey, undefined, store);
+        absEntry = sctx.authorizedProjects.resolveForModel(matched.modelKey, undefined, store);
       }
     }
 
@@ -122,6 +129,12 @@ async function handleRenderExportAction(
     let effectiveOverrides = sanitizeOverrides(args.overrides);
     const overwrite = args.overwrite === true;
     const timeoutMs = typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined;
+
+    if (absEntry && overwrite && !sctx.authorizedProjects.hasPath(absEntry)) {
+      throw new Error(
+        'Overwriting an existing workspace export file requires an authorized workspace session; preview or open the file in this session first.'
+      );
+    }
 
     let overrideFiles: { entryFile: string; files: WorkspaceFilePayload[] } | undefined;
     let exportVersionLabel: string | undefined = rawVersionLabel || undefined;
@@ -179,6 +192,8 @@ async function handleRenderExportAction(
         overrides: effectiveOverrides,
         timeoutMs,
         rpcRequestId: ctx.id,
+        serverContext: sctx,
+        onProgress: ctx.onProgress,
       });
       ctx.transport.send({
         jsonrpc: '2.0',
@@ -229,6 +244,8 @@ async function handleRenderExportAction(
         overrides: effectiveOverrides,
         timeoutMs,
         rpcRequestId: ctx.id,
+        serverContext: sctx,
+        onProgress: ctx.onProgress,
       });
       ctx.transport.send({
         jsonrpc: '2.0',
@@ -264,9 +281,10 @@ async function handleRenderSaveSnapshotAction(
     if (typeof args.pngBase64 !== 'string') {
       throw new Error('Missing required pngBase64 string for save_snapshot.');
     }
+    const sctx = getActionServerContext(ctx);
     const projPath =
       typeof args.projectId === 'string'
-        ? defaultAuthorizedProjects.get(args.projectId)
+        ? sctx.authorizedProjects.get(args.projectId)
         : undefined;
     const snapDisplayName =
       typeof args.displayName === 'string' && args.displayName.trim()
@@ -275,7 +293,7 @@ async function handleRenderSaveSnapshotAction(
           ? basename(projPath)
           : 'model.scad';
 
-    const saved = saveSnapshotPng({
+    const saved = await saveSnapshotPngAsync({
       pngBase64: args.pngBase64,
       displayName: snapDisplayName,
       iterationLabel:
@@ -324,7 +342,8 @@ async function handleRenderListIterationsAction(
   args: Record<string, unknown>
 ): Promise<void> {
   try {
-    const store = getIterationStore();
+    const sctx = getActionServerContext(ctx);
+    const store = sctx.getIterationStore();
     const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
     const rawModelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
     const rawDisplayName = typeof args.displayName === 'string' ? args.displayName : undefined;
@@ -336,7 +355,7 @@ async function handleRenderListIterationsAction(
     let displayName = rawDisplayName?.trim() || 'model.scad';
 
     if (projectId) {
-      absEntry = defaultAuthorizedProjects.resolveForModel(rawModelKey, projectId, store);
+      absEntry = sctx.authorizedProjects.resolveForModel(rawModelKey, projectId, store);
       const identity = computeModelKey({ filePath: absEntry, displayName: rawDisplayName });
       modelKey = identity.modelKey;
       isInline = false;
@@ -346,7 +365,7 @@ async function handleRenderListIterationsAction(
         throw new Error(`Invalid modelKey: "${rawModelKey}"`);
       }
       modelKey = rawModelKey;
-      absEntry = defaultAuthorizedProjects.resolveForModel(modelKey, undefined, store);
+      absEntry = sctx.authorizedProjects.resolveForModel(modelKey, undefined, store);
       const info = store.getModelInfo(modelKey);
       isInline = info ? info.isInline : !absEntry;
       displayName = rawDisplayName?.trim() || info?.displayName || 'model.scad';
@@ -361,7 +380,7 @@ async function handleRenderListIterationsAction(
         modelKey = matched.modelKey;
         isInline = matched.isInline;
         displayName = matched.displayName || rawDisplayName?.trim() || 'model.scad';
-        absEntry = defaultAuthorizedProjects.resolveForModel(modelKey, undefined, store);
+        absEntry = sctx.authorizedProjects.resolveForModel(modelKey, undefined, store);
       } else {
         const identity = computeModelKey({ displayName: rawDisplayName });
         modelKey = identity.modelKey;
@@ -375,6 +394,7 @@ async function handleRenderListIterationsAction(
       isInline,
       absFilePath: absEntry,
       displayName,
+      recordedIterations: store.listIterations(modelKey),
       ref,
     });
 
@@ -415,7 +435,8 @@ async function handleRenderMigrateHistoryAction(
   args: Record<string, unknown>
 ): Promise<void> {
   try {
-    const store = getIterationStore();
+    const sctx = getActionServerContext(ctx);
+    const store = sctx.getIterationStore();
     const modelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
     const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
     const rawDisplayName = typeof args.displayName === 'string' ? args.displayName : undefined;
@@ -425,7 +446,7 @@ async function handleRenderMigrateHistoryAction(
       throw new Error(`Invalid or missing modelKey for migrate_history_metadata: "${modelKey}"`);
     }
 
-    const absEntry = defaultAuthorizedProjects.resolveForModel(modelKey, projectId, store);
+    const absEntry = sctx.authorizedProjects.resolveForModel(modelKey, projectId, store);
     const info = store.getModelInfo(modelKey);
     const isInline = info ? info.isInline : !absEntry;
     const displayName = rawDisplayName?.trim() || info?.displayName || 'model.scad';
@@ -479,7 +500,8 @@ async function handleRenderGetIterationAction(
 ): Promise<void> {
   const start = performance.now();
   try {
-    const store = getIterationStore();
+    const sctx = getActionServerContext(ctx);
+    const store = sctx.getIterationStore();
     const modelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
     const iterationId = typeof args.iterationId === 'string' ? args.iterationId.trim() : '';
     const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
@@ -496,7 +518,7 @@ async function handleRenderGetIterationAction(
       throw new Error(`Invalid iterationId: "${iterationId}"`);
     }
 
-    const absEntry = defaultAuthorizedProjects.resolveForModel(modelKey, projectId, store);
+    const absEntry = sctx.authorizedProjects.resolveForModel(modelKey, projectId, store);
     const resolvedProjectId = projectId;
 
     const loaded = await serverLoadIterationOperand({
@@ -584,7 +606,7 @@ async function handleRenderGetIterationAction(
       const key = loaded.persisted
         ? `iter:${modelKey}:${loaded.iterationId}`
         : serverMakeDiffDeferredKey(dataText, 'git_head');
-      deferredMeshId = cacheDeferredAsset(
+      deferredMeshId = sctx.deferredAssets.put(
         { mode: loaded.mode, format: loaded.format, dataText },
         key
       );
@@ -639,7 +661,8 @@ async function handleRenderDiffIterationsAction(
 ): Promise<void> {
   const start = performance.now();
   try {
-    const store = getIterationStore();
+    const sctx = getActionServerContext(ctx);
+    const store = sctx.getIterationStore();
     const modelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
     const fromIterationId =
       typeof args.fromIterationId === 'string' ? args.fromIterationId.trim() : '';
@@ -666,10 +689,11 @@ async function handleRenderDiffIterationsAction(
       throw new Error('Cannot diff an iteration against itself.');
     }
 
-    const absEntry = defaultAuthorizedProjects.resolveForModel(modelKey, projectId, store);
+    const absEntry = sctx.authorizedProjects.resolveForModel(modelKey, projectId, store);
     const resolvedProjectId = projectId;
 
-    const pool = getWasmPool();
+    ctx.onProgress?.(0, 3, `Loading iterations ${fromIterationId} and ${toIterationId}`);
+    const pool = sctx.getWasmPool();
     const loadGroupId = pool.createSupersedeGroupId();
     if (supersedeKey) {
       pool.supersede(supersedeKey, loadGroupId);
@@ -745,6 +769,7 @@ async function handleRenderDiffIterationsAction(
       throw new Error('Diff operand geometry is unavailable.');
     }
 
+    ctx.onProgress?.(1, 3, `Computing ${requestedMode} diff ${fromOp.label} → ${toOp.label}`);
     const diffComp = await serverExecuteDiffComputation({
       mode: toOp.mode,
       requestedMode,
@@ -803,19 +828,23 @@ async function handleRenderDiffIterationsAction(
       return;
     }
 
-    const budget = serverApplyDiffInlineBudget({
-      mode: toOp.mode,
-      format: toOp.format,
-      computationMode: diffComp.computationMode,
-      omitLargeMesh: true,
-      afterText: toOp.dataText,
-      beforeText: fromOp.dataText,
-      unchangedText: diffComp.unchangedText,
-      addedText: diffComp.addedText,
-      removedText: diffComp.removedText,
-      afterDeferredKey: toOp.persisted ? `iter:${modelKey}:${toOp.iterationId}` : undefined,
-      beforeDeferredKey: fromOp.persisted ? `iter:${modelKey}:${fromOp.iterationId}` : undefined,
-    });
+    ctx.onProgress?.(2, 3, 'Packaging diff channels');
+    const budget = serverApplyDiffInlineBudget(
+      {
+        mode: toOp.mode,
+        format: toOp.format,
+        computationMode: diffComp.computationMode,
+        omitLargeMesh: true,
+        afterText: toOp.dataText,
+        beforeText: fromOp.dataText,
+        unchangedText: diffComp.unchangedText,
+        addedText: diffComp.addedText,
+        removedText: diffComp.removedText,
+        afterDeferredKey: toOp.persisted ? `iter:${modelKey}:${toOp.iterationId}` : undefined,
+        beforeDeferredKey: fromOp.persisted ? `iter:${modelKey}:${fromOp.iterationId}` : undefined,
+      },
+      sctx.deferredAssets
+    );
 
     const payload: ThreeWayDiffPayload = {
       ok: true,
@@ -859,6 +888,7 @@ async function handleRenderDiffIterationsAction(
       ...budget,
     };
 
+    ctx.onProgress?.(3, 3, 'Iteration diff complete');
     ctx.transport.send({
       jsonrpc: '2.0',
       id: ctx.id,
@@ -883,18 +913,19 @@ async function handleRenderClearIterationsAction(
   args: Record<string, unknown>
 ): Promise<void> {
   try {
-    const store = getIterationStore();
+    const sctx = getActionServerContext(ctx);
+    const store = sctx.getIterationStore();
     const modelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
     const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
     if (!isValidModelKey(modelKey)) {
       throw new Error(`Invalid modelKey: "${modelKey}"`);
     }
     if (projectId) {
-      defaultAuthorizedProjects.resolveForModel(modelKey, projectId, store);
+      sctx.authorizedProjects.resolveForModel(modelKey, projectId, store);
     }
 
     store.clearModel(modelKey);
-    serverEvictModelDeferredAssets(modelKey);
+    sctx.deferredAssets.evictModel(modelKey);
 
     ctx.transport.send({
       jsonrpc: '2.0',
@@ -919,7 +950,8 @@ async function handleRenderRestoreIterationAction(
   args: Record<string, unknown>
 ): Promise<void> {
   try {
-    const store = getIterationStore();
+    const sctx = getActionServerContext(ctx);
+    const store = sctx.getIterationStore();
     const modelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
     const iterationId = typeof args.iterationId === 'string' ? args.iterationId.trim() : '';
     const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
@@ -940,7 +972,7 @@ async function handleRenderRestoreIterationAction(
     // Disk-mutating restores MUST resolve via an explicitly authorized session projectId.
     // Inline models have no file on disk and only return source text to the viewer.
     const modelInfo = store.getModelInfo(modelKey);
-    const absEntry = defaultAuthorizedProjects.resolveForModel(modelKey, projectId, store, {
+    const absEntry = sctx.authorizedProjects.resolveForModel(modelKey, projectId, store, {
       requireProjectId: true,
     });
     if (!absEntry && modelInfo && !modelInfo.isInline) {
@@ -1069,7 +1101,7 @@ async function handleRenderRestoreIterationAction(
       return;
     }
 
-    writeFileAtomicSafe(absEntry, targetSource, {
+    await writeFileAtomicSafeAsync(absEntry, targetSource, {
       matchedRealRoot: dirname(absEntry),
       label: 'restored .scad file',
       tempPrefix: 'openscad-restore',
@@ -1112,14 +1144,15 @@ async function handleRenderSavePinsAction(
   args: Record<string, unknown>
 ): Promise<void> {
   try {
-    const store = getIterationStore();
+    const sctx = getActionServerContext(ctx);
+    const store = sctx.getIterationStore();
     const modelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
     const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
     if (!isValidModelKey(modelKey)) {
       throw new Error(`Invalid modelKey: "${modelKey}"`);
     }
     if (projectId) {
-      defaultAuthorizedProjects.resolveForModel(modelKey, projectId, store);
+      sctx.authorizedProjects.resolveForModel(modelKey, projectId, store);
     }
     if (!Array.isArray(args.pins)) {
       throw new Error('Missing required pins array for save_pins.');
@@ -1150,7 +1183,8 @@ async function handleRenderDiffContextAction(
   args: Record<string, unknown>
 ): Promise<void> {
   try {
-    const store = getIterationStore();
+    const sctx = getActionServerContext(ctx);
+    const store = sctx.getIterationStore();
     const modelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
     const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
     const ref = typeof args.ref === 'string' ? args.ref : 'HEAD';
@@ -1170,7 +1204,7 @@ async function handleRenderDiffContextAction(
       throw new Error('Missing required iterationIds array for get_iteration_diff_context.');
     }
 
-    const absEntry = defaultAuthorizedProjects.resolveForModel(modelKey, projectId, store);
+    const absEntry = sctx.authorizedProjects.resolveForModel(modelKey, projectId, store);
     const uniqueIds: string[] = [];
     const seen = new Set<string>();
     for (const raw of args.iterationIds) {

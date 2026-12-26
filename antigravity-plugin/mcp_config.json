@@ -12,6 +12,9 @@
         },
         "diff_openscad": {
           "eager": true
+        },
+        "export_openscad": {
+          "eager": true
         }
       }
     }
