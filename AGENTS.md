@@ -51,7 +51,20 @@ agy-openscad-extension/
 │       └── DejaVu*.ttf              # DejaVu Sans/Bold/Serif/Mono for text() in WASM
 ├── src/
 │   ├── mcp-app/                     # Node.js MCP server & MCP App UI controller
-│   │   ├── server.ts                # Stdio JSON-RPC 2.0 MCP server + tool & action dispatch
+│   │   ├── server.ts                # Thin stdio CLI entrypoint (cwd guard, readline loop, bounded concurrency, graceful drain)
+│   │   ├── transport.ts             # Strict JSON-RPC 2.0 line parser (-32700/-32600/-32602), EPIPE/backpressure/drain JsonRpcTransport
+│   │   ├── protocolValidation.ts    # Explicit MCP protocolVersion negotiation & centralized inputSchema argument validation
+│   │   ├── toolsSchema.ts           # SERVER_INFO, VIEWER_RESOURCE_URI, MCP_TOOLS definitions & tool annotations
+│   │   ├── requestRouter.ts         # Decoupled testable createMcpServerHandler() JSON-RPC & tools/call router
+│   │   ├── renderActions.ts         # Decomposed per-action handlers for render_scad (export, restore, diff, history, pins, snapshot, cancel)
+│   │   ├── previewService.ts        # Modular evaluateScad preview/render pipeline (deduped Git HEAD, setImmediate OFF parse yield)
+│   │   ├── diffService.ts           # Modular evaluateScadDiff, 3-way CSG/3MF/SVG computation & iteration operand loader
+│   │   ├── exportService.ts         # Modular evaluateScadExport (WASM-first STL/3MF/OBJ/OFF/SVG/DXF/CSG, async Git root, atomic writes)
+│   │   ├── pathSecurity.ts          # Unified containment & symlink verification, writeFileAtomicSafe, async bundle caps & true-LRU AuthorizedProjectRegistry
+│   │   ├── gitSource.ts             # Non-blocking async Git subprocess helpers & unified loadGitRefBundleAsync
+│   │   ├── deferredAssets.ts        # Bounded LRU deferred mesh cache & inline 750 KiB diff budget
+│   │   ├── wasmRuntime.ts           # WASM pool/store singletons, font loader, 2D fallback & async timeline metadata builder
+│   │   ├── standaloneHtml.ts        # In-memory cached viewer.html loader & atomic standalone HTML writer
 │   │   ├── iterationStore.ts        # Disk-persisted 50/model, 100 MiB FIFO iteration, pin & displayName-lookup store (${PLUGIN_DATA}/iterations)
 │   │   ├── snapshotStore.ts         # PNG validation (magic/IHDR/1 MiB) & FIFO-20 non-repo store
 │   │   ├── wasmEngine.ts            # Parallel 3-worker WasmWorkerPool, 3-way CSG/2D SVG diff & SHA-256 LRU cache
@@ -90,6 +103,7 @@ agy-openscad-extension/
 │   ├── offParser.test.ts
 │   ├── openscadParser.test.ts
 │   ├── rendererDiffContract.test.ts # WebGL2 3-channel X-Ray diff, multi-mesh pick, Viewer2D sanitizer & CSS contracts
+│   ├── serverModules.test.ts        # Direct unit tests for modular transport, protocolValidation, pathSecurity, gitSource, deferredAssets, standaloneHtml & requestRouter
 │   ├── spatialPins.test.ts          # Spatial pin projection, occlusion, prompt formatting & FIFO-20 store tests
 │   ├── svgMeasure.test.ts           # 2D SVG compound-path parsing, OpenSCAD Y-inversion, circle fit & X/Y axis lock tests
 │   ├── viewCube.test.ts             # 26-region ViewCube topology, orthonormal CSS matrix3d, 0% dead-zone ray-AABB & triad tests
@@ -212,7 +226,7 @@ agy plugin install ./antigravity-plugin
 - Keep the version synchronized in **all 4 places** before releasing:
   1. `package.json` (`"version"`)
   2. `antigravity-plugin/plugin.json` (`"version"`)
-  3. `src/mcp-app/server.ts` (`SERVER_INFO.version`)
+  3. `src/mcp-app/toolsSchema.ts` (`SERVER_INFO.version`)
   4. `src/mcp-app/viewer.ts` (`appInfo.version` in `ui/initialize`)
   *(Also update the release example in `README.md` when cutting major/minor releases.)*
 

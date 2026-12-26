@@ -285,14 +285,20 @@ test('build-plugin builds valid mcp-server.mjs, run-mcp-server.sh, and viewer.ht
   assert.ok(renderProps.action && renderProps.requestKey && renderProps.supersedeKey && renderProps.pngBase64);
   assert.ok(renderProps.action.enum?.includes('save_snapshot'));
 
+  const sideEffectingAnnotations = {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false,
+  };
   const readOnlyAnnotations = {
     readOnlyHint: true,
     destructiveHint: false,
     idempotentHint: true,
     openWorldHint: false,
   };
-  assert.deepEqual(previewTool.annotations, readOnlyAnnotations);
-  assert.deepEqual(diffTool.annotations, readOnlyAnnotations);
+  assert.deepEqual(previewTool.annotations, sideEffectingAnnotations);
+  assert.deepEqual(diffTool.annotations, sideEffectingAnnotations);
   assert.deepEqual(fileTool.annotations, readOnlyAnnotations);
   assert.deepEqual(renderTool.annotations, {
     readOnlyHint: false,
@@ -1931,10 +1937,31 @@ test('mcp-server consolidated actions: restore_iteration drift guard, save_pins 
       assert.equal(persistedPins[0].uid, 'pin_hist');
       assert.equal(persistedPins[0].diffRole, 'removed');
 
-      // restore_iteration WITHOUT force detects drift cleanly without overwriting disk
+      // Issue #81: restore_iteration on a workspace file WITHOUT an authorized session projectId MUST be refused
+      const unauthRestore = await s2.callTool('render_scad', {
+        action: 'restore_iteration',
+        modelKey,
+        iterationId: v1Id,
+        force: true,
+      });
+      assert.equal(unauthRestore.isError, true);
+      assert.equal(unauthRestore.structuredContent.ok, false);
+      assert.match(String(unauthRestore.structuredContent.error), /authorized session projectId/i);
+      assert.equal(readFileSync(scadPath, 'utf8'), driftedCode, 'Unauthorized restore must not overwrite disk');
+
+      // Authorize scadPath in s2 by previewing v2 (deduped against existing v2), then re-introduce disk drift
+      writeFileSync(scadPath, v2Code, 'utf8');
+      const reAuthPreview = await s2.callTool('preview_openscad', { filePath: scadPath });
+      assert.equal(reAuthPreview.isError, false);
+      const s2ProjectId = String(reAuthPreview.structuredContent.projectId);
+      assert.ok(s2ProjectId.startsWith('proj_'));
+      writeFileSync(scadPath, driftedCode, 'utf8');
+
+      // restore_iteration WITH authorized projectId and WITHOUT force detects drift cleanly without overwriting disk
       const driftRes = await s2.callTool('render_scad', {
         action: 'restore_iteration',
         modelKey,
+        projectId: s2ProjectId,
         iterationId: v1Id,
       });
       assert.equal(driftRes.isError, false);
@@ -1946,10 +1973,11 @@ test('mcp-server consolidated actions: restore_iteration drift guard, save_pins 
       assert.match(String(driftRes.structuredContent.currentDepsSha256), /^[0-9a-f]{64}$/);
       assert.equal(readFileSync(scadPath, 'utf8'), driftedCode, 'Drift guard must not overwrite disk');
 
-      // restore_iteration WITH force: true atomically restores v1Code on disk
+      // restore_iteration WITH authorized projectId and force: true atomically restores v1Code on disk
       const forceRes = await s2.callTool('render_scad', {
         action: 'restore_iteration',
         modelKey,
+        projectId: s2ProjectId,
         iterationId: v1Id,
         force: true,
       });
