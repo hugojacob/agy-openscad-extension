@@ -3199,7 +3199,7 @@ test('Issue #75 legacy workspaces: detects missing history metadata, migrates in
     // - Strip parameterState/parameterCount from manifest.json
     // - Strip v1 bundle metadata completely (no historical metadata available)
     // - Strip v2 bundle parameters/parameterState while keeping sourceCode + overrides (recoverable)
-    const iterRoot = join(tmpPluginData, 'iterations', modelKey);
+    const iterRoot = join(tmpWork, '.openscad_history', modelKey);
     const manifestPath = join(iterRoot, 'manifest.json');
     const rawManifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
       iterations: Array<Record<string, unknown>>;
@@ -3211,19 +3211,19 @@ test('Issue #75 legacy workspaces: detects missing history metadata, migrates in
     }
     writeFileSync(manifestPath, JSON.stringify(rawManifest), 'utf8');
 
-    const v1BundlePath = join(iterRoot, 'items', `${v1Id}.bundle.json.gz`);
-    const v1Bundle = JSON.parse(gunzipSync(readFileSync(v1BundlePath)).toString('utf8')) as Record<string, unknown>;
+    const v1BundlePath = join(iterRoot, 'items', `${v1Id}.bundle.json`);
+    const v1Bundle = JSON.parse(readFileSync(v1BundlePath, 'utf8')) as Record<string, unknown>;
     v1Bundle.sourceCode = '';
     delete v1Bundle.parameters;
     delete v1Bundle.parameterState;
     v1Bundle.overrides = {};
-    writeFileSync(v1BundlePath, gzipSync(Buffer.from(JSON.stringify(v1Bundle), 'utf8')));
+    writeFileSync(v1BundlePath, JSON.stringify(v1Bundle), 'utf8');
 
-    const v2BundlePath = join(iterRoot, 'items', `${v2Id}.bundle.json.gz`);
-    const v2Bundle = JSON.parse(gunzipSync(readFileSync(v2BundlePath)).toString('utf8')) as Record<string, unknown>;
+    const v2BundlePath = join(iterRoot, 'items', `${v2Id}.bundle.json`);
+    const v2Bundle = JSON.parse(readFileSync(v2BundlePath, 'utf8')) as Record<string, unknown>;
     delete v2Bundle.parameters;
     delete v2Bundle.parameterState;
-    writeFileSync(v2BundlePath, gzipSync(Buffer.from(JSON.stringify(v2Bundle), 'utf8')));
+    writeFileSync(v2BundlePath, JSON.stringify(v2Bundle), 'utf8');
 
     const session2 = openMcpSession(serverPath, { PLUGIN_DATA: tmpPluginData });
     try {

@@ -108,7 +108,6 @@ async function handleRenderExportAction(
     }
 
     const sctx = getActionServerContext(ctx);
-    const store = sctx.getIterationStore();
     const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
     const rawModelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
     const rawDisplayName = typeof args.displayName === 'string' ? args.displayName.trim() : '';
@@ -119,18 +118,31 @@ async function handleRenderExportAction(
 
     let absEntry: string | undefined;
     let resolvedModelKey = rawModelKey && isValidModelKey(rawModelKey) ? rawModelKey : '';
+    let matchedWorkspaceRoot: string | undefined;
     if (projectId || rawModelKey) {
-      absEntry = sctx.authorizedProjects.resolveForModel(rawModelKey, projectId, store);
+      absEntry = sctx.resolveAuthorizedEntryPath(rawModelKey || undefined, projectId);
       if (!resolvedModelKey && absEntry) {
         resolvedModelKey = computeModelKey({ filePath: absEntry }).modelKey;
       }
     } else if (rawDisplayName) {
-      const matched = store.findModelByDisplayName(rawDisplayName, rawCode);
+      const matched = sctx.findModelAcrossStores(rawDisplayName, rawCode);
       if (matched) {
-        resolvedModelKey = matched.modelKey;
-        absEntry = sctx.authorizedProjects.resolveForModel(matched.modelKey, undefined, store);
+        resolvedModelKey = matched.model.modelKey;
+        matchedWorkspaceRoot = matched.workspaceRoot;
+        absEntry =
+          sctx.resolveAuthorizedEntryPath(matched.model.modelKey, undefined) ??
+          matched.model.filePath;
       }
     }
+
+    const storeHandle = await sctx.resolveIterationStoreForModelAsync({
+      absEntry,
+      workspaceRoot: matchedWorkspaceRoot,
+      modelKey: resolvedModelKey || undefined,
+      projectId,
+      ensureGit: false,
+    });
+    const store = storeHandle.store;
 
     const requestedFormat = args.exportFormat ?? args.format ?? 'stl';
     const backend: RenderBackend = args.backend === 'cgal' ? 'cgal' : 'manifold';
@@ -351,7 +363,6 @@ async function handleRenderListIterationsAction(
 ): Promise<void> {
   try {
     const sctx = getActionServerContext(ctx);
-    const store = sctx.getIterationStore();
     const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
     const rawModelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
     const rawDisplayName = typeof args.displayName === 'string' ? args.displayName : undefined;
@@ -359,11 +370,12 @@ async function handleRenderListIterationsAction(
 
     let modelKey = '';
     let absEntry: string | undefined;
+    let matchedWorkspaceRoot: string | undefined;
     let isInline = true;
     let displayName = rawDisplayName?.trim() || 'model.scad';
 
     if (projectId) {
-      absEntry = sctx.authorizedProjects.resolveForModel(rawModelKey, projectId, store);
+      absEntry = sctx.resolveAuthorizedEntryPath(rawModelKey || undefined, projectId);
       const identity = computeModelKey({ filePath: absEntry, displayName: rawDisplayName });
       modelKey = identity.modelKey;
       isInline = false;
@@ -373,28 +385,41 @@ async function handleRenderListIterationsAction(
         throw new Error(`Invalid modelKey: "${rawModelKey}"`);
       }
       modelKey = rawModelKey;
-      absEntry = sctx.authorizedProjects.resolveForModel(modelKey, undefined, store);
-      const info = store.getModelInfo(modelKey);
-      isInline = info ? info.isInline : !absEntry;
-      displayName = rawDisplayName?.trim() || info?.displayName || 'model.scad';
+      absEntry = sctx.resolveAuthorizedEntryPath(modelKey, undefined);
     } else {
       const matched = rawDisplayName
-        ? store.findModelByDisplayName(
+        ? sctx.findModelAcrossStores(
             rawDisplayName,
             typeof args.code === 'string' ? args.code : undefined
           )
         : null;
       if (matched) {
-        modelKey = matched.modelKey;
-        isInline = matched.isInline;
-        displayName = matched.displayName || rawDisplayName?.trim() || 'model.scad';
-        absEntry = sctx.authorizedProjects.resolveForModel(modelKey, undefined, store);
+        modelKey = matched.model.modelKey;
+        matchedWorkspaceRoot = matched.workspaceRoot;
+        isInline = matched.model.isInline;
+        displayName = matched.model.displayName || rawDisplayName?.trim() || 'model.scad';
+        absEntry =
+          sctx.resolveAuthorizedEntryPath(modelKey, undefined) ?? matched.model.filePath;
       } else {
         const identity = computeModelKey({ displayName: rawDisplayName });
         modelKey = identity.modelKey;
         isInline = true;
         displayName = identity.displayName;
       }
+    }
+
+    const storeHandle = await sctx.resolveIterationStoreForModelAsync({
+      absEntry,
+      workspaceRoot: matchedWorkspaceRoot,
+      modelKey,
+      projectId,
+      ensureGit: false,
+    });
+    const store = storeHandle.store;
+    if (rawModelKey && !projectId) {
+      const info = store.getModelInfo(modelKey);
+      isInline = info ? info.isInline : !absEntry;
+      displayName = rawDisplayName?.trim() || info?.displayName || 'model.scad';
     }
 
     const { timeline } = await serverBuildTimelineMetadata({
@@ -404,6 +429,7 @@ async function handleRenderListIterationsAction(
       displayName,
       recordedIterations: store.listIterations(modelKey),
       ref,
+      store,
     });
 
     ctx.transport.send({
@@ -444,7 +470,6 @@ async function handleRenderMigrateHistoryAction(
 ): Promise<void> {
   try {
     const sctx = getActionServerContext(ctx);
-    const store = sctx.getIterationStore();
     const modelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
     const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
     const rawDisplayName = typeof args.displayName === 'string' ? args.displayName : undefined;
@@ -454,12 +479,28 @@ async function handleRenderMigrateHistoryAction(
       throw new Error(`Invalid or missing modelKey for migrate_history_metadata: "${modelKey}"`);
     }
 
-    const absEntry = sctx.authorizedProjects.resolveForModel(modelKey, projectId, store);
+    const absEntry = sctx.resolveAuthorizedEntryPath(modelKey, projectId);
+    const storeHandle = await sctx.resolveIterationStoreForModelAsync({
+      absEntry,
+      modelKey,
+      projectId,
+      ensureGit: Boolean(absEntry),
+    });
+    const store = storeHandle.store;
     const info = store.getModelInfo(modelKey);
     const isInline = info ? info.isInline : !absEntry;
     const displayName = rawDisplayName?.trim() || info?.displayName || 'model.scad';
 
     const migration = await store.migrateLegacyParameterMetadata(modelKey);
+    if (
+      storeHandle.isWorkspaceHistory &&
+      (migration.migratedCount > 0 || migration.missingCount > 0)
+    ) {
+      await storeHandle.commitHistoryAsync(
+        `openscad(${displayName}): migrate legacy parameter metadata`,
+        modelKey
+      );
+    }
     const { timeline } = await serverBuildTimelineMetadata({
       modelKey,
       isInline,
@@ -467,6 +508,7 @@ async function handleRenderMigrateHistoryAction(
       displayName,
       recordedIterations: migration.iterations,
       ref,
+      store,
     });
 
     ctx.transport.send({
@@ -509,7 +551,6 @@ async function handleRenderGetIterationAction(
   const start = performance.now();
   try {
     const sctx = getActionServerContext(ctx);
-    const store = sctx.getIterationStore();
     const modelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
     const iterationId = typeof args.iterationId === 'string' ? args.iterationId.trim() : '';
     const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
@@ -526,7 +567,7 @@ async function handleRenderGetIterationAction(
       throw new Error(`Invalid iterationId: "${iterationId}"`);
     }
 
-    const absEntry = sctx.authorizedProjects.resolveForModel(modelKey, projectId, store);
+    const absEntry = sctx.resolveAuthorizedEntryPath(modelKey, projectId);
     const resolvedProjectId = projectId;
 
     const loaded = await serverLoadIterationOperand({
@@ -671,7 +712,6 @@ async function handleRenderDiffIterationsAction(
   const start = performance.now();
   try {
     const sctx = getActionServerContext(ctx);
-    const store = sctx.getIterationStore();
     const modelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
     const fromIterationId =
       typeof args.fromIterationId === 'string' ? args.fromIterationId.trim() : '';
@@ -698,7 +738,7 @@ async function handleRenderDiffIterationsAction(
       throw new Error('Cannot diff an iteration against itself.');
     }
 
-    const absEntry = sctx.authorizedProjects.resolveForModel(modelKey, projectId, store);
+    const absEntry = sctx.resolveAuthorizedEntryPath(modelKey, projectId);
     const resolvedProjectId = projectId;
 
     ctx.onProgress?.(0, 3, `Checking out ${fromIterationId} and ${toIterationId} for diff`);
@@ -929,17 +969,25 @@ async function handleRenderClearIterationsAction(
 ): Promise<void> {
   try {
     const sctx = getActionServerContext(ctx);
-    const store = sctx.getIterationStore();
     const modelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
     const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
     if (!isValidModelKey(modelKey)) {
       throw new Error(`Invalid modelKey: "${modelKey}"`);
     }
+    const storeHandle = await sctx.resolveIterationStoreForModelAsync({
+      modelKey,
+      projectId,
+      ensureGit: false,
+    });
+    const store = storeHandle.store;
     if (projectId) {
       sctx.authorizedProjects.resolveForModel(modelKey, projectId, store);
     }
 
-    store.clearModel(modelKey);
+    const cleared = store.clearModel(modelKey);
+    if (cleared && storeHandle.isWorkspaceHistory) {
+      await storeHandle.commitHistoryAsync(`openscad: clear design history (${modelKey.slice(0, 8)})`, modelKey);
+    }
     sctx.deferredAssets.evictModel(modelKey);
 
     ctx.transport.send({
@@ -966,7 +1014,6 @@ async function handleRenderRestoreIterationAction(
 ): Promise<void> {
   try {
     const sctx = getActionServerContext(ctx);
-    const store = sctx.getIterationStore();
     const modelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
     const iterationId = typeof args.iterationId === 'string' ? args.iterationId.trim() : '';
     const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
@@ -983,6 +1030,13 @@ async function handleRenderRestoreIterationAction(
     if (!serverIsValidIterationId(iterationId)) {
       throw new Error(`Invalid iterationId: "${iterationId}"`);
     }
+
+    const storeHandle = await sctx.resolveIterationStoreForModelAsync({
+      modelKey,
+      projectId,
+      ensureGit: false,
+    });
+    const store = storeHandle.store;
 
     // Disk-mutating restores MUST resolve via an explicitly authorized session projectId.
     // Inline models have no file on disk and only return source text to the viewer.
@@ -1270,12 +1324,17 @@ async function handleRenderSavePinsAction(
 ): Promise<void> {
   try {
     const sctx = getActionServerContext(ctx);
-    const store = sctx.getIterationStore();
     const modelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
     const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
     if (!isValidModelKey(modelKey)) {
       throw new Error(`Invalid modelKey: "${modelKey}"`);
     }
+    const storeHandle = await sctx.resolveIterationStoreForModelAsync({
+      modelKey,
+      projectId,
+      ensureGit: false,
+    });
+    const store = storeHandle.store;
     if (projectId) {
       sctx.authorizedProjects.resolveForModel(modelKey, projectId, store);
     }
@@ -1284,6 +1343,12 @@ async function handleRenderSavePinsAction(
     }
 
     const saved = store.savePins(modelKey, args.pins);
+    if (storeHandle.isWorkspaceHistory) {
+      await storeHandle.commitHistoryAsync(
+        `openscad: save ${saved.length} spatial pin(s)`,
+        modelKey
+      );
+    }
     ctx.transport.send({
       jsonrpc: '2.0',
       id: ctx.id,
@@ -1309,7 +1374,6 @@ async function handleRenderDiffContextAction(
 ): Promise<void> {
   try {
     const sctx = getActionServerContext(ctx);
-    const store = sctx.getIterationStore();
     const modelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
     const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
     const ref = typeof args.ref === 'string' ? args.ref : 'HEAD';
@@ -1329,7 +1393,14 @@ async function handleRenderDiffContextAction(
       throw new Error('Missing required iterationIds array for get_iteration_diff_context.');
     }
 
-    const absEntry = sctx.authorizedProjects.resolveForModel(modelKey, projectId, store);
+    const absEntry = sctx.resolveAuthorizedEntryPath(modelKey, projectId);
+    const storeHandle = await sctx.resolveIterationStoreForModelAsync({
+      absEntry,
+      modelKey,
+      projectId,
+      ensureGit: false,
+    });
+    const store = storeHandle.store;
     const uniqueIds: string[] = [];
     const seen = new Set<string>();
     for (const raw of args.iterationIds) {
