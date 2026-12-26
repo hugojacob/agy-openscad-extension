@@ -51,7 +51,20 @@ agy-openscad-extension/
 │       └── DejaVu*.ttf              # DejaVu Sans/Bold/Serif/Mono for text() in WASM
 ├── src/
 │   ├── mcp-app/                     # Node.js MCP server & MCP App UI controller
-│   │   ├── server.ts                # Stdio JSON-RPC 2.0 MCP server + tool & action dispatch
+│   │   ├── server.ts                # Thin stdio CLI entrypoint (cwd guard, readline loop, bounded concurrency, graceful drain)
+│   │   ├── transport.ts             # Strict JSON-RPC 2.0 line parser (-32700/-32600/-32602), EPIPE/backpressure/drain JsonRpcTransport
+│   │   ├── protocolValidation.ts    # Explicit MCP protocolVersion negotiation & centralized inputSchema argument validation
+│   │   ├── toolsSchema.ts           # SERVER_INFO, VIEWER_RESOURCE_URI, MCP_TOOLS definitions & tool annotations
+│   │   ├── requestRouter.ts         # Decoupled testable createMcpServerHandler() JSON-RPC & tools/call router
+│   │   ├── renderActions.ts         # Decomposed per-action handlers for render_scad (export, restore, diff, history, pins, snapshot, cancel)
+│   │   ├── previewService.ts        # Modular evaluateScad preview/render pipeline (deduped Git HEAD, setImmediate OFF parse yield)
+│   │   ├── diffService.ts           # Modular evaluateScadDiff, 3-way CSG/3MF/SVG computation & iteration operand loader
+│   │   ├── exportService.ts         # Modular evaluateScadExport (WASM-first STL/3MF/OBJ/OFF/SVG/DXF/CSG, async Git root, atomic writes)
+│   │   ├── pathSecurity.ts          # Unified containment & symlink verification, writeFileAtomicSafe, async bundle caps & true-LRU AuthorizedProjectRegistry
+│   │   ├── gitSource.ts             # Non-blocking async Git subprocess helpers & unified loadGitRefBundleAsync
+│   │   ├── deferredAssets.ts        # Bounded LRU deferred mesh cache & inline 750 KiB diff budget
+│   │   ├── wasmRuntime.ts           # WASM pool/store singletons, font loader, 2D fallback & async timeline metadata builder
+│   │   ├── standaloneHtml.ts        # In-memory cached viewer.html loader & atomic standalone HTML writer
 │   │   ├── iterationStore.ts        # Disk-persisted 50/model, 100 MiB FIFO iteration, pin & displayName-lookup store (${PLUGIN_DATA}/iterations)
 │   │   ├── snapshotStore.ts         # PNG validation (magic/IHDR/1 MiB) & FIFO-20 non-repo store
 │   │   ├── wasmEngine.ts            # Parallel 3-worker WasmWorkerPool, 3-way CSG/2D SVG diff & SHA-256 LRU cache
@@ -90,6 +103,7 @@ agy-openscad-extension/
 │   ├── offParser.test.ts
 │   ├── openscadParser.test.ts
 │   ├── rendererDiffContract.test.ts # WebGL2 3-channel X-Ray diff, multi-mesh pick, Viewer2D sanitizer & CSS contracts
+│   ├── serverModules.test.ts        # Direct unit tests for modular transport, protocolValidation, pathSecurity, gitSource, deferredAssets, standaloneHtml & requestRouter
 │   ├── spatialPins.test.ts          # Spatial pin projection, occlusion, prompt formatting & FIFO-20 store tests
 │   ├── svgMeasure.test.ts           # 2D SVG compound-path parsing, OpenSCAD Y-inversion, circle fit & X/Y axis lock tests
 │   ├── viewCube.test.ts             # 26-region ViewCube topology, orthonormal CSS matrix3d, 0% dead-zone ray-AABB & triad tests
@@ -206,13 +220,20 @@ agy plugin install ./antigravity-plugin
 - **Design Mockups on Issues**: Whenever designing a new feature, attach the design mockups or screenshots of them to the corresponding GitHub Issue in a `## Design Mockups` section.
 - **Asset Hosting (`docs-assets` orphan branch)**: Store PR screenshots and issue mockup PNGs on the dedicated orphan branch `docs-assets` (under `prs/pr-<N>/` and `issues/issue-<N>/`) via a temporary `git worktree` and reference them using immutable commit-SHA `https://raw.githubusercontent.com/hugojacob/agy-openscad-extension/<SHA>/...` URLs so binary assets never bloat `master` or pollute PR code diffs.
 
+### MCP Audit Gate (Target Bar: 9.50 / 10.00)
+- **Mandatory Trigger**: Every time a change creates, modifies, or deletes any MCP App file (`src/mcp-app/**`, `antigravity-plugin/mcp_config.json`, `antigravity-plugin/plugin.json`, or MCP bundling/transport logic in `scripts/build-plugin.mjs`), the agent **MUST** invoke the `mcp-audit` skill (`lookup_skill("mcp-audit")` / `.agent/skills/mcp-audit/SKILL.md`) before opening or finalizing the PR.
+- **Quality Bar (`9.50 / 10.00`)**:
+  - The target quality bar for the MCP implementation is **9.50 / 10.00** across the 8 weighted dimensions defined in `mcp-audit`.
+  - **No Score Regressions**: No PR may lower the overall score or any individual dimension score below the recorded baseline (`8.11 / 10.00` as of PR #85).
+  - **PR Reporting & Gap Closure**: Include an `## MCP Audit` section in every MCP-touching PR description containing the 8-dimension scorecard, overall score, delta vs. the prior baseline, and remaining action items while the score is below **9.50 / 10.00**. Once the codebase reaches **≥ 9.50 / 10.00**, any PR that drops below **9.50** must be remediated before merge.
+
 ### Versioning & Tag Convention (IMPORTANT)
 - **Current baseline version**: `1.9.0`.
 - **Plain SemVer tags ONLY — NO `v` prefix**: Use `1.0.0`, `1.0.1`, `1.1.0`, `2.0.0`, etc. (Do **not** tag `v1.0.0`.)
 - Keep the version synchronized in **all 4 places** before releasing:
   1. `package.json` (`"version"`)
   2. `antigravity-plugin/plugin.json` (`"version"`)
-  3. `src/mcp-app/server.ts` (`SERVER_INFO.version`)
+  3. `src/mcp-app/toolsSchema.ts` (`SERVER_INFO.version`)
   4. `src/mcp-app/viewer.ts` (`appInfo.version` in `ui/initialize`)
   *(Also update the release example in `README.md` when cutting major/minor releases.)*
 

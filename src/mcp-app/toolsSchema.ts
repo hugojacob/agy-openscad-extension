@@ -1,0 +1,442 @@
+// Copyright (c) 2026 Hugo Drumond Jacob
+// SPDX-License-Identifier: MIT
+// Licensed under the MIT License. See LICENSE for details.
+
+import type { ToolInputSchema } from './protocolValidation.ts';
+
+export const VIEWER_RESOURCE_URI = 'ui://openscad/viewer.html';
+export const SERVER_INFO = { name: 'openscad-preview', version: '1.9.0' };
+
+export interface ToolAnnotations {
+  readOnlyHint: boolean;
+  destructiveHint: boolean;
+  idempotentHint: boolean;
+  openWorldHint: boolean;
+}
+
+export interface ToolDefinition {
+  name: string;
+  description: string;
+  inputSchema: ToolInputSchema;
+  annotations: ToolAnnotations;
+  _meta?: Record<string, unknown>;
+}
+
+export const MCP_TOOLS: readonly ToolDefinition[] = [
+  {
+    name: 'preview_openscad',
+    description:
+      'Render an OpenSCAD (.scad) file or inline code snippet using OpenSCAD WASM (Manifold backend), record the iteration in the per-model timeline, and display an interactive 3D/2D preview in the Antigravity side panel (or generate a standalone HTML preview with embedded timeline in non-UI CLI clients).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filePath: {
+          type: 'string',
+          description: 'Path to a .scad file in the workspace to render.',
+        },
+        code: {
+          type: 'string',
+          description: 'Inline OpenSCAD source code to render (used when filePath is omitted).',
+        },
+        displayName: {
+          type: 'string',
+          description: 'Optional display title for inline snippets.',
+        },
+        changeDescription: {
+          type: 'string',
+          maxLength: 200,
+          description:
+            'Brief summary (200 chars max) of what changed in this revision; displayed in the Design History & Diff panel. If omitted, a compact fallback summary is auto-generated.',
+        },
+        backend: {
+          type: 'string',
+          enum: ['manifold', 'cgal'],
+          default: 'manifold',
+          description: 'OpenSCAD geometry backend.',
+        },
+        overrides: {
+          type: 'object',
+          description: 'Optional Customizer parameter overrides passed as -D key=value.',
+        },
+        outputHtmlPath: {
+          type: 'string',
+          description:
+            'Optional path to write a self-contained interactive HTML 3D/2D preview file. Automatically written to a temporary directory in non-UI clients (such as Antigravity CLI).',
+        },
+        timeoutMs: {
+          type: 'number',
+          description:
+            'Optional render timeout override in milliseconds (defaults to OPENSCAD_RENDER_TIMEOUT_MS or 30000).',
+        },
+      },
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    _meta: {
+      ui: {
+        resourceUri: VIEWER_RESOURCE_URI,
+      },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          {
+            type: 'aux_pane',
+            title: 'OpenSCAD Preview',
+          },
+        ],
+      },
+    },
+  },
+  {
+    name: 'diff_openscad',
+    description:
+      'Render a visual 3-way CSG / 2D SVG geometry diff (unchanged neutral slate, added green, removed ghost red; automatic 2-mesh overlay fallback on non-manifold meshes) comparing a working-tree .scad file against a Git ref (default: HEAD) or comparing inline beforeCode and afterCode snippets.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filePath: {
+          type: 'string',
+          description: 'Path to a tracked .scad file in a Git repository to diff against ref.',
+        },
+        ref: {
+          type: 'string',
+          default: 'HEAD',
+          description: 'Git ref to compare against (e.g., HEAD, HEAD~1, main).',
+        },
+        beforeCode: {
+          type: 'string',
+          description: 'Inline OpenSCAD source for the Before model (used when filePath is omitted).',
+        },
+        afterCode: {
+          type: 'string',
+          description: 'Inline OpenSCAD source for the After/Working model (used when filePath is omitted).',
+        },
+        projectId: {
+          type: 'string',
+          description: 'Opaque project ID supplied by the MCP App viewer when clicking Diff HEAD.',
+        },
+        displayName: {
+          type: 'string',
+          description: 'Optional display title.',
+        },
+        backend: {
+          type: 'string',
+          enum: ['manifold', 'cgal'],
+          default: 'manifold',
+          description: 'OpenSCAD geometry backend.',
+        },
+        overrides: {
+          type: 'object',
+          description: 'Optional Customizer parameter overrides passed as -D key=value.',
+        },
+        computationMode: {
+          type: 'string',
+          enum: ['csg3', 'overlay'],
+          default: 'csg3',
+          description:
+            'Diff computation mode (default csg3 for exact 3-way Manifold CSG / 2D SVG diff with automatic overlay fallback).',
+        },
+        outputHtmlPath: {
+          type: 'string',
+          description:
+            'Optional path to write a self-contained interactive HTML 3D diff preview file.',
+        },
+        requestKey: {
+          type: 'string',
+          description: 'Optional request identifier for targeted cancellation.',
+        },
+        supersedeKey: {
+          type: 'string',
+          description: 'Optional key to supersede older in-flight diff requests.',
+        },
+        timeoutMs: {
+          type: 'number',
+          description: 'Optional render timeout override in milliseconds.',
+        },
+      },
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    _meta: {
+      ui: {
+        resourceUri: VIEWER_RESOURCE_URI,
+      },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          {
+            type: 'aux_pane',
+            title: 'OpenSCAD 3D Diff',
+          },
+        ],
+      },
+    },
+  },
+  {
+    name: 'export_openscad',
+    description:
+      "Export an OpenSCAD (.scad) file or inline code directly to STL (binary/ASCII), 3MF, OBJ, OFF, SVG, DXF, or CSG using the plugin's bundled OpenSCAD 2026.11 WebAssembly (Manifold) engine. ALWAYS call this tool right away when the user asks to export a model — do NOT search for, check for, or invoke a local openscad CLI installation unless the user explicitly asks to use a local OpenSCAD installation.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filePath: {
+          type: 'string',
+          description: 'Path to a .scad file in the workspace to export.',
+        },
+        code: {
+          type: 'string',
+          description: 'Inline OpenSCAD source code to export (used when filePath is omitted).',
+        },
+        displayName: {
+          type: 'string',
+          description: 'Optional base filename/title for inline snippets (default: model.scad).',
+        },
+        format: {
+          type: 'string',
+          enum: ['stl', 'binstl', 'asciistl', '3mf', 'obj', 'off', 'svg', 'dxf', 'csg'],
+          default: 'stl',
+          description:
+            'Output manufacturing/CAD format (default: stl, which exports binary STL). Supported 3D formats: stl/binstl, asciistl, 3mf, obj, off, csg. Supported 2D formats: svg, dxf.',
+        },
+        outputPath: {
+          type: 'string',
+          description:
+            'Optional destination file path with an extension matching format. Relative paths resolve next to filePath (within the workspace/Git root) or inside the plugin exports directory for inline code. Defaults to <modelStem>_<version>[_<view>].<ext> (for example, file_v1.stl or file_v1_print_plate.stl when a view parameter is present).',
+        },
+        versionLabel: {
+          type: 'string',
+          description:
+            'Optional version suffix (for example, "v1", "v2", "3", or "HEAD") appended to the default filename <modelStem>_<version>.<ext> when outputPath is omitted. Defaults to the latest recorded Design History version (or "v1" if unrecorded).',
+        },
+        overwrite: {
+          type: 'boolean',
+          default: false,
+          description:
+            'Whether to replace an existing file at outputPath (default: false; when false and the destination file already exists, appends _YYYYMMDD_hhmmss before the extension, e.g. file_v1_20261225_211652.stl).',
+        },
+        backend: {
+          type: 'string',
+          enum: ['manifold', 'cgal'],
+          default: 'manifold',
+          description: 'OpenSCAD WASM geometry backend.',
+        },
+        overrides: {
+          type: 'object',
+          description:
+            'Optional Customizer parameter overrides passed as -D key=value (for example, { "view": "print_plate" }).',
+        },
+        exportOptions: {
+          type: 'object',
+          description:
+            'Optional format-specific OpenSCAD -O export options. For 3mf: unit, colorMode, materialType, decimalPrecision, addMetaData, title, designer, description. For svg: fill, fillColor, stroke, strokeColor, strokeWidth.',
+        },
+        timeoutMs: {
+          type: 'number',
+          description:
+            'Optional export timeout override in milliseconds (defaults to OPENSCAD_RENDER_TIMEOUT_MS or 30000).',
+        },
+      },
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: 'view_scad_file',
+    description:
+      '[Internal MCP App viewer helper — agents should call preview_openscad] Custom Antigravity file viewer for .scad files.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        file: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' },
+            resourceUri: { type: 'string' },
+          },
+          required: ['name', 'resourceUri'],
+        },
+      },
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    _meta: {
+      ui: {
+        resourceUri: VIEWER_RESOURCE_URI,
+        visibility: ['app'],
+      },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          {
+            type: 'file',
+            title: 'OpenSCAD 3D Viewer',
+            extensions: ['.scad'],
+          },
+        ],
+      },
+    },
+  },
+  {
+    name: 'render_scad',
+    description:
+      '[Internal MCP App viewer helper — agents should call preview_openscad] App-only consolidated helper tool for rendering, exporting STL/CAD files to the authorized workspace, cancelling renders, saving annotated PNG snapshots, and managing persisted per-model iteration timelines, diffs, pins, and restore operations from the MCP App viewer.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: [
+            'render',
+            'export',
+            'cancel',
+            'save_snapshot',
+            'list_iterations',
+            'get_iteration',
+            'diff_iterations',
+            'clear_iterations',
+            'restore_iteration',
+            'save_pins',
+            'get_iteration_diff_context',
+            'migrate_history_metadata',
+          ],
+          default: 'render',
+          description: 'Viewer operation to execute.',
+        },
+        code: { type: 'string' },
+        projectId: { type: 'string' },
+        displayName: { type: 'string' },
+        changeDescription: {
+          type: 'string',
+          maxLength: 200,
+          description:
+            'Optional brief summary (200 chars max) of this revision when recordTrigger is set.',
+        },
+        backend: { type: 'string', enum: ['manifold', 'cgal'] },
+        overrides: { type: 'object' },
+        exportFormat: {
+          type: 'string',
+          enum: ['off', 'stl', 'binstl', 'asciistl', '3mf', 'obj', 'svg', 'dxf', 'csg'],
+        },
+        versionLabel: {
+          type: 'string',
+          description:
+            'When action is export, optional version suffix (e.g. "v1", "v2", "HEAD") for the derived filename <modelStem>_<version>.<ext>.',
+        },
+        overwrite: {
+          type: 'boolean',
+          description:
+            'When action is export, whether to replace an existing sibling export file (default: false; appends _YYYYMMDD_hhmmss before the extension if the file already exists).',
+        },
+        requireWorkspace: {
+          type: 'boolean',
+          description:
+            'When action is export without an authorized workspace file, report needsWorkspacePath instead of writing to the plugin exports fallback directory.',
+        },
+        deferredMeshId: { type: 'string' },
+        pngBase64: {
+          type: 'string',
+          description: 'Base64-encoded PNG image (<= 1 MiB) when action is save_snapshot.',
+        },
+        requestKey: { type: 'string' },
+        supersedeKey: { type: 'string' },
+        timeoutMs: { type: 'number' },
+        recordTrigger: {
+          type: 'string',
+          enum: ['manual', 'customizer_save'],
+          description:
+            'Records this render into the model iteration timeline (manual Render click or Customizer Save). Omit for live slider drags and view_scad_file.',
+        },
+        iterationLabel: {
+          type: 'string',
+          description:
+            'Optional iteration or diff range label (e.g. "v2", "v3-v8") for snapshot filename tagging when action is save_snapshot.',
+        },
+        modelKey: {
+          type: 'string',
+          description: '64-hex SHA-256 model timeline identifier.',
+        },
+        iterationId: {
+          type: 'string',
+          description:
+            'Iteration identifier (e.g. "iter_0001_..." or "git_head") for get_iteration, restore_iteration, or export.',
+        },
+        fromIterationId: {
+          type: 'string',
+          description: 'Baseline iteration identifier (or "git_head") for diff_iterations.',
+        },
+        toIterationId: {
+          type: 'string',
+          description: 'Target iteration identifier (or "git_head") for diff_iterations.',
+        },
+        mode: {
+          type: 'string',
+          enum: ['overlay', 'csg3'],
+          default: 'csg3',
+          description:
+            'Diff mode for diff_iterations ("overlay" for instant drag preview, "csg3" for exact 3-way CSG / 2D SVG diff).',
+        },
+        ref: {
+          type: 'string',
+          default: 'HEAD',
+          description: 'Optional Git ref when resolving git_head baseline.',
+        },
+        expectedCurrentDepsSha256: {
+          type: 'string',
+          description: 'Expected current depsSha256 for disk drift guard during restore_iteration.',
+        },
+        force: {
+          type: 'boolean',
+          description:
+            'Bypass drift guard during restore_iteration after explicit user confirmation.',
+        },
+        pins: {
+          type: 'array',
+          description: 'Unified cross-iteration SpatialPin[] list to persist when action is save_pins.',
+        },
+        iterationIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Historical iteration IDs to diff against targetIterationId when action is get_iteration_diff_context.',
+        },
+        targetIterationId: {
+          type: 'string',
+          description:
+            'Optional target iteration ID for get_iteration_diff_context (defaults to latest recorded iteration).',
+        },
+        maxChars: {
+          type: 'number',
+          description: 'Optional per-diff character budget for get_iteration_diff_context.',
+        },
+      },
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    _meta: {
+      ui: {
+        visibility: ['app'],
+      },
+    },
+  },
+];
+
+export function findToolDefinition(name: string): ToolDefinition | undefined {
+  return MCP_TOOLS.find((tool) => tool.name === name);
+}
