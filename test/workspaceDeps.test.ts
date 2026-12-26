@@ -757,6 +757,26 @@ test('version history restore_iteration checks out all dependencies (text + bina
   transport.dispose();
 });
 
+test('viewer.ts handleRestoreSelectedIteration uses non-blocking checkout banner and never blocks viewport with setSpinner(true)', () => {
+  const viewerSrc = readFileSync(resolve(REPO_ROOT, 'src/mcp-app/viewer.ts'), 'utf8');
+  const restoreFnMatch = viewerSrc.match(
+    /async function handleRestoreSelectedIteration\b[\s\S]{0,6500}\n\}/
+  );
+  assert.ok(restoreFnMatch, 'src/mcp-app/viewer.ts must define handleRestoreSelectedIteration');
+  assert.ok(
+    !restoreFnMatch[0].includes('setSpinner(true'),
+    'handleRestoreSelectedIteration must never block the 3D/2D viewport with setSpinner(true)'
+  );
+  assert.ok(
+    restoreFnMatch[0].includes('setCheckoutProgressBanner(true'),
+    'handleRestoreSelectedIteration must display non-blocking checkout progress banner'
+  );
+  assert.ok(
+    restoreFnMatch[0].includes("requestServerRender(true, 'manual', restoreDesc, true)"),
+    'post-checkout re-render must stay non-blocking'
+  );
+});
+
 test.after(async () => {
   await disposeWasmPool();
   if (PREV_PLUGIN_ROOT === undefined) delete process.env.PLUGIN_ROOT;

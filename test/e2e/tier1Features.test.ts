@@ -618,21 +618,31 @@ describe('Tier 1 — Area 1B: Model Scoping, Git HEAD, Persistence & Restore', (
     assert.equal(readFileSync(entryPath, 'utf8'), entryV1, 'entry file must match v1 verbatim');
     assert.equal(readFileSync(dimsPath, 'utf8'), dimsV1, 'included dependency must be checked out to v1 verbatim');
 
-    // Verify viewer.html implements non-blocking checkout feedback (never blocks viewport with #spinner)
+    // Verify built viewer.html implements non-blocking checkout feedback (bundler & minify-safe contracts)
     const resources = await mcp.readResource('ui://openscad/viewer.html');
     const viewerHtml = String(resources[0]?.text ?? '');
     assert.ok(viewerHtml.includes('id="history-checkout-banner"'), 'viewer must include #history-checkout-banner');
     assert.ok(viewerHtml.includes('id="hud-checkout-pill"'), 'viewer must include non-blocking #hud-checkout-pill');
-    assert.match(viewerHtml, /\.hud-checkout-pill[\s\S]{0,400}pointer-events:\s*none/, '#hud-checkout-pill must have pointer-events: none');
-    const restoreFnMatch = viewerHtml.match(/async function handleRestoreSelectedIteration\b[\s\S]{0,5500}\n\}/);
-    assert.ok(restoreFnMatch, 'viewer.html must include handleRestoreSelectedIteration');
-    assert.ok(
-      !restoreFnMatch[0].includes('setSpinner(true'),
-      'handleRestoreSelectedIteration must NOT block the UI with setSpinner(true)'
+    assert.match(
+      viewerHtml,
+      /\.hud-checkout-pill[\s\S]{0,400}pointer-events:\s*none/,
+      '#hud-checkout-pill must have pointer-events: none so viewport clicks pass through'
     );
     assert.ok(
-      restoreFnMatch[0].includes('setCheckoutProgressBanner(true'),
-      'handleRestoreSelectedIteration must show non-blocking checkout status to the user'
+      viewerHtml.includes('Checking out '),
+      'viewer must show explicit checkout status text to the user'
+    );
+    assert.ok(
+      viewerHtml.includes('and its dependencies'),
+      'viewer must inform the user that revision dependencies are being checked out'
+    );
+    assert.ok(
+      viewerHtml.includes('checking-out'),
+      'viewer must style the restore button with an inline checking-out state'
+    );
+    assert.ok(
+      !viewerHtml.includes('Restoring '),
+      'viewer must not fall back to the legacy blocking "Restoring ..." full-screen spinner copy'
     );
   });
 });
