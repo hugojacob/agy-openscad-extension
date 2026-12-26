@@ -354,6 +354,10 @@ const historyReadoutTo = document.getElementById('history-readout-to') as HTMLSp
 const historySingleReadout = document.getElementById('history-single-readout') as HTMLDivElement | null;
 const historyMigrationBanner = document.getElementById('history-migration-banner') as HTMLDivElement | null;
 const historyMigrationText = document.getElementById('history-migration-text') as HTMLSpanElement | null;
+const historyCheckoutBanner = document.getElementById('history-checkout-banner') as HTMLDivElement | null;
+const historyCheckoutText = document.getElementById('history-checkout-text') as HTMLSpanElement | null;
+const hudCheckoutPill = document.getElementById('hud-checkout-pill') as HTMLDivElement | null;
+const hudCheckoutText = document.getElementById('hud-checkout-text') as HTMLSpanElement | null;
 const historyDiffNotes = document.getElementById('history-diff-notes') as HTMLDivElement | null;
 const timelineRangeBadge = document.getElementById('timeline-range-badge') as HTMLSpanElement | null;
 const timelineFollowPill = document.getElementById('timeline-follow-pill') as HTMLButtonElement | null;
@@ -538,6 +542,8 @@ let pendingNewIterationId: string | null = null;
 let activeIterationId: string | null = null;
 let latestRecordedDepsSha256: string | null = null;
 let restoreDriftPendingIterId: string | null = null;
+let isCheckingOutIteration = false;
+let checkoutTargetLabel: string | null = null;
 let timelineDraggingThumb: 'from' | 'to' | null = null;
 let timelineDragSelection: TimelineSelection | null = null;
 const standaloneTimelineMap = new Map<string, StandaloneTimelineEntry>();
@@ -3642,12 +3648,17 @@ function renderTimelineBar(scrollToActive = false): void {
 
   if (btnTimelineRestore) {
     const restorable = getRestorableIteration(effectiveSel);
-    btnTimelineRestore.classList.toggle('hidden', !restorable);
-    if (!restorable || restoreDriftPendingIterId !== restorable.id) {
+    btnTimelineRestore.classList.toggle('hidden', !restorable && !isCheckingOutIteration);
+    if (isCheckingOutIteration) {
+      updateCheckoutRestoreButtonState();
+    } else if (!restorable || restoreDriftPendingIterId !== restorable.id) {
       restoreDriftPendingIterId = null;
+      btnTimelineRestore.disabled = false;
+      btnTimelineRestore.classList.remove('checking-out');
+      btnTimelineRestore.removeAttribute('aria-busy');
       if (restorable) {
         btnTimelineRestore.textContent = `Restore ${restorable.label}`;
-        btnTimelineRestore.title = `Restore ${currentDisplayName} to ${restorable.label}`;
+        btnTimelineRestore.title = `Checkout ${currentDisplayName} and its dependencies to ${restorable.label}`;
       }
     }
   }
@@ -4125,8 +4136,57 @@ async function loadIterationDiff(
   }
 }
 
+function updateCheckoutRestoreButtonState(): void {
+  if (!btnTimelineRestore) return;
+  btnTimelineRestore.disabled = isCheckingOutIteration;
+  btnTimelineRestore.classList.toggle('checking-out', isCheckingOutIteration);
+  btnTimelineRestore.setAttribute('aria-busy', String(isCheckingOutIteration));
+  if (isCheckingOutIteration) {
+    btnTimelineRestore.textContent = '';
+    const spin = document.createElement('span');
+    spin.className = 'btn-inline-spinner';
+    spin.setAttribute('aria-hidden', 'true');
+    btnTimelineRestore.append(spin, document.createTextNode('Checking out…'));
+    btnTimelineRestore.title = `Checking out ${checkoutTargetLabel ?? 'selected version'} and its dependencies in background…`;
+  }
+}
+
+function setCheckoutProgressBanner(active: boolean, label?: string, message?: string): void {
+  isCheckingOutIteration = active;
+  checkoutTargetLabel = active ? (label ?? checkoutTargetLabel) : null;
+  const displayLabel = label ?? checkoutTargetLabel ?? 'version';
+  const bannerMsg =
+    message || `Checking out ${displayLabel} and its dependencies in background…`;
+  const pillMsg = message || `Checking out ${displayLabel}…`;
+
+  if (historyCheckoutBanner) {
+    historyCheckoutBanner.classList.toggle('hidden', !active);
+  }
+  if (historyCheckoutText && active) {
+    historyCheckoutText.textContent = bannerMsg;
+  }
+  if (hudCheckoutPill) {
+    hudCheckoutPill.classList.toggle('hidden', !active);
+  }
+  if (hudCheckoutText && active) {
+    hudCheckoutText.textContent = pillMsg;
+  }
+  if (active) {
+    updateCheckoutRestoreButtonState();
+  } else if (btnTimelineRestore) {
+    btnTimelineRestore.disabled = false;
+    btnTimelineRestore.classList.remove('checking-out');
+    btnTimelineRestore.removeAttribute('aria-busy');
+    const restorable = getRestorableIteration(timelineSelection);
+    if (restorable && restoreDriftPendingIterId !== restorable.id) {
+      btnTimelineRestore.textContent = `Restore ${restorable.label}`;
+      btnTimelineRestore.title = `Checkout ${currentDisplayName} and its dependencies to ${restorable.label}`;
+    }
+  }
+}
+
 async function handleRestoreSelectedIteration(): Promise<void> {
-  if (isStandaloneMode || !currentModelKey) return;
+  if (isStandaloneMode || !currentModelKey || isCheckingOutIteration) return;
   const iter = getRestorableIteration(timelineSelection);
   if (!iter) return;
   const iterId = iter.id;
@@ -4135,9 +4195,10 @@ async function handleRestoreSelectedIteration(): Promise<void> {
   );
 
   // Direct .scad file open (view_scad_file): fetch historical source & write via host resource write
+  // Runs completely non-blocking without covering the 3D viewport with #spinner.
   if (!currentProjectId && currentFileUri && canWriteFile) {
     const gen = ++renderGeneration;
-    setSpinner(true, `Restoring ${iter.label}...`, false);
+    setCheckoutProgressBanner(true, iter.label, `Checking out ${iter.label} in background…`);
     try {
       const iterRes = await rpcRequest('tools/call', {
         name: 'render_scad',
@@ -4150,8 +4211,7 @@ async function handleRestoreSelectedIteration(): Promise<void> {
       if (gen !== renderGeneration) return;
       const iterSc = iterRes.structuredContent as RenderPayload | undefined;
       if (!iterSc?.ok || typeof iterSc.sourceCode !== 'string') {
-        setSpinner(false);
-        renderConsoleLogs([], `Restore failed: could not load source for ${iter.label}.`);
+        renderConsoleLogs([], `Checkout failed: could not load source for ${iter.label}.`);
         return;
       }
       await rpcRequest('com.google.antigravity/resources/write', {
@@ -4163,22 +4223,28 @@ async function handleRestoreSelectedIteration(): Promise<void> {
       customizerOverrides = { ...(iterSc.overrides ?? {}) };
       liveCustomizerOverrides = { ...customizerOverrides };
       customizerSchemaKey = '';
-      setSpinner(false);
       renderConsoleLogs([
-        { severity: 'info', message: `Restored ${currentDisplayName} to ${iter.label}.` },
+        { severity: 'info', message: `Checked out ${currentDisplayName} to ${iter.label}.` },
       ]);
-      await requestServerRender(true, 'manual', restoreDesc);
+      setCheckoutProgressBanner(true, iter.label, `Re-rendering checked-out ${iter.label}…`);
+      await requestServerRender(true, 'manual', restoreDesc, true);
     } catch (err) {
       if (gen !== renderGeneration) return;
-      setSpinner(false);
-      renderConsoleLogs([], `Restore failed: ${err instanceof Error ? err.message : String(err)}`);
+      renderConsoleLogs([], `Checkout failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setCheckoutProgressBanner(false);
     }
     return;
   }
 
   const force = restoreDriftPendingIterId === iterId;
   const gen = ++renderGeneration;
-  setSpinner(true, `Restoring ${iter.label}...`, false);
+  // Run completely non-blocking: keep the 3D viewport interactive while showing checkout progress
+  setCheckoutProgressBanner(
+    true,
+    iter.label,
+    `Checking out ${iter.label} and its dependencies…`
+  );
   try {
     const res = await rpcRequest('tools/call', {
       name: 'render_scad',
@@ -4192,7 +4258,6 @@ async function handleRestoreSelectedIteration(): Promise<void> {
       },
     });
     if (gen !== renderGeneration) return;
-    setSpinner(false);
     const sc = res.structuredContent as
       | {
           ok?: boolean;
@@ -4200,6 +4265,8 @@ async function handleRestoreSelectedIteration(): Promise<void> {
           driftDetected?: boolean;
           currentDepsSha256?: string;
           sourceCode?: string;
+          restoredFiles?: string[];
+          restoredFileCount?: number;
           overrides?: Record<string, ParameterValue>;
           parameterState?: Record<string, ParameterValue>;
           message?: string;
@@ -4211,7 +4278,7 @@ async function handleRestoreSelectedIteration(): Promise<void> {
       if (btnTimelineRestore) {
         btnTimelineRestore.textContent = `Confirm Restore ${iter.label}?`;
         btnTimelineRestore.title =
-          sc.message || 'Workspace file changed on disk — click again to force restore';
+          sc.message || 'Workspace files changed on disk — click again to force checkout';
       }
       renderConsoleLogs(
         [
@@ -4219,7 +4286,7 @@ async function handleRestoreSelectedIteration(): Promise<void> {
             severity: 'warning',
             message:
               sc.message ||
-              `Workspace file changed since last render — click "Confirm Restore ${iter.label}?" to overwrite.`,
+              `Workspace files changed since last render — click "Confirm Restore ${iter.label}?" to overwrite.`,
           },
         ]
       );
@@ -4234,17 +4301,27 @@ async function handleRestoreSelectedIteration(): Promise<void> {
       customizerOverrides = { ...(sc.overrides ?? {}) };
       liveCustomizerOverrides = { ...customizerOverrides };
       customizerSchemaKey = '';
-      renderConsoleLogs([
-        { severity: 'info', message: sc.message || `Restored ${currentDisplayName} to ${iter.label}.` },
-      ]);
-      await requestServerRender(true, 'manual', restoreDesc);
+      const fileCount = sc.restoredFileCount ?? sc.restoredFiles?.length ?? 1;
+      const doneMsg =
+        sc.message ||
+        (fileCount > 1
+          ? `Checked out ${currentDisplayName} to ${iter.label} (${fileCount} files).`
+          : `Checked out ${currentDisplayName} to ${iter.label}.`);
+      renderConsoleLogs([{ severity: 'info', message: doneMsg }]);
+      setCheckoutProgressBanner(
+        true,
+        iter.label,
+        `Re-rendering checked-out ${iter.label}${fileCount > 1 ? ` (${fileCount} files)` : ''}…`
+      );
+      await requestServerRender(true, 'manual', restoreDesc, true);
     } else if (sc?.message) {
       renderConsoleLogs([], sc.message);
     }
   } catch (err) {
     if (gen !== renderGeneration) return;
-    setSpinner(false);
-    renderConsoleLogs([], `Restore failed: ${err instanceof Error ? err.message : String(err)}`);
+    renderConsoleLogs([], `Checkout failed: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    setCheckoutProgressBanner(false);
   }
 }
 
@@ -5359,13 +5436,16 @@ function buildRenderArgs(
 async function requestServerRender(
   preserveCamera: boolean,
   recordTrigger?: 'manual' | 'customizer_save',
-  changeDescription?: string
+  changeDescription?: string,
+  nonBlocking = false
 ): Promise<void> {
   if (!currentProjectId && !currentSourceCode) return;
   const gen = ++renderGeneration;
   const reqKey = `req_${gen}`;
   activeRequestKey = reqKey;
-  setSpinner(true, `Rendering ${currentDisplayName}...`, true);
+  if (!nonBlocking) {
+    setSpinner(true, `Rendering ${currentDisplayName}...`, true);
+  }
   try {
     const res = await rpcRequest('tools/call', {
       name: 'render_scad',
@@ -5379,12 +5459,14 @@ async function requestServerRender(
     const sc = res.structuredContent as RenderPayload | undefined;
     if (sc) {
       applyRenderResult(sc, preserveCamera);
-    } else {
+    } else if (!nonBlocking) {
       setSpinner(false);
     }
   } catch (err) {
     if (gen !== renderGeneration) return;
-    setSpinner(false);
+    if (!nonBlocking) {
+      setSpinner(false);
+    }
     showEmptyState('Render Error', err instanceof Error ? err.message : String(err));
   }
 }

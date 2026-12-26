@@ -2,12 +2,16 @@
 // SPDX-License-Identifier: MIT
 // Licensed under the MIT License. See LICENSE for details.
 
-import { basename, dirname } from 'node:path';
+import { mkdir, realpath } from 'node:fs/promises';
+import { basename, dirname, resolve } from 'node:path';
 import {
   buildIterationParameterSnapshot,
   isDiffableIteration,
 } from '../shared/iterationHistory.ts';
-import { parseCustomizerParameters } from '../shared/openscadParser.ts';
+import {
+  normalizeVirtualPath,
+  parseCustomizerParameters,
+} from '../shared/openscadParser.ts';
 import type {
   DiffComputationMode,
   ParameterValue,
@@ -25,7 +29,7 @@ import { evaluateScadExport } from './exportService.ts';
 import { loadGitRefBundleAsync, readFileAtGitRefAsync } from './gitSource.ts';
 import { computeModelKey, isValidIterationId, isValidModelKey } from './iterationStore.ts';
 import {
-  collectLocalFileBundle,
+  resolveContainedTargetPath,
   sanitizeOverrides,
   writeFileAtomicSafeAsync,
 } from './pathSecurity.ts';
@@ -41,6 +45,10 @@ import {
   serverBuildTimelineMetadata,
   serverIsValidIterationId,
 } from './wasmRuntime.ts';
+import {
+  collectWorkspaceProjectBundleAsync,
+  resolveWorkspaceRootAsync,
+} from './workspaceDeps.ts';
 
 const RENDER_ACTIONS_MAX_DIFF_CONTEXT_IDS = 16;
 
@@ -984,6 +992,8 @@ async function handleRenderRestoreIterationAction(
     let targetSource = '';
     let targetLabel = iterationId;
     let targetDepsSha256 = '';
+    let targetEntryFile = absEntry ? basename(absEntry) : 'main.scad';
+    let targetFiles: WorkspaceFilePayload[] = [];
     let targetOverrides: Record<string, ParameterValue> = {};
     let targetParameterState: Record<string, ParameterValue> = {};
 
@@ -993,15 +1003,21 @@ async function handleRenderRestoreIterationAction(
           'Cannot restore git_head without an authorized workspace session projectId.'
         );
       }
-      const gitRes = await readFileAtGitRefAsync(absEntry, ref);
-      if (!gitRes.ok) {
-        throw new Error(gitRes.reason);
+      ctx.onProgress?.(0, 3, `Loading Git ${ref} revision and dependencies`);
+      const gitBundle = await loadGitRefBundleAsync(absEntry, ref);
+      if (!gitBundle.ok) {
+        throw new Error(gitBundle.reason);
       }
-      targetSource = gitRes.content;
-      targetLabel = gitRes.ref === 'HEAD' ? 'HEAD' : gitRes.ref;
+      targetSource = gitBundle.content;
+      targetLabel = gitBundle.ref === 'HEAD' ? 'HEAD' : gitBundle.ref;
+      targetEntryFile = gitBundle.entryFile;
+      targetFiles = gitBundle.files;
       targetDepsSha256 = computeDepsSha256({
-        entryFile: basename(absEntry),
-        files: [{ path: basename(absEntry), content: targetSource, encoding: 'utf8' }],
+        entryFile: gitBundle.entryFile,
+        files: gitBundle.files,
+        libraryFiles: gitBundle.libraryFiles,
+        projectFonts: gitBundle.projectFonts,
+        overrides: {},
       });
       targetParameterState = buildIterationParameterSnapshot(
         parseCustomizerParameters(targetSource),
@@ -1015,6 +1031,11 @@ async function handleRenderRestoreIterationAction(
       targetSource = loaded.sourceCode;
       targetLabel = loaded.summary.label;
       targetDepsSha256 = loaded.summary.depsSha256;
+      targetEntryFile = loaded.entryFile || targetEntryFile;
+      targetFiles =
+        loaded.files.length > 0
+          ? loaded.files
+          : [{ path: targetEntryFile, content: targetSource, encoding: 'utf8' }];
       targetOverrides = { ...loaded.overrides };
       targetParameterState = { ...loaded.parameterState };
     }
@@ -1034,6 +1055,8 @@ async function handleRenderRestoreIterationAction(
             driftDetected: false,
             currentDepsSha256: targetDepsSha256,
             sourceCode: targetSource,
+            restoredFiles: [targetEntryFile],
+            restoredFileCount: 1,
             overrides: targetOverrides,
             parameterState: targetParameterState,
             iterationId,
@@ -1045,9 +1068,18 @@ async function handleRenderRestoreIterationAction(
       return;
     }
 
-    // Check disk drift guard unless force === true
-    const diskBundle = await collectLocalFileBundle(absEntry);
+    // Check disk drift guard across the full workspace dependency bundle unless force === true
+    const diskBundle = await collectWorkspaceProjectBundleAsync(absEntry, {
+      logger: sctx.logger,
+    });
     const currentDiskDepsSha256 = computeDepsSha256({
+      entryFile: diskBundle.entryFile,
+      files: diskBundle.files,
+      libraryFiles: diskBundle.libraryFiles,
+      projectFonts: diskBundle.projectFonts,
+      overrides: {},
+    });
+    const currentDiskBaseSha256 = computeDepsSha256({
       entryFile: diskBundle.entryFile,
       files: diskBundle.files,
       overrides: {},
@@ -1057,27 +1089,34 @@ async function handleRenderRestoreIterationAction(
     const latestRecorded = recorded.length > 0 ? recorded[recorded.length - 1] : undefined;
     const expectedHash = expectedCurrentDepsSha256 || latestRecorded?.depsSha256 || '';
 
-    let matchesLatestWithOverrides = false;
-    if (latestRecorded && expectedHash && currentDiskDepsSha256 !== expectedHash) {
+    let matchesExpected =
+      Boolean(expectedHash) &&
+      (currentDiskDepsSha256 === expectedHash || currentDiskBaseSha256 === expectedHash);
+    if (!matchesExpected && latestRecorded && expectedHash) {
       const latestLoaded = store.getIteration(modelKey, latestRecorded.id);
       if (latestLoaded && Object.keys(latestLoaded.overrides).length > 0) {
         const withOverridesHash = computeDepsSha256({
           entryFile: diskBundle.entryFile,
           files: diskBundle.files,
+          libraryFiles: diskBundle.libraryFiles,
+          projectFonts: diskBundle.projectFonts,
           overrides: latestLoaded.overrides,
         });
-        matchesLatestWithOverrides = withOverridesHash === expectedHash;
+        const withOverridesBaseHash = computeDepsSha256({
+          entryFile: diskBundle.entryFile,
+          files: diskBundle.files,
+          overrides: latestLoaded.overrides,
+        });
+        matchesExpected =
+          withOverridesHash === expectedHash || withOverridesBaseHash === expectedHash;
       }
     }
 
-    const driftDetected =
-      Boolean(expectedHash) &&
-      currentDiskDepsSha256 !== expectedHash &&
-      !matchesLatestWithOverrides;
+    const driftDetected = Boolean(expectedHash) && !matchesExpected;
 
     if (driftDetected && !force) {
       const message =
-        'Workspace file has changed on disk since the last recorded iteration. Confirm force restore to overwrite.';
+        'Workspace files have changed on disk since the last recorded iteration. Confirm force restore to overwrite.';
       ctx.transport.send({
         jsonrpc: '2.0',
         id: ctx.id,
@@ -1101,18 +1140,95 @@ async function handleRenderRestoreIterationAction(
       return;
     }
 
-    await writeFileAtomicSafeAsync(absEntry, targetSource, {
-      matchedRealRoot: dirname(absEntry),
-      label: 'restored .scad file',
-      tempPrefix: 'openscad-restore',
+    // Resolve canonical workspace root and validate every target file BEFORE writing any file
+    const workspaceRoot = await resolveWorkspaceRootAsync(absEntry);
+    const realWorkspaceRoot = await realpath(workspaceRoot);
+    const realEntryDir = await realpath(dirname(absEntry));
+    const normTargetEntry = normalizeVirtualPath(targetEntryFile);
+
+    interface ValidatedCheckoutFile {
+      virtualPath: string;
+      canonicalTarget: string;
+      matchedRealRoot: string;
+      data: string | Buffer;
+    }
+
+    const validatedWrites: ValidatedCheckoutFile[] = [];
+    const seenTargets = new Set<string>();
+    const filesToCheckout =
+      targetFiles.length > 0
+        ? targetFiles
+        : [{ path: targetEntryFile, content: targetSource, encoding: 'utf8' as const }];
+
+    for (const file of filesToCheckout) {
+      const safeRel = normalizeVirtualPath(file.path);
+      if (!safeRel) {
+        throw new Error(`Refusing to restore invalid archive file path: "${file.path}"`);
+      }
+
+      // If this entry matches the main entry file (even if archived before workspace-root layout),
+      // map it to absEntry; otherwise resolve relative to the workspace root (or entry dir for legacy flat bundles).
+      const isEntryFile =
+        safeRel === normTargetEntry ||
+        safeRel === diskBundle.entryFile ||
+        (filesToCheckout.length === 1 && safeRel === basename(absEntry));
+      const candidateRaw = isEntryFile
+        ? absEntry
+        : diskBundle.entryFile.includes('/') && !normTargetEntry?.includes('/')
+          ? resolve(realEntryDir, safeRel)
+          : resolve(realWorkspaceRoot, safeRel);
+
+      const { canonicalTarget, matchedRealRoot } = resolveContainedTargetPath({
+        candidateRaw,
+        allowedRealRoots: [realWorkspaceRoot],
+        label: `restored workspace file "${safeRel}"`,
+        outsideErrorMessage: `Refusing to restore "${safeRel}" outside authorized workspace root (${realWorkspaceRoot}).`,
+      });
+
+      if (seenTargets.has(canonicalTarget)) {
+        continue;
+      }
+      seenTargets.add(canonicalTarget);
+
+      const data: string | Buffer =
+        file.encoding === 'base64' ? Buffer.from(file.content, 'base64') : file.content;
+      validatedWrites.push({
+        virtualPath: safeRel,
+        canonicalTarget,
+        matchedRealRoot,
+        data,
+      });
+    }
+
+    // Write every validated file atomically with progress reporting
+    const totalWrites = validatedWrites.length;
+    for (let i = 0; i < totalWrites; i++) {
+      const item = validatedWrites[i];
+      ctx.onProgress?.(i + 1, totalWrites, `Checking out ${targetLabel}: ${item.virtualPath}`);
+      await mkdir(dirname(item.canonicalTarget), { recursive: true });
+      await writeFileAtomicSafeAsync(item.canonicalTarget, item.data, {
+        matchedRealRoot: item.matchedRealRoot,
+        label: `restored file ${item.virtualPath}`,
+        tempPrefix: 'openscad-restore',
+      });
+    }
+
+    const restoredBundle = await collectWorkspaceProjectBundleAsync(absEntry, {
+      logger: sctx.logger,
     });
-    const restoredBundle = await collectLocalFileBundle(absEntry);
     const restoredDepsSha256 = computeDepsSha256({
       entryFile: restoredBundle.entryFile,
       files: restoredBundle.files,
+      libraryFiles: restoredBundle.libraryFiles,
+      projectFonts: restoredBundle.projectFonts,
       overrides: targetOverrides,
     });
-    const message = `Restored ${basename(absEntry)} to ${targetLabel}.`;
+    const restoredFiles = validatedWrites.map((w) => w.virtualPath).sort();
+    const depCount = Math.max(0, restoredFiles.length - 1);
+    const message =
+      depCount > 0
+        ? `Checked out ${basename(absEntry)} to ${targetLabel} (${restoredFiles.length} files including ${depCount} ${depCount === 1 ? 'dependency' : 'dependencies'}).`
+        : `Checked out ${basename(absEntry)} to ${targetLabel}.`;
 
     ctx.transport.send({
       jsonrpc: '2.0',
@@ -1126,6 +1242,8 @@ async function handleRenderRestoreIterationAction(
           driftDetected: false,
           currentDepsSha256: restoredDepsSha256,
           sourceCode: targetSource,
+          restoredFiles,
+          restoredFileCount: restoredFiles.length,
           overrides: targetOverrides,
           parameterState: targetParameterState,
           iterationId,

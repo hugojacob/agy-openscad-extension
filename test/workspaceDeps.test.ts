@@ -9,8 +9,10 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -23,6 +25,7 @@ import {
 } from '../src/shared/openscadParser.ts';
 import { evaluateScadDiff } from '../src/mcp-app/diffService.ts';
 import { loadGitRefBundleAsync } from '../src/mcp-app/gitSource.ts';
+import { IterationStore } from '../src/mcp-app/iterationStore.ts';
 import { ServerLogger } from '../src/mcp-app/logger.ts';
 import { evaluateScad } from '../src/mcp-app/previewService.ts';
 import { createMcpServerHandler } from '../src/mcp-app/requestRouter.ts';
@@ -530,6 +533,227 @@ test('list_openscad_libraries tool discovers libraries and returns real module/f
     messages.some((m) => m.method === 'notifications/progress'),
     'list_openscad_libraries should emit notifications/progress when _meta.progressToken is supplied'
   );
+  transport.dispose();
+});
+
+test('version history restore_iteration checks out all dependencies (text + binary STL + git_head), emits progress, and blocks symlink escapes', async (t) => {
+  if (!HAS_WASM) {
+    t.skip('Skipping live WASM checkout test because antigravity-plugin/wasm/ is not populated');
+    return;
+  }
+  clearWorkspaceDepsCaches();
+  const tmpDir = mkdtempSync(join(tmpdir(), 'openscad-i40-checkout-'));
+  const storeDir = join(tmpDir, 'iter-store');
+  const repoDir = join(tmpDir, 'repo');
+  const outsideDir = mkdtempSync(join(tmpdir(), 'openscad-i40-outside-'));
+  t.after(() => {
+    clearWorkspaceDepsCaches();
+    rmSync(tmpDir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  });
+
+  mkdirSync(join(repoDir, 'parts'), { recursive: true });
+  mkdirSync(join(repoDir, 'common'), { recursive: true });
+  mkdirSync(join(repoDir, 'assets'), { recursive: true });
+  initTempGitRepo(repoDir);
+
+  const stlV1 = buildBinaryStlCube(8, 0);
+  const stlV2 = buildBinaryStlCube(14, 0);
+  const dimsV1 = 'base_h = 10;\n';
+  const dimsV2 = 'base_h = 24;\n';
+  const entryV1 = [
+    'include <../common/dims.scad>',
+    'union() {',
+    '  cube([20, 20, base_h]);',
+    '  translate([6, 6, base_h]) import("../assets/peg.stl");',
+    '}',
+  ].join('\n');
+  const entryV2 = [
+    'include <../common/dims.scad>',
+    'union() {',
+    '  cube([28, 20, base_h]);',
+    '  translate([6, 6, base_h]) import("../assets/peg.stl");',
+    '}',
+  ].join('\n');
+
+  const entryPath = join(repoDir, 'parts', 'assembly.scad');
+  const dimsPath = join(repoDir, 'common', 'dims.scad');
+  const stlPath = join(repoDir, 'assets', 'peg.stl');
+
+  writeFileSync(stlPath, stlV1);
+  writeFileSync(dimsPath, dimsV1, 'utf8');
+  writeFileSync(entryPath, entryV1, 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: repoDir });
+  execFileSync('git', ['commit', '-q', '-m', 'v1 baseline with binary STL'], { cwd: repoDir });
+
+  const out = new PassThrough();
+  const messages: Array<Record<string, unknown>> = [];
+  let buf = '';
+  out.on('data', (chunk: Buffer) => {
+    buf += chunk.toString('utf8');
+    let nl: number;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (line) messages.push(JSON.parse(line));
+    }
+  });
+
+  const store = new IterationStore({ rootDir: storeDir });
+  const transport = new JsonRpcTransport({ output: out });
+  const ctx = createServerContext({
+    iterationStore: store,
+    logger: new ServerLogger({ stderrMinLevel: null }),
+  });
+  const router = createMcpServerHandler({ transport, serverContext: ctx });
+  const send = async (req: JsonRpcRequest) => router.handleRequest(req);
+
+  await send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
+
+  // Record v1 (dimsV1 + stlV1 + entryV1)
+  await send({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'preview_openscad', arguments: { filePath: entryPath, changeDescription: 'Initial v1' } },
+  });
+  const r1 = messages.find((m) => m.id === 2)?.result as {
+    isError: boolean;
+    structuredContent: { modelKey: string; projectId: string; iterationId: string };
+  };
+  assert.equal(r1.isError, false);
+
+  // Edit ALL 3 files (entry, parent-relative dims.scad, and binary peg.stl) and record v2
+  writeFileSync(stlPath, stlV2);
+  writeFileSync(dimsPath, dimsV2, 'utf8');
+  writeFileSync(entryPath, entryV2, 'utf8');
+  await send({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: { name: 'preview_openscad', arguments: { filePath: entryPath, changeDescription: 'Updated v2' } },
+  });
+  const r2 = messages.find((m) => m.id === 3)?.result as {
+    isError: boolean;
+    structuredContent: {
+      modelKey: string;
+      projectId: string;
+      depsSha256: string;
+      bounds?: { size: number[] };
+    };
+  };
+  assert.equal(r2.isError, false);
+  assert.equal(Math.round(r2.structuredContent.bounds?.size[2] ?? 0), 38); // 24 + 14
+
+  // 1. Checkout stored iteration v1 with progressToken -> restores ALL 3 files including binary STL!
+  await send({
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'tools/call',
+    params: {
+      name: 'render_scad',
+      arguments: {
+        action: 'restore_iteration',
+        modelKey: r2.structuredContent.modelKey,
+        projectId: r2.structuredContent.projectId,
+        iterationId: r1.structuredContent.iterationId,
+        expectedCurrentDepsSha256: r2.structuredContent.depsSha256,
+      },
+      _meta: { progressToken: 'tok-checkout-v1' },
+    },
+  });
+  const checkoutV1 = messages.find((m) => m.id === 4)?.result as {
+    isError: boolean;
+    structuredContent: { restored: boolean; restoredFiles: string[]; restoredFileCount: number };
+  };
+  assert.equal(checkoutV1.isError, false);
+  assert.equal(checkoutV1.structuredContent.restored, true);
+  assert.deepEqual(checkoutV1.structuredContent.restoredFiles, [
+    'assets/peg.stl',
+    'common/dims.scad',
+    'parts/assembly.scad',
+  ]);
+  assert.equal(checkoutV1.structuredContent.restoredFileCount, 3);
+  assert.equal(readFileSync(entryPath, 'utf8'), entryV1);
+  assert.equal(readFileSync(dimsPath, 'utf8'), dimsV1);
+  assert.ok(readFileSync(stlPath).equals(stlV1), 'binary STL dependency must be restored byte-for-byte');
+  const checkoutProgress = messages.filter(
+    (m) =>
+      m.method === 'notifications/progress' &&
+      (m.params as { progressToken?: string })?.progressToken === 'tok-checkout-v1'
+  );
+  assert.ok(checkoutProgress.length >= 3, 'must emit progress notification for each checked-out file');
+
+  // Re-preview after checkout confirms exact v1 geometry (10 + 8 = 18 mm)
+  const postCheckoutPreview = await evaluateScad({ filePath: entryPath, serverContext: ctx });
+  assert.equal(postCheckoutPreview.isError, false);
+  assert.equal(
+    Math.round((postCheckoutPreview.structuredContent as { bounds?: { size: number[] } }).bounds?.size[2] ?? 0),
+    18
+  );
+
+  // 2. Edit dependencies again and checkout git_head -> restores all Git HEAD deps + binary STL!
+  writeFileSync(stlPath, stlV2);
+  writeFileSync(dimsPath, dimsV2, 'utf8');
+  writeFileSync(entryPath, entryV2, 'utf8');
+  await send({
+    jsonrpc: '2.0',
+    id: 5,
+    method: 'tools/call',
+    params: {
+      name: 'render_scad',
+      arguments: {
+        action: 'restore_iteration',
+        modelKey: r2.structuredContent.modelKey,
+        projectId: r2.structuredContent.projectId,
+        iterationId: 'git_head',
+        force: true,
+      },
+    },
+  });
+  const checkoutHead = messages.find((m) => m.id === 5)?.result as {
+    isError: boolean;
+    structuredContent: { restored: boolean; restoredFiles: string[] };
+  };
+  assert.equal(checkoutHead.isError, false);
+  assert.equal(checkoutHead.structuredContent.restored, true);
+  assert.deepEqual(checkoutHead.structuredContent.restoredFiles, [
+    'assets/peg.stl',
+    'common/dims.scad',
+    'parts/assembly.scad',
+  ]);
+  assert.equal(readFileSync(dimsPath, 'utf8'), dimsV1);
+  assert.ok(readFileSync(stlPath).equals(stlV1));
+
+  // 3. Symlink escape defense: replacing common/dims.scad with symlink outside repo must be rejected
+  const secretFile = join(outsideDir, 'secret.scad');
+  writeFileSync(secretFile, 'DO_NOT_OVERWRITE = true;\n', 'utf8');
+  unlinkSync(dimsPath);
+  symlinkSync(secretFile, dimsPath);
+
+  await send({
+    jsonrpc: '2.0',
+    id: 6,
+    method: 'tools/call',
+    params: {
+      name: 'render_scad',
+      arguments: {
+        action: 'restore_iteration',
+        modelKey: r2.structuredContent.modelKey,
+        projectId: r2.structuredContent.projectId,
+        iterationId: r1.structuredContent.iterationId,
+        force: true,
+      },
+    },
+  });
+  const escapeRes = messages.find((m) => m.id === 6)?.result as { isError: boolean };
+  assert.equal(escapeRes.isError, true, 'symlink escape outside workspaceRoot must be rejected');
+  assert.equal(
+    readFileSync(secretFile, 'utf8'),
+    'DO_NOT_OVERWRITE = true;\n',
+    'outside symlink target must never be overwritten during checkout'
+  );
+
   transport.dispose();
 });
 
