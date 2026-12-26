@@ -65,11 +65,12 @@ agy-openscad-extension/
 │   │   ├── atomicFs.ts              # Leaf single-source-of-truth for lstat symlink checks, cryptographic-nonce atomic writes (sync/async) & advisory lockfiles
 │   │   ├── pathSecurity.ts          # Unified containment verification, bounded sanitizeOverrides, async bundle caps & true-LRU AuthorizedProjectRegistry
 │   │   ├── workspaceDeps.ts         # Workspace/Git-root containment, project-local fonts, zero-config OPENSCADPATH discovery/lazy mounting & library symbol scanner
-│   │   ├── gitSource.ts             # Non-blocking async Git subprocess helpers & binary-safe transitive loadGitRefBundleAsync
+│   │   ├── workspaceHistoryGit.ts   # Workspace Git auto-init/reuse, .git/info/exclude, .openscad_history/README.md, current-branch metadata commits & restart index
+│   │   ├── gitSource.ts             # Non-blocking async Git subprocess helpers, immutable commit-SHA LRU cache & binary-safe transitive loadGitRefBundleAsync
 │   │   ├── deferredAssets.ts        # Bounded LRU deferred mesh cache & inline 750 KiB diff budget
 │   │   ├── wasmRuntime.ts           # WASM pool/store factories, font loader, 2D fallback & async timeline metadata builder
 │   │   ├── standaloneHtml.ts        # In-memory cached viewer.html loader & sync/async atomic standalone HTML writer
-│   │   ├── iterationStore.ts        # Disk-persisted 50/model, 100 MiB FIFO iteration & pin store with async gzip + advisory manifest locking (${PLUGIN_DATA}/iterations)
+│   │   ├── iterationStore.ts        # Disk-persisted 50/model, 100 MiB FIFO iteration & pin store (plain .bundle.json + cache/*.off.gz in .openscad_history/, legacy .bundle.json.gz migration)
 │   │   ├── snapshotStore.ts         # PNG validation (magic/IHDR/1 MiB), symlink-safe lstat FIFO-20 pruning & sync/async atomic writes
 │   │   ├── wasmEngine.ts            # Parallel 3-worker WasmWorkerPool, pool telemetry metrics & SHA-256 LRU render cache
 │   │   ├── wasmDiffEngine.ts        # 3-way Manifold CSG / 3MF / 2D SVG diff orchestrators decoupled from WasmWorkerPool

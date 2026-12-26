@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: MIT
 // Licensed under the MIT License. See LICENSE for details.
 
+import { existsSync } from 'node:fs';
+import { realpath } from 'node:fs/promises';
+import { join } from 'node:path';
 import {
   DeferredAssetStore,
   defaultDeferredAssetStore,
 } from './deferredAssets.ts';
-import type { IterationStore } from './iterationStore.ts';
+import { IterationStore, type StoredModelInfo } from './iterationStore.ts';
 import { ServerLogger, defaultServerLogger } from './logger.ts';
 import {
   AuthorizedProjectRegistry,
@@ -19,6 +22,14 @@ import {
   getWasmPool,
   getWasmPoolIfInitialized,
 } from './wasmRuntime.ts';
+import { resolveWorkspaceRootAsync } from './workspaceDeps.ts';
+import {
+  WORKSPACE_HISTORY_DIR_NAME,
+  WorkspaceHistoryIndex,
+  commitWorkspaceHistoryAsync,
+  ensureWorkspaceGitRepoAsync,
+  type CommitWorkspaceHistoryResult,
+} from './workspaceHistoryGit.ts';
 
 export type ProgressReporter = (
   progress: number,
@@ -26,12 +37,34 @@ export type ProgressReporter = (
   message?: string
 ) => void;
 
+export interface ResolvedIterationStoreHandle {
+  store: IterationStore;
+  workspaceRoot?: string;
+  isWorkspaceHistory: boolean;
+  commitHistoryAsync(
+    commitMessage: string,
+    modelKey?: string
+  ): Promise<CommitWorkspaceHistoryResult | null>;
+}
+
 /**
  * Injectable service context enabling full dependency injection and isolated
  * parallel in-process testing without relying on global mutable singletons.
  */
 export interface ServerContext {
   getIterationStore(): IterationStore;
+  resolveIterationStoreForModelAsync(params: {
+    absEntry?: string;
+    workspaceRoot?: string;
+    modelKey?: string;
+    projectId?: string;
+    ensureGit?: boolean;
+  }): Promise<ResolvedIterationStoreHandle>;
+  resolveAuthorizedEntryPath(modelKey?: string, projectId?: string): string | undefined;
+  findModelAcrossStores(
+    displayName: string,
+    sourceCode?: string
+  ): { model: StoredModelInfo; store: IterationStore; workspaceRoot?: string } | null;
   authorizedProjects: AuthorizedProjectRegistry;
   deferredAssets: DeferredAssetStore;
   logger: ServerLogger;
@@ -51,17 +84,246 @@ export interface PartialServerContext {
   getWasmPoolIfInitialized?: () => WasmWorkerPool | null;
 }
 
+const MAX_CACHED_WORKSPACE_STORES = 32;
+
 let cachedDefaultServerContext: ServerContext | null = null;
 
 export function createServerContext(overrides: PartialServerContext = {}): ServerContext {
   const resolveStore =
     overrides.getIterationStore ??
     (overrides.iterationStore ? () => overrides.iterationStore! : getIterationStore);
+  const authorizedProjects = overrides.authorizedProjects ?? defaultAuthorizedProjects;
+  const deferredAssets = overrides.deferredAssets ?? defaultDeferredAssetStore;
+  const logger = overrides.logger ?? defaultServerLogger;
+
+  const workspaceStores = new Map<string, IterationStore>();
+  let cachedIndexRoot: string | null = null;
+  let cachedIndex: WorkspaceHistoryIndex | null = null;
+
+  const getWorkspaceIndex = (): WorkspaceHistoryIndex => {
+    const baseRoot = resolveStore().rootDir;
+    if (!cachedIndex || cachedIndexRoot !== baseRoot) {
+      cachedIndexRoot = baseRoot;
+      cachedIndex = new WorkspaceHistoryIndex(baseRoot);
+    }
+    return cachedIndex;
+  };
+
+  const getOrCreateWorkspaceStore = (realWorkspaceRoot: string): IterationStore => {
+    const historyDir = join(realWorkspaceRoot, WORKSPACE_HISTORY_DIR_NAME);
+    const existing = workspaceStores.get(historyDir);
+    if (existing) {
+      workspaceStores.delete(historyDir);
+      workspaceStores.set(historyDir, existing);
+      return existing;
+    }
+    const created = new IterationStore({
+      rootDir: historyDir,
+      compressBundles: false,
+      meshSubdir: 'cache',
+    });
+    workspaceStores.set(historyDir, created);
+    while (workspaceStores.size > MAX_CACHED_WORKSPACE_STORES) {
+      const oldest = workspaceStores.keys().next().value;
+      if (oldest === undefined) break;
+      workspaceStores.delete(oldest);
+    }
+    return created;
+  };
+
+  const resolveAuthorizedEntryPath = (
+    modelKey?: string,
+    projectId?: string
+  ): string | undefined => {
+    const defaultStore = resolveStore();
+    const direct = authorizedProjects.resolveForModel(modelKey ?? '', projectId, defaultStore);
+    if (direct) return direct;
+    if (modelKey) {
+      const indexed = getWorkspaceIndex().lookup(modelKey);
+      if (indexed?.filePath && existsSync(indexed.filePath)) {
+        return indexed.filePath;
+      }
+      if (indexed?.workspaceRoot) {
+        const histDir = join(indexed.workspaceRoot, WORKSPACE_HISTORY_DIR_NAME);
+        if (existsSync(histDir)) {
+          const wsStore = getOrCreateWorkspaceStore(indexed.workspaceRoot);
+          const info = wsStore.getModelInfo(modelKey);
+          if (info?.filePath && existsSync(info.filePath)) {
+            return info.filePath;
+          }
+        }
+      }
+    }
+    return undefined;
+  };
+
+  const resolveIterationStoreForModelAsync = async (params: {
+    absEntry?: string;
+    workspaceRoot?: string;
+    modelKey?: string;
+    projectId?: string;
+    ensureGit?: boolean;
+  }): Promise<ResolvedIterationStoreHandle> => {
+    const defaultStore = resolveStore();
+    const wsIndex = getWorkspaceIndex();
+
+    const effectiveEntry =
+      params.absEntry ??
+      (params.projectId ? authorizedProjects.get(params.projectId) : undefined) ??
+      (params.modelKey ? wsIndex.lookup(params.modelKey)?.filePath : undefined);
+
+    let targetWsRoot = params.workspaceRoot;
+    if (!targetWsRoot && effectiveEntry) {
+      try {
+        targetWsRoot = await resolveWorkspaceRootAsync(effectiveEntry);
+      } catch (err) {
+        logger.debug('Falling back to default iteration store (could not resolve workspaceRoot)', {
+          component: 'serverContext',
+          entry: effectiveEntry,
+          error: err,
+        });
+      }
+    }
+    if (!targetWsRoot && params.modelKey) {
+      const indexed = wsIndex.lookup(params.modelKey);
+      if (indexed?.workspaceRoot && existsSync(join(indexed.workspaceRoot, WORKSPACE_HISTORY_DIR_NAME))) {
+        targetWsRoot = indexed.workspaceRoot;
+      }
+    }
+
+    if (!targetWsRoot) {
+      return {
+        store: defaultStore,
+        isWorkspaceHistory: false,
+        commitHistoryAsync: async () => null,
+      };
+    }
+
+    let realWs: string;
+    try {
+      realWs = await realpath(targetWsRoot);
+    } catch {
+      return {
+        store: defaultStore,
+        isWorkspaceHistory: false,
+        commitHistoryAsync: async () => null,
+      };
+    }
+
+    if (params.ensureGit) {
+      await ensureWorkspaceGitRepoAsync(realWs, logger);
+    } else if (!existsSync(join(realWs, WORKSPACE_HISTORY_DIR_NAME))) {
+      // Read-only lookup on a workspace that hasn't initialized .openscad_history yet:
+      // if legacy history exists in defaultStore, initialize .openscad_history and migrate it!
+      if (params.modelKey && defaultStore.getModelInfo(params.modelKey)) {
+        await ensureWorkspaceGitRepoAsync(realWs, logger);
+      } else {
+        return {
+          store: defaultStore,
+          workspaceRoot: realWs,
+          isWorkspaceHistory: false,
+          commitHistoryAsync: async () => null,
+        };
+      }
+    }
+
+    let wsStore: IterationStore;
+    try {
+      wsStore = getOrCreateWorkspaceStore(realWs);
+    } catch (err) {
+      logger.warn('Could not open workspace .openscad_history store; falling back to default store', {
+        component: 'serverContext',
+        workspaceRoot: realWs,
+        error: err,
+      });
+      return {
+        store: defaultStore,
+        isWorkspaceHistory: false,
+        commitHistoryAsync: async () => null,
+      };
+    }
+
+    const commitHistoryAsync = async (
+      commitMessage: string,
+      modelKeyOverride?: string
+    ): Promise<CommitWorkspaceHistoryResult | null> => {
+      return commitWorkspaceHistoryAsync({
+        workspaceRoot: realWs,
+        modelKey: modelKeyOverride ?? params.modelKey,
+        commitMessage,
+        logger,
+      });
+    };
+
+    if (params.modelKey) {
+      wsIndex.register(params.modelKey, realWs, effectiveEntry);
+      // Seamlessly migrate any pre-existing history from ${PLUGIN_DATA}/iterations into .openscad_history
+      if (wsStore.getModelInfo(params.modelKey) === null && defaultStore.getModelInfo(params.modelKey)) {
+        const migrated = await wsStore.migrateModelFromLegacyStoreAsync(defaultStore, params.modelKey);
+        if (migrated) {
+          await commitHistoryAsync(
+            'openscad: migrate existing design history into .openscad_history',
+            params.modelKey
+          );
+        }
+      }
+    }
+
+    return {
+      store: wsStore,
+      workspaceRoot: realWs,
+      isWorkspaceHistory: true,
+      commitHistoryAsync,
+    };
+  };
+
+  const findModelAcrossStores = (
+    displayName: string,
+    sourceCode?: string
+  ): { model: StoredModelInfo; store: IterationStore; workspaceRoot?: string } | null => {
+    const candidateRoots = new Set<string>();
+    const envWsRoot = process.env.OPENSCAD_WORKSPACE_ROOT?.trim();
+    if (envWsRoot && existsSync(join(envWsRoot, WORKSPACE_HISTORY_DIR_NAME))) {
+      candidateRoots.add(envWsRoot);
+    }
+    for (const root of getWorkspaceIndex().listWorkspaceRoots()) {
+      if (existsSync(join(root, WORKSPACE_HISTORY_DIR_NAME))) {
+        candidateRoots.add(root);
+      }
+    }
+
+    for (const wsRoot of candidateRoots) {
+      try {
+        const wsStore = getOrCreateWorkspaceStore(wsRoot);
+        const match = wsStore.findModelByDisplayName(displayName, sourceCode);
+        if (match) {
+          return { model: match, store: wsStore, workspaceRoot: wsRoot };
+        }
+      } catch (err) {
+        logger.debug('Skipped unreadable workspace .openscad_history during model lookup', {
+          component: 'serverContext',
+          wsRoot,
+          error: err,
+        });
+      }
+    }
+
+    const defaultStore = resolveStore();
+    const fallbackMatch = defaultStore.findModelByDisplayName(displayName, sourceCode);
+    if (fallbackMatch) {
+      return { model: fallbackMatch, store: defaultStore };
+    }
+    return null;
+  };
+
   return {
     getIterationStore: resolveStore,
-    authorizedProjects: overrides.authorizedProjects ?? defaultAuthorizedProjects,
-    deferredAssets: overrides.deferredAssets ?? defaultDeferredAssetStore,
-    logger: overrides.logger ?? defaultServerLogger,
+    resolveIterationStoreForModelAsync,
+    resolveAuthorizedEntryPath,
+    findModelAcrossStores,
+    authorizedProjects,
+    deferredAssets,
+    logger,
     getViewerHtml: overrides.getViewerHtml ?? (() => getViewerHtml()),
     getWasmPool: overrides.getWasmPool ?? getWasmPool,
     getWasmPoolIfInitialized: overrides.getWasmPoolIfInitialized ?? getWasmPoolIfInitialized,

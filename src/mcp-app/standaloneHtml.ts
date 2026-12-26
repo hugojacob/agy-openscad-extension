@@ -12,7 +12,7 @@ import {
 } from '../shared/iterationHistory.ts';
 import { parseCustomizerParameters } from '../shared/openscadParser.ts';
 import type { StandaloneTimelineEntry, TimelineMetadata } from '../shared/protocol.ts';
-import { isValidIterationId } from './iterationStore.ts';
+import { isValidIterationId, type IterationStore } from './iterationStore.ts';
 import {
   resolveContainedTargetPath,
   writeFileAtomicSafe,
@@ -235,8 +235,9 @@ export function serverBuildStandaloneTimeline(params: {
   activeIds: readonly string[];
   inlineMeshes?: Record<string, string>;
   inlineSources?: Record<string, string>;
+  store?: IterationStore;
 }): StandaloneTimelineEntry[] {
-  const store = getIterationStore();
+  const store = params.store ?? getIterationStore();
   const selected = selectStandaloneTimelineEntries(
     params.timeline.iterations,
     params.activeIds,

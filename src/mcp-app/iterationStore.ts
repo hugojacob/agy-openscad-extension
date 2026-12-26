@@ -61,6 +61,14 @@ const ITERATION_MIN_TOTAL_BYTES = 4096;
 
 const iterStoreGzipAsync = promisify(gzip);
 
+function iterStoreReadTextOrGzipSync(filePath: string): string {
+  const raw = readFileSync(filePath);
+  if (filePath.endsWith('.gz') || (raw.byteLength >= 2 && raw[0] === 0x1f && raw[1] === 0x8b)) {
+    return gunzipSync(raw).toString('utf8');
+  }
+  return raw.toString('utf8');
+}
+
 export interface ResolvedModelIdentity {
   modelKey: string;
   canonicalId: string;
@@ -84,6 +92,17 @@ export interface IterationStoreOptions {
   maxIterationsPerModel?: number;
   maxTotalBytes?: number;
   env?: NodeJS.ProcessEnv;
+  /**
+   * When false (default for Git-backed `.openscad_history/`), stores iteration bundles as plain
+   * UTF-8 `.bundle.json` so Git compresses and delta-packs them directly without double-gzipping.
+   * Defaults to true for standalone `${PLUGIN_DATA}/iterations` stores.
+   */
+  compressBundles?: boolean;
+  /**
+   * Subdirectory under `<modelKey>/` where derived rendered mesh caches (`*.off.gz` / `*.svg.gz`)
+   * are written. Use `'cache'` for Git-backed `.openscad_history/` so derived meshes stay untracked.
+   */
+  meshSubdir?: 'items' | 'cache';
 }
 
 export interface RecordIterationInput {
@@ -105,6 +124,7 @@ export interface RecordIterationInput {
   bounds?: BoundingBox;
   errorSummary?: string;
   description?: string;
+  triggeringPins?: SpatialPin[];
   dataText?: string;
   timestamp?: number;
 }
@@ -130,6 +150,7 @@ export interface LoadedIterationRecord {
   parameters: CustomizerParameter[];
   parameterState: Record<string, ParameterValue>;
   parameterMetadataMissing?: boolean;
+  triggeringPins?: SpatialPin[];
   logs: LogEntry[];
   dataText?: string;
   needsRerender: boolean;
@@ -170,6 +191,7 @@ interface StoredIterationMeta {
   parameterState?: Record<string, ParameterValue>;
   parameterCount?: number;
   parameterMetadataMissing?: boolean;
+  triggeringPinCount?: number;
   hasCachedMesh: boolean;
   meshFileName?: string;
   meshBytesDisk?: number;
@@ -199,6 +221,7 @@ interface StoredIterationBundle {
   backend: RenderBackend;
   parameters?: CustomizerParameter[];
   parameterState?: Record<string, ParameterValue>;
+  triggeringPins?: SpatialPin[];
   logs: LogEntry[];
   errorSummary?: string;
   description?: string;
@@ -786,6 +809,12 @@ function iterStoreSanitizeMetaEntry(raw: unknown): StoredIterationMeta | null {
         ? Object.keys(rawParamState).length
         : undefined;
   const parameterMetadataMissing = obj.parameterMetadataMissing === true;
+  const triggeringPinCount =
+    typeof obj.triggeringPinCount === 'number' &&
+    Number.isFinite(obj.triggeringPinCount) &&
+    obj.triggeringPinCount > 0
+      ? Math.min(MAX_SPATIAL_PINS, Math.floor(obj.triggeringPinCount))
+      : undefined;
   const meshBytesDisk =
     typeof obj.meshBytesDisk === 'number' && Number.isFinite(obj.meshBytesDisk)
       ? Math.max(0, Math.floor(obj.meshBytesDisk))
@@ -815,6 +844,7 @@ function iterStoreSanitizeMetaEntry(raw: unknown): StoredIterationMeta | null {
     ...(rawParamState ? { parameterState: rawParamState } : {}),
     ...(parameterCount !== undefined ? { parameterCount } : {}),
     ...(parameterMetadataMissing ? { parameterMetadataMissing: true } : {}),
+    ...(triggeringPinCount !== undefined ? { triggeringPinCount } : {}),
     hasCachedMesh,
     ...(hasCachedMesh && meshFileName ? { meshFileName } : {}),
     meshBytesDisk: hasCachedMesh ? meshBytesDisk : 0,
@@ -828,10 +858,14 @@ export class IterationStore {
   private readonly realRoot: string;
   private readonly maxIterationsPerModel: number;
   private readonly maxTotalBytes: number;
+  private readonly compressBundles: boolean;
+  private readonly meshSubdir: 'items' | 'cache';
   private lastRecordedTs = 0;
 
   constructor(options?: IterationStoreOptions) {
     const env = options?.env ?? process.env;
+    this.compressBundles = options?.compressBundles !== false;
+    this.meshSubdir = options?.meshSubdir === 'cache' ? 'cache' : 'items';
 
     const rawMaxIters = options?.maxIterationsPerModel;
     this.maxIterationsPerModel =
@@ -903,6 +937,44 @@ export class IterationStore {
 
   private getItemsDir(modelDir: string): string {
     return iterStoreAssertWithinRealRoot(this.realRoot, join(modelDir, 'items'));
+  }
+
+  private getMeshDir(modelDir: string): string {
+    return iterStoreAssertWithinRealRoot(this.realRoot, join(modelDir, this.meshSubdir));
+  }
+
+  private resolveExistingMeshPath(modelDir: string, meshFileName: string): string | null {
+    if (!meshFileName || !ITERATION_SAFE_FILENAME_RE.test(meshFileName)) {
+      return null;
+    }
+    const primary = iterStoreAssertWithinRealRoot(
+      this.realRoot,
+      join(this.getMeshDir(modelDir), meshFileName)
+    );
+    if (iterStoreIsRegularFile(this.realRoot, primary)) {
+      return primary;
+    }
+    if (this.meshSubdir !== 'items') {
+      const legacy = iterStoreAssertWithinRealRoot(
+        this.realRoot,
+        join(this.getItemsDir(modelDir), meshFileName)
+      );
+      if (iterStoreIsRegularFile(this.realRoot, legacy)) {
+        return legacy;
+      }
+    }
+    return null;
+  }
+
+  private unlinkMeshFile(modelDir: string, meshFileName: string | undefined): number {
+    if (!meshFileName || !ITERATION_SAFE_FILENAME_RE.test(meshFileName)) {
+      return 0;
+    }
+    let freed = iterStoreSafeUnlink(this.realRoot, join(this.getMeshDir(modelDir), meshFileName));
+    if (this.meshSubdir !== 'items') {
+      freed += iterStoreSafeUnlink(this.realRoot, join(this.getItemsDir(modelDir), meshFileName));
+    }
+    return freed;
   }
 
   private readManifest(modelKey: string): StoredModelManifest | null {
@@ -984,7 +1056,7 @@ export class IterationStore {
     await iterStoreWriteFileAtomicAsync(this.realRoot, manifestPath, JSON.stringify(manifest, null, 2));
   }
 
-  private toSummary(itemsDir: string, meta: StoredIterationMeta): IterationSummary {
+  private toSummary(modelDir: string, meta: StoredIterationMeta): IterationSummary {
     let hasCachedMesh = false;
     if (
       meta.status === 'ok' &&
@@ -992,7 +1064,7 @@ export class IterationStore {
       meta.meshFileName &&
       ITERATION_SAFE_FILENAME_RE.test(meta.meshFileName)
     ) {
-      hasCachedMesh = iterStoreIsRegularFile(this.realRoot, join(itemsDir, meta.meshFileName));
+      hasCachedMesh = Boolean(this.resolveExistingMeshPath(modelDir, meta.meshFileName));
     }
 
     const summary: IterationSummary = {
@@ -1028,7 +1100,38 @@ export class IterationStore {
     if (meta.parameterMetadataMissing) {
       summary.parameterMetadataMissing = true;
     }
+    if (meta.triggeringPinCount !== undefined && meta.triggeringPinCount > 0) {
+      summary.triggeringPinCount = meta.triggeringPinCount;
+    }
     return summary;
+  }
+
+  /**
+   * Resolves active (non-prior-turn) spatial pins that triggered a new successful model change
+   * and marks them as prior-turn in local `pins.json` so subsequent unrelated edits do not
+   * re-attach the same pins. Error renders never consume active pins.
+   */
+  private consumeTriggeringPins(modelKey: string, input: RecordIterationInput): SpatialPin[] {
+    if (input.status !== 'ok') {
+      return [];
+    }
+    if (input.triggeringPins !== undefined) {
+      return sanitizePersistedPins(input.triggeringPins);
+    }
+    const existing = this.getPins(modelKey);
+    const active = existing.filter((pin) => !pin.priorTurn);
+    if (active.length === 0) {
+      return [];
+    }
+    try {
+      const transitioned = existing.map((pin) =>
+        pin.priorTurn ? pin : { ...pin, priorTurn: true }
+      );
+      this.savePins(modelKey, transitioned);
+    } catch {
+      // Non-fatal if local pins.json cannot be updated; active pins are still archived in the bundle
+    }
+    return active;
   }
 
   private readBundleSourceCode(itemsDir: string, meta: StoredIterationMeta): string | undefined {
@@ -1040,7 +1143,7 @@ export class IterationStore {
       return undefined;
     }
     try {
-      const parsed = JSON.parse(gunzipSync(readFileSync(bundlePath)).toString('utf8')) as Record<
+      const parsed = JSON.parse(iterStoreReadTextOrGzipSync(bundlePath)) as Record<
         string,
         unknown
       >;
@@ -1051,8 +1154,7 @@ export class IterationStore {
   }
 
   private buildSummaries(modelDir: string, manifest: StoredModelManifest): IterationSummary[] {
-    const itemsDir = join(modelDir, 'items');
-    return manifest.iterations.map((meta) => this.toSummary(itemsDir, meta));
+    return manifest.iterations.map((meta) => this.toSummary(modelDir, meta));
   }
 
   private allocateTimestamp(explicitTimestamp?: number): number {
@@ -1121,7 +1223,7 @@ export class IterationStore {
         latest.status === 'ok' &&
         latest.hasCachedMesh &&
         Boolean(latest.meshFileName) &&
-        iterStoreIsRegularFile(this.realRoot, join(itemsDir, latest.meshFileName!));
+        Boolean(this.resolveExistingMeshPath(modelDir, latest.meshFileName!));
 
       let manifestDirty = false;
       if (explicitDescription && !latest.description) {
@@ -1133,7 +1235,7 @@ export class IterationStore {
         const format: 'off' | 'svg' = input.format === 'svg' || input.mode === '2d' ? 'svg' : 'off';
         const meshFileName = `${latest.id}.${format}.gz`;
         const meshGz = gzipSync(Buffer.from(input.dataText, 'utf8'));
-        iterStoreWriteFileAtomic(this.realRoot, join(itemsDir, meshFileName), meshGz);
+        iterStoreWriteFileAtomic(this.realRoot, join(this.getMeshDir(modelDir), meshFileName), meshGz);
         latest.format = format;
         latest.mode = input.mode === '2d' ? '2d' : '3d';
         latest.hasCachedMesh = true;
@@ -1166,7 +1268,7 @@ export class IterationStore {
       return {
         modelKey: identity.modelKey,
         isInline: identity.isInline,
-        iteration: this.toSummary(itemsDir, finalLatest),
+        iteration: this.toSummary(modelDir, finalLatest),
         deduplicated: true,
         iterations: this.buildSummaries(modelDir, manifest),
         evictedMeshes,
@@ -1216,6 +1318,7 @@ export class IterationStore {
       : parseCustomizerParameters(input.sourceCode ?? '');
     const { parameterState } = buildIterationParameterSnapshot(resolvedParameters, cleanOverrides);
     const parameterCount = Object.keys(parameterState).length;
+    const triggeringPins = this.consumeTriggeringPins(identity.modelKey, input);
 
     const bundle: StoredIterationBundle = {
       schemaVersion: 1,
@@ -1227,14 +1330,17 @@ export class IterationStore {
       backend,
       parameters: resolvedParameters,
       parameterState,
+      ...(triggeringPins.length > 0 ? { triggeringPins } : {}),
       logs: cleanLogs,
       ...(normalizedErrorSummary ? { errorSummary: normalizedErrorSummary } : {}),
       ...(resolvedDescription ? { description: resolvedDescription } : {}),
     };
 
-    const bundleFileName = `${id}.bundle.json.gz`;
-    const bundleGz = gzipSync(Buffer.from(JSON.stringify(bundle), 'utf8'));
-    iterStoreWriteFileAtomic(this.realRoot, join(itemsDir, bundleFileName), bundleGz);
+    const bundleFileName = this.compressBundles ? `${id}.bundle.json.gz` : `${id}.bundle.json`;
+    const bundleBytes = this.compressBundles
+      ? gzipSync(Buffer.from(JSON.stringify(bundle), 'utf8'))
+      : Buffer.from(JSON.stringify(bundle, null, 2) + '\n', 'utf8');
+    iterStoreWriteFileAtomic(this.realRoot, join(itemsDir, bundleFileName), bundleBytes);
 
     let hasCachedMesh = false;
     let meshFileName: string | undefined;
@@ -1243,7 +1349,7 @@ export class IterationStore {
     if (input.status === 'ok' && typeof input.dataText === 'string') {
       meshFileName = `${id}.${format}.gz`;
       const meshGz = gzipSync(Buffer.from(input.dataText, 'utf8'));
-      iterStoreWriteFileAtomic(this.realRoot, join(itemsDir, meshFileName), meshGz);
+      iterStoreWriteFileAtomic(this.realRoot, join(this.getMeshDir(modelDir), meshFileName), meshGz);
       hasCachedMesh = true;
       meshBytesDisk = meshGz.byteLength;
     }
@@ -1273,11 +1379,12 @@ export class IterationStore {
       ...(resolvedDescription ? { description: resolvedDescription } : {}),
       parameterState,
       parameterCount,
+      ...(triggeringPins.length > 0 ? { triggeringPinCount: triggeringPins.length } : {}),
       hasCachedMesh,
       ...(meshFileName ? { meshFileName } : {}),
       meshBytesDisk,
       bundleFileName,
-      bundleBytesDisk: bundleGz.byteLength,
+      bundleBytesDisk: bundleBytes.byteLength,
     };
 
     manifest.displayName = identity.displayName;
@@ -1292,9 +1399,7 @@ export class IterationStore {
     let evictedIterations = 0;
     while (manifest.iterations.length > this.maxIterationsPerModel) {
       const oldest = manifest.iterations.shift()!;
-      if (oldest.meshFileName && ITERATION_SAFE_FILENAME_RE.test(oldest.meshFileName)) {
-        iterStoreSafeUnlink(this.realRoot, join(itemsDir, oldest.meshFileName));
-      }
+      this.unlinkMeshFile(modelDir, oldest.meshFileName);
       if (oldest.bundleFileName && ITERATION_SAFE_FILENAME_RE.test(oldest.bundleFileName)) {
         iterStoreSafeUnlink(this.realRoot, join(itemsDir, oldest.bundleFileName));
       }
@@ -1314,7 +1419,7 @@ export class IterationStore {
     return {
       modelKey: identity.modelKey,
       isInline: identity.isInline,
-      iteration: this.toSummary(itemsDir, savedMeta),
+      iteration: this.toSummary(modelDir, savedMeta),
       deduplicated: false,
       iterations: this.buildSummaries(modelDir, refreshed),
       evictedMeshes: quota.evictedMeshes,
@@ -1381,7 +1486,7 @@ export class IterationStore {
           latest.status === 'ok' &&
           latest.hasCachedMesh &&
           Boolean(latest.meshFileName) &&
-          iterStoreIsRegularFile(this.realRoot, join(itemsDir, latest.meshFileName!));
+          Boolean(this.resolveExistingMeshPath(modelDir, latest.meshFileName!));
 
         let manifestDirty = false;
         if (explicitDescription && !latest.description) {
@@ -1393,7 +1498,11 @@ export class IterationStore {
           const format: 'off' | 'svg' = input.format === 'svg' || input.mode === '2d' ? 'svg' : 'off';
           const meshFileName = `${latest.id}.${format}.gz`;
           const meshGz = await iterStoreGzipAsync(Buffer.from(input.dataText, 'utf8'));
-          await iterStoreWriteFileAtomicAsync(this.realRoot, join(itemsDir, meshFileName), meshGz);
+          await iterStoreWriteFileAtomicAsync(
+            this.realRoot,
+            join(this.getMeshDir(modelDir), meshFileName),
+            meshGz
+          );
           latest.format = format;
           latest.mode = input.mode === '2d' ? '2d' : '3d';
           latest.hasCachedMesh = true;
@@ -1426,7 +1535,7 @@ export class IterationStore {
         return {
           modelKey: identity.modelKey,
           isInline: identity.isInline,
-          iteration: this.toSummary(itemsDir, finalLatest),
+          iteration: this.toSummary(modelDir, finalLatest),
           deduplicated: true,
           iterations: this.buildSummaries(modelDir, manifest),
           evictedMeshes,
@@ -1476,6 +1585,7 @@ export class IterationStore {
         : parseCustomizerParameters(input.sourceCode ?? '');
       const { parameterState } = buildIterationParameterSnapshot(resolvedParameters, cleanOverrides);
       const parameterCount = Object.keys(parameterState).length;
+      const triggeringPins = this.consumeTriggeringPins(identity.modelKey, input);
 
       const bundle: StoredIterationBundle = {
         schemaVersion: 1,
@@ -1487,14 +1597,17 @@ export class IterationStore {
         backend,
         parameters: resolvedParameters,
         parameterState,
+        ...(triggeringPins.length > 0 ? { triggeringPins } : {}),
         logs: cleanLogs,
         ...(normalizedErrorSummary ? { errorSummary: normalizedErrorSummary } : {}),
         ...(resolvedDescription ? { description: resolvedDescription } : {}),
       };
 
-      const bundleFileName = `${id}.bundle.json.gz`;
-      const bundleGz = await iterStoreGzipAsync(Buffer.from(JSON.stringify(bundle), 'utf8'));
-      await iterStoreWriteFileAtomicAsync(this.realRoot, join(itemsDir, bundleFileName), bundleGz);
+      const bundleFileName = this.compressBundles ? `${id}.bundle.json.gz` : `${id}.bundle.json`;
+      const bundleBytes = this.compressBundles
+        ? await iterStoreGzipAsync(Buffer.from(JSON.stringify(bundle), 'utf8'))
+        : Buffer.from(JSON.stringify(bundle, null, 2) + '\n', 'utf8');
+      await iterStoreWriteFileAtomicAsync(this.realRoot, join(itemsDir, bundleFileName), bundleBytes);
 
       let hasCachedMesh = false;
       let meshFileName: string | undefined;
@@ -1503,7 +1616,11 @@ export class IterationStore {
       if (input.status === 'ok' && typeof input.dataText === 'string') {
         meshFileName = `${id}.${format}.gz`;
         const meshGz = await iterStoreGzipAsync(Buffer.from(input.dataText, 'utf8'));
-        await iterStoreWriteFileAtomicAsync(this.realRoot, join(itemsDir, meshFileName), meshGz);
+        await iterStoreWriteFileAtomicAsync(
+          this.realRoot,
+          join(this.getMeshDir(modelDir), meshFileName),
+          meshGz
+        );
         hasCachedMesh = true;
         meshBytesDisk = meshGz.byteLength;
       }
@@ -1533,11 +1650,12 @@ export class IterationStore {
         ...(resolvedDescription ? { description: resolvedDescription } : {}),
         parameterState,
         parameterCount,
+        ...(triggeringPins.length > 0 ? { triggeringPinCount: triggeringPins.length } : {}),
         hasCachedMesh,
         ...(meshFileName ? { meshFileName } : {}),
         meshBytesDisk,
         bundleFileName,
-        bundleBytesDisk: bundleGz.byteLength,
+        bundleBytesDisk: bundleBytes.byteLength,
       };
 
       manifest.displayName = identity.displayName;
@@ -1552,9 +1670,7 @@ export class IterationStore {
       let evictedIterations = 0;
       while (manifest.iterations.length > this.maxIterationsPerModel) {
         const oldest = manifest.iterations.shift()!;
-        if (oldest.meshFileName && ITERATION_SAFE_FILENAME_RE.test(oldest.meshFileName)) {
-          iterStoreSafeUnlink(this.realRoot, join(itemsDir, oldest.meshFileName));
-        }
+        this.unlinkMeshFile(modelDir, oldest.meshFileName);
         if (oldest.bundleFileName && ITERATION_SAFE_FILENAME_RE.test(oldest.bundleFileName)) {
           iterStoreSafeUnlink(this.realRoot, join(itemsDir, oldest.bundleFileName));
         }
@@ -1575,7 +1691,7 @@ export class IterationStore {
       return {
         modelKey: identity.modelKey,
         isInline: identity.isInline,
-        iteration: this.toSummary(itemsDir, savedMeta),
+        iteration: this.toSummary(modelDir, savedMeta),
         deduplicated: false,
         iterations: this.buildSummaries(modelDir, refreshed),
         evictedMeshes: quota.evictedMeshes,
@@ -1644,7 +1760,7 @@ export class IterationStore {
         const bundlePath = join(itemsDir, meta.bundleFileName);
         if (iterStoreIsRegularFile(this.realRoot, bundlePath)) {
           try {
-            const rawJson = gunzipSync(readFileSync(bundlePath)).toString('utf8');
+            const rawJson = iterStoreReadTextOrGzipSync(bundlePath);
             const parsed = JSON.parse(rawJson) as Record<string, unknown>;
             if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
               const sourceCode = typeof parsed.sourceCode === 'string' ? parsed.sourceCode : '';
@@ -1804,7 +1920,7 @@ export class IterationStore {
             const st = lstatSync(bundlePath);
             if (st.isSymbolicLink() || !st.isFile()) continue;
             const parsed = JSON.parse(
-              gunzipSync(readFileSync(bundlePath)).toString('utf8')
+              iterStoreReadTextOrGzipSync(bundlePath)
             ) as { sourceCode?: unknown };
             if (
               typeof parsed.sourceCode === 'string' &&
@@ -1876,7 +1992,7 @@ export class IterationStore {
       if (st.isSymbolicLink() || !st.isFile()) {
         return null;
       }
-      const rawJson = gunzipSync(readFileSync(bundlePath)).toString('utf8');
+      const rawJson = iterStoreReadTextOrGzipSync(bundlePath);
       const parsed = JSON.parse(rawJson) as Record<string, unknown>;
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         return null;
@@ -1901,6 +2017,9 @@ export class IterationStore {
           !Array.isArray(parsed.parameterState)
             ? iterStoreSanitizeOverrides(parsed.parameterState)
             : undefined,
+        triggeringPins: Array.isArray(parsed.triggeringPins)
+          ? sanitizePersistedPins(parsed.triggeringPins)
+          : undefined,
         logs: iterStoreSanitizeLogs(parsed.logs),
         errorSummary:
           typeof parsed.errorSummary === 'string' ? parsed.errorSummary : meta.errorSummary,
@@ -1925,7 +2044,9 @@ export class IterationStore {
     const parameterState =
       bundle.parameterState ??
       buildIterationParameterSnapshot(parameters, bundle.overrides).parameterState;
-    const baseSummary = this.toSummary(itemsDir, meta);
+    const triggeringPins =
+      bundle.triggeringPins && bundle.triggeringPins.length > 0 ? bundle.triggeringPins : undefined;
+    const baseSummary = this.toSummary(modelDir, meta);
     const hydratedSummary: IterationSummary = {
       ...baseSummary,
       ...(parameterMetadataMissing
@@ -1934,6 +2055,9 @@ export class IterationStore {
             parameterState: baseSummary.parameterState ?? parameterState,
             parameterCount: baseSummary.parameterCount ?? Object.keys(parameterState).length,
           }),
+      ...(triggeringPins && baseSummary.triggeringPinCount === undefined
+        ? { triggeringPinCount: triggeringPins.length }
+        : {}),
     };
 
     if (meta.status === 'error') {
@@ -1948,6 +2072,7 @@ export class IterationStore {
         parameters,
         parameterState,
         ...(parameterMetadataMissing ? { parameterMetadataMissing: true } : {}),
+        ...(triggeringPins ? { triggeringPins } : {}),
         logs: bundle.logs,
         dataText: undefined,
         needsRerender: false,
@@ -1955,35 +2080,35 @@ export class IterationStore {
     }
 
     if (meta.hasCachedMesh && meta.meshFileName && ITERATION_SAFE_FILENAME_RE.test(meta.meshFileName)) {
-      const meshPath = iterStoreAssertWithinRealRoot(
-        this.realRoot,
-        join(itemsDir, meta.meshFileName)
-      );
-      try {
-        const st = lstatSync(meshPath);
-        if (!st.isSymbolicLink() && st.isFile()) {
-          const dataText = gunzipSync(readFileSync(meshPath)).toString('utf8');
-          return {
-            summary: hydratedSummary,
-            entryFile: bundle.entryFile,
-            sourceCode: bundle.sourceCode,
-            files: bundle.files,
-            overrides: bundle.overrides,
-            backend: bundle.backend,
-            format: meta.format,
-            parameters,
-            parameterState,
-            ...(parameterMetadataMissing ? { parameterMetadataMissing: true } : {}),
-            logs: bundle.logs,
-            dataText,
-            needsRerender: false,
-          };
+      const meshPath = this.resolveExistingMeshPath(modelDir, meta.meshFileName);
+      if (meshPath) {
+        try {
+          const st = lstatSync(meshPath);
+          if (!st.isSymbolicLink() && st.isFile()) {
+            const dataText = gunzipSync(readFileSync(meshPath)).toString('utf8');
+            return {
+              summary: hydratedSummary,
+              entryFile: bundle.entryFile,
+              sourceCode: bundle.sourceCode,
+              files: bundle.files,
+              overrides: bundle.overrides,
+              backend: bundle.backend,
+              format: meta.format,
+              parameters,
+              parameterState,
+              ...(parameterMetadataMissing ? { parameterMetadataMissing: true } : {}),
+              ...(triggeringPins ? { triggeringPins } : {}),
+              logs: bundle.logs,
+              dataText,
+              needsRerender: false,
+            };
+          }
+        } catch {
+          // Missing or corrupt gzip mesh -> clean up & heal manifest so caller re-renders cleanly
         }
-      } catch {
-        // Missing or corrupt gzip mesh -> clean up & heal manifest so caller re-renders cleanly
       }
 
-      iterStoreSafeUnlink(this.realRoot, meshPath);
+      this.unlinkMeshFile(modelDir, meta.meshFileName);
       meta.hasCachedMesh = false;
       delete meta.meshFileName;
       meta.meshBytesDisk = 0;
@@ -2005,6 +2130,7 @@ export class IterationStore {
       parameters,
       parameterState,
       ...(parameterMetadataMissing ? { parameterMetadataMissing: true } : {}),
+      ...(triggeringPins ? { triggeringPins } : {}),
       logs: bundle.logs,
       dataText: undefined,
       needsRerender: true,
@@ -2026,7 +2152,7 @@ export class IterationStore {
     this.assertIterationId(iterationId);
 
     const modelDir = this.getModelDir(modelKey);
-    const itemsDir = this.getItemsDir(modelDir);
+    const meshDir = this.getMeshDir(modelDir);
     const manifest = this.readManifest(modelKey);
     if (!manifest) {
       return false;
@@ -2043,10 +2169,10 @@ export class IterationStore {
     const meshGz = gzipSync(Buffer.from(mesh.dataText, 'utf8'));
 
     if (meta.meshFileName && meta.meshFileName !== meshFileName && ITERATION_SAFE_FILENAME_RE.test(meta.meshFileName)) {
-      iterStoreSafeUnlink(this.realRoot, join(itemsDir, meta.meshFileName));
+      this.unlinkMeshFile(modelDir, meta.meshFileName);
     }
 
-    iterStoreWriteFileAtomic(this.realRoot, join(itemsDir, meshFileName), meshGz);
+    iterStoreWriteFileAtomic(this.realRoot, join(meshDir, meshFileName), meshGz);
     meta.mode = mode;
     meta.format = format;
     meta.hasCachedMesh = true;
@@ -2359,10 +2485,7 @@ export class IterationStore {
     for (const candidate of meshCandidates) {
       if (totalBytes <= this.maxTotalBytes) break;
       const { state, meta } = candidate;
-      let freed = 0;
-      if (meta.meshFileName && ITERATION_SAFE_FILENAME_RE.test(meta.meshFileName)) {
-        freed = iterStoreSafeUnlink(this.realRoot, join(state.itemsDir, meta.meshFileName));
-      }
+      let freed = this.unlinkMeshFile(state.modelDir, meta.meshFileName);
       if (freed === 0 && meta.meshBytesDisk) {
         freed = meta.meshBytesDisk;
       }
@@ -2395,10 +2518,7 @@ export class IterationStore {
       for (const candidate of iterCandidates) {
         if (totalBytes <= this.maxTotalBytes) break;
         const { state, meta } = candidate;
-        let freed = 0;
-        if (meta.meshFileName && ITERATION_SAFE_FILENAME_RE.test(meta.meshFileName)) {
-          freed += iterStoreSafeUnlink(this.realRoot, join(state.itemsDir, meta.meshFileName));
-        }
+        let freed = this.unlinkMeshFile(state.modelDir, meta.meshFileName);
         if (meta.bundleFileName && ITERATION_SAFE_FILENAME_RE.test(meta.bundleFileName)) {
           freed += iterStoreSafeUnlink(this.realRoot, join(state.itemsDir, meta.bundleFileName));
         }
@@ -2428,10 +2548,7 @@ export class IterationStore {
         protectedMeta.meshFileName &&
         ITERATION_SAFE_FILENAME_RE.test(protectedMeta.meshFileName)
       ) {
-        const freed = iterStoreSafeUnlink(
-          this.realRoot,
-          join(protectedState.itemsDir, protectedMeta.meshFileName)
-        );
+        const freed = this.unlinkMeshFile(protectedState.modelDir, protectedMeta.meshFileName);
         protectedMeta.hasCachedMesh = false;
         delete protectedMeta.meshFileName;
         protectedMeta.meshBytesDisk = 0;
@@ -2464,5 +2581,102 @@ export class IterationStore {
     }
 
     return { evictedMeshes, evictedIterations };
+  }
+
+  /**
+   * Migrates an existing model's history from a legacy `${PLUGIN_DATA}/iterations` store into
+   * this store (e.g., `<workspace>/.openscad_history/`), converting `.bundle.json.gz` files into
+   * plain UTF-8 `.bundle.json` when `compressBundles` is false and moving cached meshes into `cache/`.
+   */
+  async migrateModelFromLegacyStoreAsync(
+    legacyStore: IterationStore,
+    modelKey: string
+  ): Promise<boolean> {
+    this.assertModelKey(modelKey);
+    if (legacyStore.rootDir === this.rootDir) {
+      return false;
+    }
+    if (this.readManifest(modelKey)) {
+      return false;
+    }
+    const legacyManifest = legacyStore.readManifest(modelKey);
+    if (!legacyManifest) {
+      return false;
+    }
+
+    const targetModelDir = this.getModelDir(modelKey);
+    const targetItemsDir = this.getItemsDir(targetModelDir);
+    const targetMeshDir = this.getMeshDir(targetModelDir);
+    const legacyModelDir = legacyStore.getModelDir(modelKey);
+    const legacyItemsDir = legacyStore.getItemsDir(legacyModelDir);
+
+    const migratedIterations: StoredIterationMeta[] = [];
+    for (const meta of legacyManifest.iterations) {
+      await new Promise<void>((r) => setImmediate(r));
+      const cloned: StoredIterationMeta = { ...meta };
+
+      if (meta.bundleFileName && ITERATION_SAFE_FILENAME_RE.test(meta.bundleFileName)) {
+        const legacyBundlePath = join(legacyItemsDir, meta.bundleFileName);
+        if (iterStoreIsRegularFile(legacyStore.realRoot, legacyBundlePath)) {
+          try {
+            const rawJson = iterStoreReadTextOrGzipSync(legacyBundlePath);
+            const parsed = JSON.parse(rawJson);
+            const targetBundleName = this.compressBundles
+              ? `${meta.id}.bundle.json.gz`
+              : `${meta.id}.bundle.json`;
+            const targetBytes = this.compressBundles
+              ? await iterStoreGzipAsync(Buffer.from(JSON.stringify(parsed), 'utf8'))
+              : Buffer.from(JSON.stringify(parsed, null, 2) + '\n', 'utf8');
+            await iterStoreWriteFileAtomicAsync(
+              this.realRoot,
+              join(targetItemsDir, targetBundleName),
+              targetBytes
+            );
+            cloned.bundleFileName = targetBundleName;
+            cloned.bundleBytesDisk = targetBytes.byteLength;
+          } catch {
+            // Skip unreadable legacy bundle cleanly
+          }
+        }
+      }
+
+      if (meta.hasCachedMesh && meta.meshFileName && ITERATION_SAFE_FILENAME_RE.test(meta.meshFileName)) {
+        const legacyMeshPath = legacyStore.resolveExistingMeshPath(legacyModelDir, meta.meshFileName);
+        if (legacyMeshPath) {
+          try {
+            const meshBuf = readFileSync(legacyMeshPath);
+            await iterStoreWriteFileAtomicAsync(
+              this.realRoot,
+              join(targetMeshDir, meta.meshFileName),
+              meshBuf
+            );
+            cloned.hasCachedMesh = true;
+            cloned.meshBytesDisk = meshBuf.byteLength;
+          } catch {
+            cloned.hasCachedMesh = false;
+            delete cloned.meshFileName;
+            cloned.meshBytesDisk = 0;
+          }
+        } else {
+          cloned.hasCachedMesh = false;
+          delete cloned.meshFileName;
+          cloned.meshBytesDisk = 0;
+        }
+      }
+
+      migratedIterations.push(cloned);
+    }
+
+    const nextManifest: StoredModelManifest = {
+      ...legacyManifest,
+      iterations: migratedIterations,
+    };
+    await this.writeManifestAsync(targetModelDir, nextManifest);
+
+    const legacyPins = legacyStore.getPins(modelKey);
+    if (legacyPins.length > 0) {
+      this.savePins(modelKey, legacyPins);
+    }
+    return true;
   }
 }
