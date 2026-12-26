@@ -50,12 +50,34 @@ jobs:
             exit 1
           fi
 
+      - name: Prepare Antigravity Plugin artifact
+        id: prepare-artifact
+        if: matrix.node-version == 24
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GITHUB_SHA_VAL: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          rm -rf dist/artifact
+          mkdir -p dist
+          cp -a antigravity-plugin dist/artifact
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            node scripts/stamp-artifact-version.mjs --dir dist/artifact
+          else
+            {
+              echo "artifact_name=openscad-preview-antigravity-plugin"
+              echo "plugin_version=$(node -p "require('./dist/artifact/plugin.json').version")"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Upload Antigravity Plugin artifact
         if: matrix.node-version == 24
         uses: actions/upload-artifact@v7
         with:
-          name: openscad-preview-antigravity-plugin
-          path: antigravity-plugin/
+          name: ${{ steps.prepare-artifact.outputs.artifact_name }}
+          path: dist/artifact/
           retention-days: 30
 
   build-test-package:

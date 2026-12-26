@@ -3251,5 +3251,68 @@ test('Issue #75 legacy workspaces: detects missing history metadata, migrates in
   }
 });
 
+test('CI stamps PR plugin artifacts with a SemVer dirty git version across plugin.json, mcp-server.mjs, viewer.html, and artifact name', async (t) => {
+  const serverPath = join(PLUGIN_DIR, 'scripts', 'mcp-server.mjs');
+  const viewerPath = join(PLUGIN_DIR, 'scripts', 'viewer.html');
+  const stampScript = join(ROOT, 'scripts', 'stamp-artifact-version.mjs');
+  if (!existsSync(serverPath) || !existsSync(viewerPath)) {
+    t.skip('Skipping PR artifact stamp test because antigravity-plugin/scripts/ is not built');
+    return;
+  }
+
+  const ciYml = readFileSync(join(ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
+  assert.ok(ciYml.includes('scripts/stamp-artifact-version.mjs'), 'ci.yml must invoke stamp-artifact-version.mjs');
+  assert.ok(ciYml.includes('github.event.pull_request.head.sha'), 'ci.yml must pass PR head SHA');
+  assert.ok(ciYml.includes('steps.prepare-artifact.outputs.artifact_name'), 'ci.yml must upload versioned PR artifact name');
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'openscad-stamp-pr-'));
+  try {
+    const stageDir = join(tmpDir, 'artifact');
+    mkdirSync(join(stageDir, 'scripts'), { recursive: true });
+    writeFileSync(join(stageDir, 'plugin.json'), readFileSync(join(PLUGIN_DIR, 'plugin.json')));
+    writeFileSync(join(stageDir, 'scripts', 'mcp-server.mjs'), readFileSync(serverPath));
+    writeFileSync(join(stageDir, 'scripts', 'viewer.html'), readFileSync(viewerPath));
+    const ghOutPath = join(tmpDir, 'github_output.txt');
+    writeFileSync(ghOutPath, '', 'utf8');
+
+    const baseVersion = JSON.parse(readFileSync(join(PLUGIN_DIR, 'plugin.json'), 'utf8')).version as string;
+    execFileSync(
+      'node',
+      [stampScript, '--dir', stageDir, '--pr', '83', '--sha', 'deadbeef1234567890', '--github-output', ghOutPath],
+      { encoding: 'utf8' }
+    );
+
+    const expectedDirty = `${baseVersion}-pr.83.gdeadbee-dirty`;
+    assert.match(expectedDirty, /^\d+\.\d+\.\d+-[0-9A-Za-z.-]+$/, 'dirty version must be valid SemVer 2.0.0');
+
+    const stampedManifest = JSON.parse(readFileSync(join(stageDir, 'plugin.json'), 'utf8')) as { version: string };
+    assert.equal(stampedManifest.version, expectedDirty);
+
+    const stampedViewer = readFileSync(join(stageDir, 'scripts', 'viewer.html'), 'utf8');
+    assert.ok(stampedViewer.includes(expectedDirty), 'viewer.html appInfo.version must be stamped');
+
+    const ghOut = readFileSync(ghOutPath, 'utf8');
+    assert.ok(
+      ghOut.includes(`artifact_name=openscad-preview-antigravity-plugin-${expectedDirty}`),
+      `Expected versioned artifact_name in GITHUB_OUTPUT, got:\n${ghOut}`
+    );
+    assert.ok(ghOut.includes(`plugin_version=${expectedDirty}`));
+
+    // Verify live MCP initialize against the stamped server reports the dirty git version
+    const session = openMcpSession(join(stageDir, 'scripts', 'mcp-server.mjs'));
+    try {
+      const init = await session.call('initialize', { protocolVersion: '2025-03-26' });
+      const info = (init.result as { serverInfo: { name: string; version: string } }).serverInfo;
+      assert.equal(info.name, 'openscad-preview');
+      assert.equal(info.version, expectedDirty);
+    } finally {
+      await session.close();
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
 
 
