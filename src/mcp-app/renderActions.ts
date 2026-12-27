@@ -183,7 +183,7 @@ async function handleRenderExportAction(
             `Cannot resolve iteration "${rawIterationId}" without a valid modelKey or authorized projectId.`
           );
         }
-        const loaded = store.getIteration(resolvedModelKey, rawIterationId);
+        const loaded = await storeHandle.loadIterationAsync(resolvedModelKey, rawIterationId);
         if (!loaded) {
           throw new Error(
             `Iteration "${rawIterationId}" not found for model "${resolvedModelKey}".`
@@ -1085,7 +1085,7 @@ async function handleRenderRestoreIterationAction(
         {}
       ).parameterState;
     } else {
-      const loaded = store.getIteration(modelKey, iterationId);
+      const loaded = await storeHandle.loadIterationAsync(modelKey, iterationId);
       if (!loaded) {
         throw new Error(`Iteration "${iterationId}" not found for model "${modelKey}".`);
       }

@@ -108,8 +108,9 @@ test('non-Git workspace auto-initializes Git repo, excludes .openscad_history in
   assert.match(readmeText, /\.bundle\.json/);
   assert.match(readmeText, /\.git\/info\/exclude/);
 
-  // 4. Plain UTF-8 JSON metadata (NO .gz) in items/, derived mesh cache untracked in cache/
+  // 4. Metadata-only .bundle.json (NO inline sourceCode / NO .gz) in items/, plain .scad files in source/ and items/<id>/
   const itemsDir = join(histDir, modelKey, 'items');
+  const sourceDir = join(histDir, modelKey, 'source');
   const cacheDir = join(histDir, modelKey, 'cache');
   const itemFiles = readdirSync(itemsDir);
   assert.ok(
@@ -121,25 +122,75 @@ test('non-Git workspace auto-initializes Git repo, excludes .openscad_history in
     `items/ must not contain .gz metadata files, got: ${JSON.stringify(itemFiles)}`
   );
   const parsedBundle = JSON.parse(readFileSync(join(itemsDir, `${iterationId}.bundle.json`), 'utf8')) as {
-    sourceCode: string;
+    schemaVersion?: number;
+    sourceCode?: string;
+    externalFilesDir?: string;
+    files?: Array<{ path: string; content?: string; external?: boolean }>;
     description: string;
   };
-  assert.match(parsedBundle.sourceCode, /w = 20/);
+  assert.equal(parsedBundle.schemaVersion, 2);
+  assert.equal(parsedBundle.sourceCode, undefined, '.bundle.json must NOT embed inline sourceCode');
+  assert.equal(parsedBundle.externalFilesDir, iterationId);
+  assert.equal(parsedBundle.files?.[0]?.path, 'bracket.scad');
+  assert.equal(parsedBundle.files?.[0]?.external, true);
+  assert.equal(parsedBundle.files?.[0]?.content, undefined, '.bundle.json must NOT embed inline file content');
   assert.equal(parsedBundle.description, 'Initial 20mm bracket');
+
+  assert.match(readFileSync(join(sourceDir, 'bracket.scad'), 'utf8'), /w = 20/);
+  assert.match(readFileSync(join(itemsDir, iterationId, 'bracket.scad'), 'utf8'), /w = 20/);
 
   const cacheFiles = readdirSync(cacheDir);
   assert.ok(cacheFiles.includes(`${iterationId}.off.gz`), 'derived mesh cache must live in cache/');
 
-  // 5. Commit landed on the current branch with ONLY .openscad_history metadata (never cache/)
+  // 5. Commit landed on the current branch with source/bracket.scad + metadata JSON (never cache/ or items/<id>/)
   const committedFiles = git(['diff-tree', '--no-commit-id', '--name-only', '-r', '--root', 'HEAD']).split('\n');
   assert.ok(committedFiles.includes('.openscad_history/README.md'));
   assert.ok(committedFiles.includes(`.openscad_history/${modelKey}/manifest.json`));
+  assert.ok(committedFiles.includes(`.openscad_history/${modelKey}/source/bracket.scad`));
   assert.ok(committedFiles.includes(`.openscad_history/${modelKey}/items/${iterationId}.bundle.json`));
   assert.ok(
     !committedFiles.some((f) => f.includes('/cache/')),
     `derived mesh caches must never be committed: ${JSON.stringify(committedFiles)}`
   );
+  assert.ok(
+    !committedFiles.some((f) => f.includes(`/items/${iterationId}/`)),
+    `untracked per-iteration local snapshot dirs must never be committed: ${JSON.stringify(committedFiles)}`
+  );
   assert.match(git(['log', '-1', '--format=%s']), /openscad\(bracket\.scad\): v1/);
+
+  // 5b. Modifying bracket.scad produces a clean native line-by-line git diff on source/bracket.scad!
+  writeFileSync(scadPath, 'w = 28;\ncube([w, 12, 8]);\n', 'utf8');
+  await send({
+    jsonrpc: '2.0',
+    id: 22,
+    method: 'tools/call',
+    params: {
+      name: 'preview_openscad',
+      arguments: { filePath: scadPath, changeDescription: 'Widen bracket to 28mm' },
+    },
+  });
+  assert.equal((messages.find((m) => m.id === 22)?.result as { isError: boolean }).isError, false);
+  const gitDiff = git(['diff', 'HEAD~1', 'HEAD', '--', `.openscad_history/${modelKey}/source/bracket.scad`]);
+  assert.match(gitDiff, /^-w = 20;$/m, `expected native removed line in git diff:\n${gitDiff}`);
+  assert.match(gitDiff, /^\+w = 28;$/m, `expected native added line in git diff:\n${gitDiff}`);
+
+  // 5c. Fresh-clone recovery: deleting untracked items/<v1Id>/ and cache/<v1Id>.off.gz still recovers v1 from Git!
+  rmSync(join(itemsDir, iterationId), { recursive: true, force: true });
+  rmSync(join(cacheDir, `${iterationId}.off.gz`), { force: true });
+  await send({
+    jsonrpc: '2.0',
+    id: 23,
+    method: 'tools/call',
+    params: { name: 'render_scad', arguments: { action: 'get_iteration', modelKey, iterationId } },
+  });
+  const hydratedV1 = messages.find((m) => m.id === 23)?.result as {
+    isError: boolean;
+    structuredContent: { ok: boolean; sourceCode: string; dataText?: string };
+  };
+  assert.equal(hydratedV1.isError, false);
+  assert.equal(hydratedV1.structuredContent.ok, true);
+  assert.match(hydratedV1.structuredContent.sourceCode, /w = 20/);
+  assert.equal(existsSync(join(itemsDir, iterationId, 'bracket.scad')), true);
 
   // 6. git status has zero .openscad_history noise
   const statusLines = git(['status', '--porcelain']).split('\n').filter(Boolean);
@@ -491,9 +542,18 @@ test('existing legacy PLUGIN_DATA/iterations history migrates seamlessly into wo
   assert.equal(res.structuredContent.timeline?.persistedPins?.[0]?.note, 'Keep legacy pin');
 
   const itemsDir = join(wsDir, WORKSPACE_HISTORY_DIR_NAME, modelKey, 'items');
+  const sourceDir = join(wsDir, WORKSPACE_HISTORY_DIR_NAME, modelKey, 'source');
   const itemFiles = readdirSync(itemsDir);
   assert.equal(itemFiles.filter((f) => f.endsWith('.bundle.json')).length, 2);
   assert.equal(itemFiles.filter((f) => f.endsWith('.gz')).length, 0);
+
+  // Migrated v1 bundle has NO inline sourceCode and wrote plain gear.scad outside JSON
+  const migratedV1Bundle = JSON.parse(
+    readFileSync(join(itemsDir, `${legacyRec.iteration.id}.bundle.json`), 'utf8')
+  ) as { sourceCode?: string };
+  assert.equal(migratedV1Bundle.sourceCode, undefined);
+  assert.match(readFileSync(join(itemsDir, legacyRec.iteration.id, 'gear.scad'), 'utf8'), /teeth = 10/);
+  assert.match(readFileSync(join(sourceDir, 'gear.scad'), 'utf8'), /teeth = 12/);
 
   transport.dispose();
 });

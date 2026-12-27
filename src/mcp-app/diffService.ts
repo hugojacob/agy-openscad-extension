@@ -1055,7 +1055,7 @@ export async function serverLoadIterationOperand(params: {
     ensureGit: false,
   });
   const store = storeHandle.store;
-  const loaded = store.getIteration(params.modelKey, params.iterationId);
+  const loaded = await storeHandle.loadIterationAsync(params.modelKey, params.iterationId);
   if (!loaded) {
     throw new Error(`Iteration "${params.iterationId}" not found for model "${params.modelKey}".`);
   }

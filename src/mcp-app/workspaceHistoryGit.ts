@@ -10,8 +10,9 @@ import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { writeFileAtomicSafe, writeFileAtomicSafeAsync } from './atomicFs.ts';
-import { isValidModelKey } from './iterationStore.ts';
+import { isValidModelKey, type ExternalIterationFileRef } from './iterationStore.ts';
 import { defaultServerLogger, type ServerLogger } from './logger.ts';
+import type { WorkspaceFilePayload } from '../shared/protocol.ts';
 import {
   clearWorkspaceDepsCaches,
   resolveCachedGitTopLevelAsync,
@@ -37,8 +38,11 @@ It stores per-model design revision history, parameter snapshots, spatial pins, 
 └── <modelKey>/                            # SHA-256 hash of the canonical .scad file path
     ├── manifest.json                      # Ordered revision timeline (v1..vN), bounds & parameter summaries
     ├── pins.json                          # Untracked local draft pins active in the viewer
+    ├── source/
+    │   └── <entryFile> (+ deps)           # Tracked .scad & dependency files (stable paths for native git diff)
     ├── items/
-    │   └── <iterId>.bundle.json           # Plain UTF-8 JSON snapshot (source, deps, params, logs, triggeringPins)
+    │   ├── <iterId>.bundle.json           # Tracked metadata JSON (params, overrides, logs, triggeringPins — no .scad)
+    │   └── <iterId>/                      # Untracked local per-iteration .scad snapshot (instant disk diff & checkout)
     └── cache/
         └── <iterId>.<off|svg>.gz          # Untracked local rendered mesh cache (regenerated on demand)
 \`\`\`
@@ -46,14 +50,16 @@ It stores per-model design revision history, parameter snapshots, spatial pins, 
 ## How Git Integration Works
 
 - **Workspace Git repository**: If this workspace was not already inside a Git repository, the plugin initializes one automatically (\`git init\`). If a Git repository already existed, the plugin reuses it.
-- **Local exclude (\`.git/info/exclude\`)**: The plugin adds \`.openscad_history/\` to \`.git/info/exclude\` (local to this clone — your tracked \`.gitignore\` is never modified) so untracked draft \`pins.json\` files and derived mesh caches under \`cache/\` never clutter \`git status\`.
-- **Current-branch history commits (model changes only)**: The plugin commits **only** when a successful iteration actually changes the model (or when history is migrated/cleared), staging \`README.md\`, \`manifest.json\`, and \`items/*.bundle.json\` on the current branch via \`git commit --only\`. Adding or editing spatial pins in the viewer does **not** create Git commits — instead, the active pins that triggered a modification are stored inside that iteration's \`items/<iterId>.bundle.json\` (\`triggeringPins\`) when the modified model lands. Your own working-tree \`.scad\` edits and staged files in \`.git/index\` are never touched or committed automatically.
-- **Plain UTF-8 JSON metadata (no \`.gz\`)**: Files in \`items/\` are stored as uncompressed UTF-8 JSON because Git already zlib-compresses and delta-packs plain text efficiently across commits (pre-gzipping metadata breaks Git delta compression). Derived 3D/2D render meshes in \`cache/\` remain untracked and gzipped on local disk and are regenerated automatically if deleted.
+- **Local exclude (\`.git/info/exclude\`)**: The plugin adds \`.openscad_history/\` to \`.git/info/exclude\` (local to this clone — your tracked \`.gitignore\` is never modified) so untracked draft \`pins.json\`, local per-iteration snapshots in \`items/<iterId>/\`, and derived mesh caches under \`cache/\` never clutter \`git status\`.
+- **Current-branch history commits (model changes only)**: The plugin commits **only** when a successful iteration actually changes the model (or when history is migrated/cleared), staging \`README.md\`, \`manifest.json\`, \`source/**\`, and \`items/*.bundle.json\` on the current branch via an isolated temporary Git index. Your own working-tree \`.scad\` edits and staged files in \`.git/index\` are never touched or committed automatically.
+- **Readable \`.scad\` files outside JSON**: Your \`.scad\` source and dependency files are stored as plain files in \`source/\` (modified in place per commit so \`git log -p\` and \`git show\` produce clean line-by-line diffs) and kept out of \`items/*.bundle.json\`. Adding or editing spatial pins does **not** create Git commits; instead, the active pins that triggered a modification are stored in that iteration's \`items/<iterId>.bundle.json\` (\`triggeringPins\`).
+- **Plain UTF-8 JSON metadata (no \`.gz\`)**: Metadata in \`items/*.bundle.json\` is stored as uncompressed UTF-8 JSON because Git already zlib-compresses and delta-packs plain text efficiently across commits. Derived 3D/2D render meshes in \`cache/\` remain untracked and gzipped on local disk and are regenerated automatically if deleted.
 
 ## Useful Commands
 
-- View design-history commits: \`git log -- .openscad_history\`
-- Inspect a specific revision bundle (including any \`triggeringPins\`): open \`.openscad_history/<modelKey>/items/<iterId>.bundle.json\`
+- View line-by-line \`.scad\` history diffs: \`git log -p -- .openscad_history/<modelKey>/source/\`
+- Diff two saved revisions directly on disk: \`diff -u .openscad_history/<modelKey>/items/<iterA>/<file>.scad .openscad_history/<modelKey>/items/<iterB>/<file>.scad\`
+- Inspect a revision's metadata & \`triggeringPins\`: open \`.openscad_history/<modelKey>/items/<iterId>.bundle.json\`
 - Clear local render caches safely: remove \`.openscad_history/<modelKey>/cache/\` (rebuilt lazily on demand)
 `;
 
@@ -384,6 +390,21 @@ export async function commitWorkspaceHistoryAsync(params: {
       }
     }
 
+    const collectRegularFiles = async (dirAbs: string, relPrefix: string): Promise<void> => {
+      const entries = await readdir(dirAbs, { withFileTypes: true });
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
+        const nextAbs = join(dirAbs, entry.name);
+        const nextRel = `${relPrefix}/${entry.name}`;
+        if (entry.isDirectory()) {
+          await collectRegularFiles(nextAbs, nextRel);
+        } else if (entry.isFile()) {
+          toStageFiles.push(nextRel);
+        }
+      }
+    };
+
     for (const mKey of targetModelKeys) {
       const modelAbs = join(historyAbs, mKey);
       const modelRel = `${historyRel}/${mKey}`;
@@ -393,13 +414,25 @@ export async function commitWorkspaceHistoryAsync(params: {
       if (await wsHistPathExists(join(modelAbs, 'manifest.json'))) {
         toStageFiles.push(`${modelRel}/manifest.json`);
       }
+      const sourceAbs = join(modelAbs, 'source');
+      if (await wsHistPathExists(sourceAbs)) {
+        try {
+          await collectRegularFiles(sourceAbs, `${modelRel}/source`);
+        } catch (err) {
+          logger.debug('Skipped reading .openscad_history source dir for staging', {
+            component: 'workspaceHistoryGit',
+            sourceAbs,
+            error: err,
+          });
+        }
+      }
       const itemsAbs = join(modelAbs, 'items');
       if (await wsHistPathExists(itemsAbs)) {
         try {
           const itemEntries = await readdir(itemsAbs, { withFileTypes: true });
           for (const item of itemEntries) {
             if (!item.isFile()) continue;
-            // Stage only metadata bundles (.bundle.json / legacy .bundle.json.gz), never derived mesh caches
+            // Stage only metadata bundles (.bundle.json / legacy .bundle.json.gz), never local per-iter dirs or caches
             if (item.name.endsWith('.bundle.json') || item.name.endsWith('.bundle.json.gz')) {
               toStageFiles.push(`${modelRel}/items/${item.name}`);
             }
@@ -581,6 +614,81 @@ export async function commitWorkspaceHistoryAsync(params: {
       await unlink(tempIndexPath).catch(() => undefined);
     }
   });
+}
+
+/**
+ * Lazily recovers externalized `.scad` and dependency files for a historical iteration from
+ * Git history (e.g., after a fresh `git clone` where untracked `items/<iterId>/` folders are
+ * not yet present locally) by locating the commit that introduced `items/<iterId>.bundle.json`
+ * and reading `.openscad_history/<modelKey>/source/<relPath>` at that commit.
+ */
+export async function hydrateExternalIterationFilesFromGitAsync(params: {
+  workspaceRoot: string;
+  modelKey: string;
+  iterationId: string;
+  missingFiles: readonly ExternalIterationFileRef[];
+  logger?: ServerLogger;
+}): Promise<WorkspaceFilePayload[]> {
+  if (params.missingFiles.length === 0 || !isValidModelKey(params.modelKey)) {
+    return [];
+  }
+  const logger = params.logger ?? defaultServerLogger;
+  let realWs: string;
+  try {
+    realWs = await realpath(resolve(params.workspaceRoot));
+  } catch {
+    return [];
+  }
+  const repoRoot = await resolveCachedGitTopLevelAsync(realWs);
+  if (!repoRoot) {
+    return [];
+  }
+  const historyAbs = join(realWs, WORKSPACE_HISTORY_DIR_NAME);
+  const historyRel = relative(repoRoot, historyAbs).replace(/\\/g, '/');
+  if (!historyRel || historyRel.startsWith('..') || isAbsolute(historyRel)) {
+    return [];
+  }
+
+  const bundleRel = `${historyRel}/${params.modelKey}/items/${params.iterationId}.bundle.json`;
+  const logRes = await wsHistRunGit(repoRoot, [
+    'log',
+    '-n',
+    '1',
+    '--diff-filter=A',
+    '--format=%H',
+    '--',
+    bundleRel,
+  ]);
+  const commitSha = logRes.ok ? logRes.stdout.trim() : '';
+  if (!commitSha || !/^[0-9a-f]{40}$/i.test(commitSha)) {
+    return [];
+  }
+
+  const recovered: WorkspaceFilePayload[] = [];
+  for (const ref of params.missingFiles) {
+    const gitObjPath = `${commitSha}:${historyRel}/${params.modelKey}/source/${ref.path}`;
+    try {
+      const { stdout } = await wsHistExecFileAsync('git', ['show', gitObjPath], {
+        cwd: repoRoot,
+        encoding: 'buffer',
+        timeout: WORKSPACE_HISTORY_GIT_TIMEOUT_MS,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      const buf = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
+      recovered.push({
+        path: ref.path,
+        content: ref.encoding === 'base64' ? buf.toString('base64') : buf.toString('utf8'),
+        encoding: ref.encoding,
+      });
+    } catch (err) {
+      logger.debug('Could not hydrate external iteration file from Git commit', {
+        component: 'workspaceHistoryGit',
+        gitObjPath,
+        error: err,
+      });
+    }
+  }
+  return recovered;
 }
 
 /**

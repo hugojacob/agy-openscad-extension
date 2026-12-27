@@ -9,7 +9,11 @@ import {
   DeferredAssetStore,
   defaultDeferredAssetStore,
 } from './deferredAssets.ts';
-import { IterationStore, type StoredModelInfo } from './iterationStore.ts';
+import {
+  IterationStore,
+  type LoadedIterationRecord,
+  type StoredModelInfo,
+} from './iterationStore.ts';
 import { ServerLogger, defaultServerLogger } from './logger.ts';
 import {
   AuthorizedProjectRegistry,
@@ -28,6 +32,7 @@ import {
   WorkspaceHistoryIndex,
   commitWorkspaceHistoryAsync,
   ensureWorkspaceGitRepoAsync,
+  hydrateExternalIterationFilesFromGitAsync,
   type CommitWorkspaceHistoryResult,
 } from './workspaceHistoryGit.ts';
 
@@ -45,6 +50,10 @@ export interface ResolvedIterationStoreHandle {
     commitMessage: string,
     modelKey?: string
   ): Promise<CommitWorkspaceHistoryResult | null>;
+  loadIterationAsync(
+    modelKey: string,
+    iterationId: string
+  ): Promise<LoadedIterationRecord | null>;
 }
 
 /**
@@ -121,6 +130,7 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
       rootDir: historyDir,
       compressBundles: false,
       meshSubdir: 'cache',
+      externalizeFiles: true,
     });
     workspaceStores.set(historyDir, created);
     while (workspaceStores.size > MAX_CACHED_WORKSPACE_STORES) {
@@ -191,11 +201,17 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
       }
     }
 
+    const defaultLoadIterationAsync = async (
+      mKey: string,
+      iterId: string
+    ): Promise<LoadedIterationRecord | null> => defaultStore.getIteration(mKey, iterId);
+
     if (!targetWsRoot) {
       return {
         store: defaultStore,
         isWorkspaceHistory: false,
         commitHistoryAsync: async () => null,
+        loadIterationAsync: defaultLoadIterationAsync,
       };
     }
 
@@ -207,6 +223,7 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
         store: defaultStore,
         isWorkspaceHistory: false,
         commitHistoryAsync: async () => null,
+        loadIterationAsync: defaultLoadIterationAsync,
       };
     }
 
@@ -223,6 +240,7 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
           workspaceRoot: realWs,
           isWorkspaceHistory: false,
           commitHistoryAsync: async () => null,
+          loadIterationAsync: defaultLoadIterationAsync,
         };
       }
     }
@@ -240,6 +258,7 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
         store: defaultStore,
         isWorkspaceHistory: false,
         commitHistoryAsync: async () => null,
+        loadIterationAsync: defaultLoadIterationAsync,
       };
     }
 
@@ -253,6 +272,37 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
         commitMessage,
         logger,
       });
+    };
+
+    const loadIterationAsync = async (
+      mKey: string,
+      iterId: string
+    ): Promise<LoadedIterationRecord | null> => {
+      const loaded = wsStore.getIteration(mKey, iterId);
+      if (!loaded || !loaded.missingExternalFiles || loaded.missingExternalFiles.length === 0) {
+        return loaded;
+      }
+      const recovered = await hydrateExternalIterationFilesFromGitAsync({
+        workspaceRoot: realWs,
+        modelKey: mKey,
+        iterationId: iterId,
+        missingFiles: loaded.missingExternalFiles,
+        logger,
+      });
+      if (recovered.length > 0) {
+        try {
+          await wsStore.cacheExternalIterationFilesAsync(mKey, iterId, recovered);
+        } catch (err) {
+          logger.debug('Could not cache Git-hydrated iteration files locally', {
+            component: 'serverContext',
+            modelKey: mKey,
+            iterationId: iterId,
+            error: err,
+          });
+        }
+        return wsStore.getIteration(mKey, iterId) ?? loaded;
+      }
+      return loaded;
     };
 
     if (params.modelKey) {
@@ -274,6 +324,7 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
       workspaceRoot: realWs,
       isWorkspaceHistory: true,
       commitHistoryAsync,
+      loadIterationAsync,
     };
   };
 
