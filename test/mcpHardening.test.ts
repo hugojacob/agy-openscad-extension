@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -16,7 +17,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { PassThrough, type Readable, type Writable } from 'node:stream';
 import test from 'node:test';
 import { withAdvisoryFileLockAsync } from '../src/mcp-app/atomicFs.ts';
@@ -42,6 +43,7 @@ import { createMcpServerHandler } from '../src/mcp-app/requestRouter.ts';
 import { createServerContext } from '../src/mcp-app/serverContext.ts';
 import {
   pruneSnapshotDirFifo,
+  pruneSnapshotDirFifoAsync,
   saveSnapshotPngAsync,
 } from '../src/mcp-app/snapshotStore.ts';
 import { MCP_TOOLS, findToolDefinition } from '../src/mcp-app/toolsSchema.ts';
@@ -640,4 +642,201 @@ test('P4: viewerRpc pins parent origin after ui/initialize, rejects foreign sour
   await assert.rejects(() => inflight, /disposed/i);
   assert.equal(client.getPendingCount(), 0);
   assert.equal(listeners.size, 0);
+});
+
+test('snapshotStore saveSnapshotPngAsync serializes concurrent bursts in arrival order across aliases, survives mid-burst rejections, and enforces strict FIFO tiebreaking', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'openscad-snap-race-'));
+  const snapDir = join(tmpDir, 'snapshots');
+  const outsideDir = mkdtempSync(join(tmpdir(), 'openscad-snap-race-out-'));
+  try {
+    const tinyPngBase64 = makeTinyPngBase64();
+    const largePngBuf = Buffer.concat([
+      Buffer.from(tinyPngBase64, 'base64'),
+      Buffer.alloc(512 * 1024, 0x41),
+    ]);
+    const largePngBase64 = largePngBuf.toString('base64');
+
+    // 1. Fire 30 concurrent saves with large (512 KiB) payloads on #1..#5 and tiny payloads on #6..#30
+    // Without arrival-order serialization, #1..#5 finish writing AFTER #6..#30 and invert FIFO eviction.
+    const saved = await Promise.all(
+      Array.from({ length: 30 }, (_, idx) =>
+        saveSnapshotPngAsync({
+          pngBase64: idx < 5 ? largePngBase64 : tinyPngBase64,
+          displayName: `burst_${idx + 1}.scad`,
+          snapshotDir: snapDir,
+        })
+      )
+    );
+
+    // Filenames must preserve monotonic (timestamp, sequence) arrival order, and prunedCount must be exact
+    let prevTs = 0;
+    let prevSeq = 0;
+    for (let i = 0; i < saved.length; i++) {
+      const m = /^snap-(\d+)-(\d+)-burst_(\d+)\.png$/.exec(basename(saved[i].path));
+      assert.ok(m, `unexpected snapshot filename: ${saved[i].path}`);
+      const ts = Number(m[1]);
+      const seq = Number(m[2]);
+      assert.equal(Number(m[3]), i + 1);
+      assert.ok(ts >= prevTs, `snapshot timestamp regressed at #${i + 1}: ${ts} < ${prevTs}`);
+      assert.ok(seq > prevSeq, `snapshot sequence did not advance at #${i + 1}: ${seq} <= ${prevSeq}`);
+      assert.equal(
+        saved[i].prunedCount,
+        i < 20 ? 0 : 1,
+        `unexpected prunedCount at burst #${i + 1}`
+      );
+      prevTs = ts;
+      prevSeq = seq;
+    }
+
+    // Exactly 20 regular PNGs remain: oldest 10 evicted, newest 20 retained
+    const remaining = readdirSync(snapDir).filter((f) => f.endsWith('.png'));
+    assert.equal(remaining.length, 20);
+    for (let i = 0; i < 10; i++) {
+      assert.equal(existsSync(saved[i].path), false, `oldest snapshot #${i + 1} should be evicted`);
+    }
+    for (let i = 10; i < 30; i++) {
+      assert.equal(existsSync(saved[i].path), true, `recent snapshot #${i + 1} should remain`);
+    }
+
+    // 2. Real mid-burst queued rejection (queue depth > 1 via Promise.allSettled) must not poison later tasks
+    const nonDirPath = join(tmpDir, 'not-a-dir');
+    writeFileSync(nonDirPath, 'blocker');
+    const recoveryDir = join(tmpDir, 'recovery-snaps');
+    const settled = await Promise.allSettled([
+      saveSnapshotPngAsync({
+        pngBase64: largePngBase64,
+        displayName: 'before_fail.scad',
+        snapshotDir: recoveryDir,
+      }),
+      saveSnapshotPngAsync({
+        pngBase64: tinyPngBase64,
+        displayName: 'mid_fail.scad',
+        snapshotDir: nonDirPath,
+      }),
+      saveSnapshotPngAsync({
+        pngBase64: tinyPngBase64,
+        displayName: 'after_fail.scad',
+        snapshotDir: recoveryDir,
+      }),
+    ]);
+    assert.equal(settled[0].status, 'fulfilled');
+    assert.equal(settled[1].status, 'rejected');
+    if (settled[1].status === 'rejected') {
+      assert.match(String(settled[1].reason), /not a directory/i);
+    }
+    assert.equal(settled[2].status, 'fulfilled');
+    if (settled[0].status === 'fulfilled' && settled[2].status === 'fulfilled') {
+      assert.equal(existsSync(settled[0].value.path), true);
+      assert.equal(existsSync(settled[2].value.path), true);
+    }
+
+    // 3. Mixed symlinked ancestor alias path (realDir !== rawDir) must preserve strict arrival order
+    const realParent = join(tmpDir, 'real-parent');
+    mkdirSync(realParent, { recursive: true });
+    const aliasParent = join(tmpDir, 'alias-parent');
+    symlinkSync(realParent, aliasParent);
+    const realAliasSnapDir = join(realParent, 'snaps');
+    const aliasSnapDir = join(aliasParent, 'snaps');
+    const aliasResults = await Promise.all([
+      saveSnapshotPngAsync({
+        pngBase64: largePngBase64,
+        displayName: 'alias_1.scad',
+        snapshotDir: aliasSnapDir,
+        fifoLimit: 2,
+      }),
+      saveSnapshotPngAsync({
+        pngBase64: tinyPngBase64,
+        displayName: 'alias_2.scad',
+        snapshotDir: realAliasSnapDir,
+        fifoLimit: 2,
+      }),
+      saveSnapshotPngAsync({
+        pngBase64: tinyPngBase64,
+        displayName: 'alias_3.scad',
+        snapshotDir: aliasSnapDir,
+        fifoLimit: 2,
+      }),
+    ]);
+    assert.equal(aliasResults[0].prunedCount, 0);
+    assert.equal(aliasResults[1].prunedCount, 0);
+    assert.equal(aliasResults[2].prunedCount, 1);
+    assert.equal(existsSync(aliasResults[0].path), false, 'oldest aliased write #1 should be evicted');
+    assert.equal(existsSync(aliasResults[1].path), true, 'aliased write #2 should remain');
+    assert.equal(existsSync(aliasResults[2].path), true, 'aliased write #3 should remain');
+
+    // 4. Strict weak ordering (transitivity), arbitrary-precision (ts, seq), uppercase .PNG, subdir/symlink skip
+    const tieDir = join(tmpDir, 'tie-snaps');
+    mkdirSync(tieDir, { recursive: true });
+    const fixedTime = new Date(1_700_000_000_000);
+    const touchFixed = (name: string): string => {
+      const p = join(tieDir, name);
+      writeFileSync(p, name);
+      utimesSync(p, fixedTime, fixedTime);
+      return p;
+    };
+
+    // Counterexample that broke non-partitioned comparators: non-matching + varying seq widths
+    const nonMatchA = touchFixed('a-legacy.PNG');
+    const nonMatchB = touchFixed('snap-100-15.png');
+    const matchSeq2 = touchFixed('snap-100-2-x.png');
+    const matchSeq10 = touchFixed('snap-100-10-x.png');
+    const matchSeq9999 = touchFixed('snap-1700000000000-9999-a.png');
+    const matchSeq10000 = touchFixed('snap-1700000000000-10000-b.png');
+    // Timestamps above Number.MAX_SAFE_INTEGER (precision loss guard) + ts1 < ts2 with seq1 > seq2
+    const bigTsOlder = touchFixed('snap-9007199254740992-0002-a.png');
+    const bigTsNewer = touchFixed('snap-9007199254740993-0001-b.png');
+
+    // Non-file entries (symlinked .png and directory named *.png) must be ignored
+    const outsidePng = join(outsideDir, 'keep.png');
+    writeFileSync(outsidePng, 'keep');
+    symlinkSync(outsidePng, join(tieDir, '0000-sym.png'));
+    const subdirPng = join(tieDir, '0000-dir.png');
+    mkdirSync(subdirPng, { recursive: true });
+
+    // Step-by-step eviction proves exact total order:
+    // non-matching ASCII ('a-legacy.PNG' < 'snap-100-15.png')
+    // < matching numeric (100/2 < 100/10 < 1700000000000/9999 < 1700000000000/10000 < 9007199254740992/2 < 9007199254740993/1)
+    assert.equal(await pruneSnapshotDirFifoAsync(tieDir, 7), 1);
+    assert.equal(existsSync(nonMatchA), false, 'non-matching ASCII oldest a-legacy.PNG evicted 1st');
+    assert.equal(await pruneSnapshotDirFifoAsync(tieDir, 6), 1);
+    assert.equal(existsSync(nonMatchB), false, 'non-matching snap-100-15.png evicted 2nd');
+    assert.equal(await pruneSnapshotDirFifoAsync(tieDir, 5), 1);
+    assert.equal(existsSync(matchSeq2), false, 'snap-100-2-x.png evicted 3rd (before seq 10)');
+    assert.equal(await pruneSnapshotDirFifoAsync(tieDir, 4), 1);
+    assert.equal(existsSync(matchSeq10), false, 'snap-100-10-x.png evicted 4th');
+    assert.equal(await pruneSnapshotDirFifoAsync(tieDir, 3), 1);
+    assert.equal(existsSync(matchSeq9999), false, 'seq 9999 evicted 5th (before seq 10000)');
+    assert.equal(await pruneSnapshotDirFifoAsync(tieDir, 2.9), 1); // fractional limit floors to 2
+    assert.equal(existsSync(matchSeq10000), false, 'seq 10000 evicted 6th');
+    assert.equal(existsSync(bigTsOlder), true);
+    assert.equal(existsSync(bigTsNewer), true);
+    assert.equal(readFileSync(outsidePng, 'utf8'), 'keep');
+    assert.equal(existsSync(subdirPng), true);
+
+    // Sync pruneSnapshotDirFifo must also preserve exact >MAX_SAFE_INTEGER ordering
+    const syncPruned = pruneSnapshotDirFifo(tieDir, 1);
+    assert.equal(syncPruned, 1);
+    assert.equal(existsSync(bigTsOlder), false, '9007199254740992 should be evicted before 9007199254740993');
+    assert.equal(existsSync(bigTsNewer), true, '9007199254740993 should remain');
+
+    // 5. pruneSnapshotDirFifoAsync edge cases: ENOENT, invalid limits, and non-ENOENT propagation
+    assert.equal(await pruneSnapshotDirFifoAsync(join(tmpDir, 'does-not-exist'), 5), 0);
+    assert.equal(pruneSnapshotDirFifo(join(tmpDir, 'does-not-exist'), 5), 0);
+    assert.equal(await pruneSnapshotDirFifoAsync(tieDir, 0), 0);
+    assert.equal(await pruneSnapshotDirFifoAsync(tieDir, -5), 0);
+    assert.equal(await pruneSnapshotDirFifoAsync(tieDir, Number.NaN), 0);
+    assert.equal(await pruneSnapshotDirFifoAsync(tieDir, Number.POSITIVE_INFINITY), 0);
+    assert.equal(await pruneSnapshotDirFifoAsync(tieDir, Number.NEGATIVE_INFINITY), 0);
+    await assert.rejects(
+      () => pruneSnapshotDirFifoAsync(nonDirPath, 5),
+      (err: unknown) => (err as NodeJS.ErrnoException | undefined)?.code === 'ENOTDIR'
+    );
+    assert.throws(
+      () => pruneSnapshotDirFifo(nonDirPath, 5),
+      (err: unknown) => (err as NodeJS.ErrnoException | undefined)?.code === 'ENOTDIR'
+    );
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  }
 });

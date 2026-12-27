@@ -3,13 +3,13 @@
 // Licensed under the MIT License. See LICENSE for details.
 
 import {
-  existsSync,
   lstatSync,
   mkdirSync,
   readdirSync,
   realpathSync,
   unlinkSync,
 } from 'node:fs';
+import { lstat, mkdir, readdir, realpath, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { writeFileAtomicSafe, writeFileAtomicSafeAsync } from './atomicFs.ts';
@@ -20,8 +20,11 @@ export const SNAPSHOT_FIFO_LIMIT = 20;
 const PNG_SIGNATURE_BYTES = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
 const VALID_PNG_COLOR_TYPES = new Set([0, 2, 3, 4, 6]);
 const VALID_PNG_BIT_DEPTHS = new Set([1, 2, 4, 8, 16]);
+const SNAPSHOT_FILE_ORDER_RE = /^snap-(\d+)-(\d+)-/;
 
 let snapshotWriteSeq = 0;
+let lastSnapshotTimestampMs = 0;
+let snapshotWriteQueue: Promise<void> = Promise.resolve();
 
 export interface SavedSnapshotResult {
   path: string;
@@ -57,11 +60,58 @@ function ensureSafeSnapshotRoot(rawDir: string): string {
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
     if (code === 'ENOENT') {
       mkdirSync(rawDir, { recursive: true });
+      const createdSt = lstatSync(rawDir);
+      if (createdSt.isSymbolicLink()) {
+        throw new Error(`Refusing to write snapshot: directory is a symlink ("${rawDir}")`);
+      }
+      if (!createdSt.isDirectory()) {
+        throw new Error(`Refusing to write snapshot: path is not a directory ("${rawDir}")`);
+      }
     } else {
       throw err;
     }
   }
   return realpathSync(rawDir);
+}
+
+async function ensureSafeSnapshotRootAsync(rawDir: string): Promise<string> {
+  try {
+    const st = await lstat(rawDir);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to write snapshot: directory is a symlink ("${rawDir}")`);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`Refusing to write snapshot: path is not a directory ("${rawDir}")`);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT') {
+      await mkdir(rawDir, { recursive: true });
+      const createdSt = await lstat(rawDir);
+      if (createdSt.isSymbolicLink()) {
+        throw new Error(`Refusing to write snapshot: directory is a symlink ("${rawDir}")`);
+      }
+      if (!createdSt.isDirectory()) {
+        throw new Error(`Refusing to write snapshot: path is not a directory ("${rawDir}")`);
+      }
+    } else {
+      throw err;
+    }
+  }
+  return realpath(rawDir);
+}
+
+/**
+ * Serializes intra-process async snapshot writes and FIFO pruning in strict arrival order
+ * across canonical and aliased paths without nested locks, map leaks, or rejection poisoning.
+ */
+function enqueueSnapshotWrite<T>(task: () => Promise<T>): Promise<T> {
+  const next = snapshotWriteQueue.then(task);
+  snapshotWriteQueue = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
 }
 
 /**
@@ -183,17 +233,65 @@ export function sanitizeSnapshotIterationLabel(iterationLabel?: string): string 
     .replace(/[_-]+$/g, '');
 }
 
+function compareUnsignedDigitStrings(a: string, b: string): number {
+  const na = a.replace(/^0+/, '') || '0';
+  const nb = b.replace(/^0+/, '') || '0';
+  if (na.length !== nb.length) {
+    return na.length - nb.length;
+  }
+  return na < nb ? -1 : na > nb ? 1 : 0;
+}
+
+/**
+ * Strict total order over snapshot entries:
+ * 1. `mtimeMs` ascending (preserves cross-process and external `.png` ordering)
+ * 2. Partition non-matching `.png` files before `snap-<ts>-<seq>-*` files so transitivity holds
+ * 3. Arbitrary-precision numeric `(ts, seq)` ascending for `snap-<ts>-<seq>-*` files
+ * 4. Deterministic ASCII filename tiebreaker
+ */
+function compareSnapshotFifoEntries(
+  a: { name: string; mtimeMs: number },
+  b: { name: string; mtimeMs: number }
+): number {
+  if (a.mtimeMs !== b.mtimeMs) {
+    return a.mtimeMs - b.mtimeMs;
+  }
+  const ma = SNAPSHOT_FILE_ORDER_RE.exec(a.name);
+  const mb = SNAPSHOT_FILE_ORDER_RE.exec(b.name);
+  if (ma && !mb) return 1;
+  if (!ma && mb) return -1;
+  if (ma && mb) {
+    const tsDiff = compareUnsignedDigitStrings(ma[1], mb[1]);
+    if (tsDiff !== 0) return tsDiff;
+    const seqDiff = compareUnsignedDigitStrings(ma[2], mb[2]);
+    if (seqDiff !== 0) return seqDiff;
+  }
+  return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+}
+
 /**
  * Enforces FIFO retention on regular `.png` files in the snapshot directory using lstat
  * (never following symlinks), removing the oldest files when count exceeds `limit` (default 20).
  */
 export function pruneSnapshotDirFifo(dir: string, limit = SNAPSHOT_FIFO_LIMIT): number {
-  if (!existsSync(dir) || limit < 1) {
+  const maxFiles = Math.floor(limit);
+  if (!Number.isFinite(limit) || maxFiles < 1) {
     return 0;
   }
 
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT') {
+      return 0;
+    }
+    throw err;
+  }
+
   const entries: Array<{ name: string; fullPath: string; mtimeMs: number }> = [];
-  for (const name of readdirSync(dir)) {
+  for (const name of names) {
     if (!name.toLowerCase().endsWith('.png')) continue;
     const fullPath = join(dir, name);
     try {
@@ -201,38 +299,117 @@ export function pruneSnapshotDirFifo(dir: string, limit = SNAPSHOT_FIFO_LIMIT): 
       if (!st.isSymbolicLink() && st.isFile()) {
         entries.push({ name, fullPath, mtimeMs: st.mtimeMs });
       }
-    } catch {
-      // Ignore files deleted concurrently
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== 'ENOENT') {
+        throw err;
+      }
     }
   }
 
-  if (entries.length <= limit) {
+  if (entries.length <= maxFiles) {
     return 0;
   }
 
-  // Sort oldest-first using mtimeMs with filename as deterministic monotonic tiebreaker
-  entries.sort((a, b) => a.mtimeMs - b.mtimeMs || a.name.localeCompare(b.name));
+  // Sort oldest-first using mtimeMs with deterministic (ts, seq) / ASCII tiebreaker
+  entries.sort(compareSnapshotFifoEntries);
 
-  const excess = entries.length - limit;
+  const excess = entries.length - maxFiles;
   let pruned = 0;
   for (let i = 0; i < excess; i++) {
     try {
       unlinkSync(entries[i].fullPath);
       pruned++;
-    } catch {
-      // Ignore if already removed
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== 'ENOENT') {
+        throw err;
+      }
     }
   }
   return pruned;
 }
 
+/**
+ * Non-blocking async equivalent of pruneSnapshotDirFifo using fs/promises lstat/readdir/unlink.
+ */
+export async function pruneSnapshotDirFifoAsync(
+  dir: string,
+  limit = SNAPSHOT_FIFO_LIMIT
+): Promise<number> {
+  const maxFiles = Math.floor(limit);
+  if (!Number.isFinite(limit) || maxFiles < 1) {
+    return 0;
+  }
+
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT') {
+      return 0;
+    }
+    throw err;
+  }
+
+  const entries: Array<{ name: string; fullPath: string; mtimeMs: number }> = [];
+  for (const name of names) {
+    if (!name.toLowerCase().endsWith('.png')) continue;
+    const fullPath = join(dir, name);
+    try {
+      const st = await lstat(fullPath);
+      if (!st.isSymbolicLink() && st.isFile()) {
+        entries.push({ name, fullPath, mtimeMs: st.mtimeMs });
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== 'ENOENT') {
+        throw err;
+      }
+    }
+  }
+
+  if (entries.length <= maxFiles) {
+    return 0;
+  }
+
+  entries.sort(compareSnapshotFifoEntries);
+
+  const excess = entries.length - maxFiles;
+  let pruned = 0;
+  for (let i = 0; i < excess; i++) {
+    try {
+      await unlink(entries[i].fullPath);
+      pruned++;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== 'ENOENT') {
+        throw err;
+      }
+    }
+  }
+  return pruned;
+}
+
+/**
+ * Keeps generated snapshot filename timestamps monotonically non-decreasing within the process
+ * so `(ts, seq)` breaks same-tick filesystem `mtimeMs` ties deterministically.
+ */
+function allocateSnapshotTimestampMs(): number {
+  const now = Date.now();
+  lastSnapshotTimestampMs = now >= lastSnapshotTimestampMs ? now : lastSnapshotTimestampMs;
+  return lastSnapshotTimestampMs;
+}
+
 function buildSnapshotFileName(displayName?: string, iterationLabel?: string): string {
+  const ts = allocateSnapshotTimestampMs();
   const seq = String(++snapshotWriteSeq).padStart(4, '0');
   const stem = sanitizeSnapshotStem(displayName);
   const iterTag = sanitizeSnapshotIterationLabel(iterationLabel);
   return iterTag
-    ? `snap-${Date.now()}-${seq}-${stem}-${iterTag}.png`
-    : `snap-${Date.now()}-${seq}-${stem}.png`;
+    ? `snap-${ts}-${seq}-${stem}-${iterTag}.png`
+    : `snap-${ts}-${seq}-${stem}.png`;
 }
 
 /**
@@ -269,6 +446,11 @@ export function saveSnapshotPng(params: {
 
 /**
  * Non-blocking async variant of saveSnapshotPng using atomic symlink-safe writes.
+ * Serializes intra-process async writes and FIFO pruning in arrival order (including across
+ * symlinked ancestor aliases) so concurrent bursts avoid libuv completion races and preserve
+ * arrival-order FIFO-20 eviction under non-regressing OS filesystem clocks.
+ * Note: leaf snapshotDir symlinks are rejected, while OS-level ancestor symlinks (e.g. /var -> /private/var)
+ * are canonicalized via realpath consistently with atomicFs.ts.
  */
 export async function saveSnapshotPngAsync(params: {
   pngBase64: string;
@@ -280,21 +462,28 @@ export async function saveSnapshotPngAsync(params: {
   const buf = decodeSnapshotBase64(params.pngBase64);
   const { width, height } = validatePngBuffer(buf);
   const rawDir = params.snapshotDir ? resolve(params.snapshotDir) : resolveSnapshotDir();
-  const realDir = ensureSafeSnapshotRoot(rawDir);
-  const targetPath = join(realDir, buildSnapshotFileName(params.displayName, params.iterationLabel));
+  const fifoLimit = params.fifoLimit ?? SNAPSHOT_FIFO_LIMIT;
 
-  await writeFileAtomicSafeAsync(targetPath, buf, {
-    matchedRealRoot: realDir,
-    label: 'snapshot PNG',
-    tempPrefix: 'openscad-snap',
+  return enqueueSnapshotWrite(async () => {
+    const realDir = await ensureSafeSnapshotRootAsync(rawDir);
+    const targetPath = join(
+      realDir,
+      buildSnapshotFileName(params.displayName, params.iterationLabel)
+    );
+
+    await writeFileAtomicSafeAsync(targetPath, buf, {
+      matchedRealRoot: realDir,
+      label: 'snapshot PNG',
+      tempPrefix: 'openscad-snap',
+    });
+    const prunedCount = await pruneSnapshotDirFifoAsync(realDir, fifoLimit);
+
+    return {
+      path: targetPath,
+      width,
+      height,
+      bytes: buf.byteLength,
+      prunedCount,
+    };
   });
-  const prunedCount = pruneSnapshotDirFifo(realDir, params.fifoLimit ?? SNAPSHOT_FIFO_LIMIT);
-
-  return {
-    path: targetPath,
-    width,
-    height,
-    bytes: buf.byteLength,
-    prunedCount,
-  };
 }
