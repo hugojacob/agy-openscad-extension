@@ -813,8 +813,8 @@ test('computeThreeWayMeshDiff executes live 3-pass CSG (preserving internal cavi
     assert.equal(tooComplex.fallbackReason, 'mesh_too_complex');
 
     // 7. Timeout fallback & recovery + external supersedeKey & requestKey cancellation
-    const heavySphereA = await renderOff('sphere(r=12, $fn=56);');
-    const heavySphereB = await renderOff('translate([4, 0, 0]) sphere(r=12, $fn=56);');
+    const heavySphereA = await renderOff('sphere(r=12, $fn=84);');
+    const heavySphereB = await renderOff('translate([4, 0, 0]) sphere(r=12, $fn=84);');
 
     const timedOutDiff = await computeThreeWayMeshDiff(pool, heavySphereA, heavySphereB, {
       timeoutMs: 50,
@@ -830,7 +830,7 @@ test('computeThreeWayMeshDiff executes live 3-pass CSG (preserving internal cavi
       bypassCache: true,
       timeoutMs: 15_000,
     });
-    await new Promise((r) => setTimeout(r, 40));
+    await new Promise((r) => setTimeout(r, 15));
     const fastWinner = computeThreeWayMeshDiff(pool, cube10, cube20x10x10, {
       supersedeKey: 'diff:scrub',
       bypassCache: true,
@@ -847,7 +847,7 @@ test('computeThreeWayMeshDiff executes live 3-pass CSG (preserving internal cavi
       bypassCache: true,
       timeoutMs: 15_000,
     });
-    await new Promise((r) => setTimeout(r, 40));
+    await new Promise((r) => setTimeout(r, 15));
     assert.ok(pool.cancel('diff_cancel_req') >= 1);
     const cancelledDiff = await cancelDiffPromise;
     assert.equal(cancelledDiff.ok, false);

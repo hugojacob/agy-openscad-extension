@@ -45,7 +45,7 @@ jobs:
         run: |
           set -o pipefail
           if ! npm test 2>&1 | tee /tmp/npm-test.log; then
-            awk '/not ok |error: |location: |expected: |actual: /{print "::error::" $0}' /tmp/npm-test.log | head -n 40
+            awk '/not ok |✖ |error: |location: |expected: |actual: |test\/[^ ]*\.test\.ts:/{print "::error::" $0}' /tmp/npm-test.log | head -n 60
             exit 1
           fi
 
