@@ -97,7 +97,9 @@ agy-openscad-extension/
 │       └── viewportShortcuts.ts     # Pure CAD viewport keyboard shortcut resolver (1-7, isolated Numpad, 2D filter, input guards)
 ├── scripts/
 │   ├── fetch-wasm.mjs               # Downloads & extracts OpenSCAD WASM into dist/wasm/
-│   └── build-plugin.mjs             # Bundles mcp-server.mjs, wasm-worker.mjs & viewer.html (esbuild or Node strip fallback)
+│   ├── build-plugin.mjs             # Bundles mcp-server.mjs, wasm-worker.mjs & viewer.html (esbuild or Node strip fallback)
+│   ├── stamp-artifact-version.mjs   # Stamps PR CI artifacts with SemVer dirty git version across plugin.json, mcp-server.mjs & viewer.html
+│   └── download-pr-artifact.sh      # Downloads and uncompresses a PR's GitHub Actions plugin artifact into <artifact_name>/
 ├── test/                            # Node 26 LTS native test runner (node --test test/*.test.ts && node --test --test-concurrency=2 test/e2e/*.test.ts)
 │   ├── bvh.test.ts                  # Flat BVH parity, maxDepth=32 degenerate mesh, clipPlane & exit-face filter tests
 │   ├── cadMeasure.test.ts           # Dihedral snap, circle fit, Ctr/Min/Max spacing, axis lock, wall thickness, 2-face angle & protractor tests

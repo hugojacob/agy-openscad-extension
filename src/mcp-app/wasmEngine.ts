@@ -895,6 +895,7 @@ export class WasmWorkerPool {
       return;
     }
     this.idleWorkers.splice(idx, 1);
+    this.liveWorkers.delete(slot.worker);
     void slot.worker.terminate().catch(() => {
       // Ignore already-exited worker
     });
@@ -966,11 +967,17 @@ export class WasmWorkerPool {
   private releaseWorker(worker: Worker): void {
     worker.removeAllListeners('message');
     if (this.disposed || !this.liveWorkers.has(worker)) {
-      void worker.terminate().catch(() => {});
+      this.liveWorkers.delete(worker);
+      void worker.terminate().catch(() => {
+        // Ignore already-exited worker
+      });
       return;
     }
     if (this.idleWorkers.length >= this.maxWorkers) {
-      void worker.terminate().catch(() => {});
+      this.liveWorkers.delete(worker);
+      void worker.terminate().catch(() => {
+        // Ignore already-exited worker
+      });
       return;
     }
 
@@ -978,7 +985,10 @@ export class WasmWorkerPool {
     if (this.idleWorkers.length >= 1) {
       // Surplus worker beyond primary warm standby
       if (this.idleWorkerTtlMs === 0) {
-        void worker.terminate().catch(() => {});
+        this.liveWorkers.delete(worker);
+        void worker.terminate().catch(() => {
+          // Ignore already-exited worker
+        });
         return;
       }
       const slot: IdleWorkerSlot = { worker };
