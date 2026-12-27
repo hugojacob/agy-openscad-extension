@@ -11,7 +11,7 @@ import {
 } from '../shared/openscadParser.ts';
 import type { BoundingBox, RenderBackend, WorkspaceFilePayload } from '../shared/protocol.ts';
 import { resolveGitWorkspaceRootAsync } from './gitSource.ts';
-import { computeModelKey } from './iterationStore.ts';
+import { computeModelKey, type IterationStore } from './iterationStore.ts';
 import {
   resolveContainedTargetPath,
   serverAssertNoSymlinkBelowRoot,
@@ -213,6 +213,7 @@ export function serverResolveExportVersionLabel(params: {
   realEntryFile?: string;
   displayName: string;
   explicitVersion?: string;
+  store?: IterationStore;
 }): string {
   if (params.explicitVersion && params.explicitVersion.trim()) {
     return serverNormalizeExportVersionLabel(params.explicitVersion);
@@ -221,7 +222,7 @@ export function serverResolveExportVersionLabel(params: {
     filePath: params.realEntryFile,
     displayName: params.displayName,
   });
-  const iters = getIterationStore().listIterations(identity.modelKey);
+  const iters = (params.store ?? getIterationStore()).listIterations(identity.modelKey);
   if (iters.length > 0) {
     return serverNormalizeExportVersionLabel(iters[iters.length - 1].label);
   }
@@ -549,10 +550,20 @@ export async function evaluateScadExport(params: {
       };
     }
 
+    const exportIdentity = computeModelKey({
+      filePath: realEntryFile,
+      displayName,
+    });
+    const exportStoreHandle = await ctx.resolveIterationStoreForModelAsync({
+      absEntry: realEntryFile,
+      modelKey: exportIdentity.modelKey,
+      ensureGit: false,
+    });
     const versionLabel = serverResolveExportVersionLabel({
       realEntryFile,
       displayName,
       explicitVersion: params.versionLabel,
+      store: exportStoreHandle.store,
     });
     const entryPayload = files.find((f) => f.path === entryFile);
     const entrySource =

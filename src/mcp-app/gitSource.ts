@@ -338,7 +338,7 @@ export async function readFileAtGitRefAsync(
   try {
     const { stdout: subj } = await execFileAsync(
       'git',
-      ['log', '-1', '--format=%s', gitObjectRef],
+      ['log', '-1', '--format=%s', gitObjectRef, '--', relPosix],
       {
         cwd: repoRoot,
         encoding: 'utf8',

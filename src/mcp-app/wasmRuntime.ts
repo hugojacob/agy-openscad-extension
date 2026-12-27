@@ -326,8 +326,9 @@ export async function serverBuildTimelineMetadata(params: {
   ref?: string;
   preloadedLocalBundle?: Pick<LocalFileBundle, 'entryFile' | 'files'>;
   preloadedGitHead?: ResolvedGitHeadSummary | null;
+  store?: IterationStore;
 }): Promise<{ timeline: TimelineMetadata; gitHead: ResolvedGitHeadSummary | null }> {
-  const store = getIterationStore();
+  const store = params.store ?? getIterationStore();
   const recorded = params.recordedIterations ?? store.listIterations(params.modelKey);
   const persistedPins = store.getPins(params.modelKey);
   const latestMode: '3d' | '2d' =
@@ -367,6 +368,7 @@ export async function serverResolvePersistedIterationMesh(
   modelKey: string,
   iterationId: string,
   options?: {
+    store?: IterationStore;
     timeoutMs?: number;
     supersedeKey?: string;
     supersedeGroupId?: string;
@@ -384,7 +386,7 @@ export async function serverResolvePersistedIterationMesh(
   if (!isValidModelKey(modelKey) || !isValidIterationId(iterationId)) {
     return null;
   }
-  const store = getIterationStore();
+  const store = options?.store ?? getIterationStore();
   const loaded = store.getIteration(modelKey, iterationId);
   if (!loaded || loaded.summary.status !== 'ok') {
     return null;

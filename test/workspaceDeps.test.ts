@@ -908,15 +908,20 @@ test('lazy revision checkout: checks out ONLY revisions being diffed (never all 
   const modelKey = r1.structuredContent.modelKey;
   const projectId = r1.structuredContent.projectId;
 
-  // Simulate evicted mesh cache for all 3 stored iterations by removing their .off.gz files
+  // Simulate evicted mesh cache for all 3 stored iterations by removing their cache/*.off.gz files
+  const wsHistStore = new IterationStore({
+    rootDir: join(repoDir, '.openscad_history'),
+    compressBundles: false,
+    meshSubdir: 'cache',
+  });
   for (const iterId of [r1.structuredContent.iterationId, r2.structuredContent.iterationId, r3.structuredContent.iterationId]) {
-    const meshGzPath = join(dataDir, modelKey, 'items', `${iterId}.off.gz`);
+    const meshGzPath = join(repoDir, '.openscad_history', modelKey, 'cache', `${iterId}.off.gz`);
     assert.equal(existsSync(meshGzPath), true, `expected persisted mesh ${meshGzPath}`);
     unlinkSync(meshGzPath);
   }
-  assert.equal(store.getIteration(modelKey, r1.structuredContent.iterationId)?.needsRerender, true);
-  assert.equal(store.getIteration(modelKey, r2.structuredContent.iterationId)?.needsRerender, true);
-  assert.equal(store.getIteration(modelKey, r3.structuredContent.iterationId)?.needsRerender, true);
+  assert.equal(wsHistStore.getIteration(modelKey, r1.structuredContent.iterationId)?.needsRerender, true);
+  assert.equal(wsHistStore.getIteration(modelKey, r2.structuredContent.iterationId)?.needsRerender, true);
+  assert.equal(wsHistStore.getIteration(modelKey, r3.structuredContent.iterationId)?.needsRerender, true);
 
   // Diff v1 -> v3: must check out & re-cache ONLY v1 and v3, leaving v2 untouched!
   await send({
@@ -939,17 +944,17 @@ test('lazy revision checkout: checks out ONLY revisions being diffed (never all 
   assert.equal(diff1.structuredContent.ok, true);
 
   assert.equal(
-    store.getIteration(modelKey, r1.structuredContent.iterationId)?.needsRerender,
+    wsHistStore.getIteration(modelKey, r1.structuredContent.iterationId)?.needsRerender,
     false,
     'diffed operand v1 must be re-cached after checkout'
   );
   assert.equal(
-    store.getIteration(modelKey, r3.structuredContent.iterationId)?.needsRerender,
+    wsHistStore.getIteration(modelKey, r3.structuredContent.iterationId)?.needsRerender,
     false,
     'diffed operand v3 must be re-cached after checkout'
   );
   assert.equal(
-    store.getIteration(modelKey, r2.structuredContent.iterationId)?.needsRerender,
+    wsHistStore.getIteration(modelKey, r2.structuredContent.iterationId)?.needsRerender,
     true,
     'non-diffed revision v2 must NOT be checked out or re-rendered'
   );

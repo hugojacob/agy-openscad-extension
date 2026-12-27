@@ -92,7 +92,12 @@ async function handleDeferredMeshLookup(
   if (iterMatch) {
     const [, iterModelKey, iterId] = iterMatch;
     if (VALID_MODEL_KEY_RE.test(iterModelKey) && isValidIterationId(iterId)) {
+      const storeHandle = await sctx.resolveIterationStoreForModelAsync({
+        modelKey: iterModelKey,
+        ensureGit: false,
+      });
       const resolved = await serverResolvePersistedIterationMesh(iterModelKey, iterId, {
+        store: storeHandle.store,
         timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
         rpcRequestId: id,
       });
