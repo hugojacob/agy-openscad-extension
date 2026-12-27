@@ -3360,6 +3360,120 @@ test('CI stamps PR plugin artifacts with a SemVer dirty git version across plugi
   }
 });
 
+test('CI wraps artifact contents in <artifact_name>/ and scripts/download-pr-artifact.sh downloads & extracts PR artifacts cleanly', () => {
+  const ciYml = readFileSync(join(ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
+  assert.ok(
+    ciYml.includes('mv dist/artifact-stage/plugin "dist/artifact/$ARTIFACT_NAME"'),
+    'ci.yml must stage plugin files inside dist/artifact/$ARTIFACT_NAME/ so zip entries live under <artifact_name>/'
+  );
+  assert.ok(
+    ciYml.includes('test -f "dist/artifact/$ARTIFACT_NAME/plugin.json"'),
+    'ci.yml must verify plugin.json inside dist/artifact/$ARTIFACT_NAME/'
+  );
+
+  const scriptPath = join(ROOT, 'scripts', 'download-pr-artifact.sh');
+  assert.equal(existsSync(scriptPath), true, 'scripts/download-pr-artifact.sh must exist');
+
+  // Syntax check
+  execFileSync('bash', ['-n', scriptPath], { encoding: 'utf8' });
+
+  // --help prints usage and exits 0
+  const helpOut = execFileSync('bash', [scriptPath, '--help'], { encoding: 'utf8' });
+  assert.match(helpOut, /Usage:/);
+  assert.match(helpOut, /download-pr-artifact\.sh/);
+
+  // Invalid PR number exits non-zero
+  assert.throws(
+    () => execFileSync('bash', [scriptPath, 'not-a-number'], { encoding: 'utf8', stdio: 'pipe' }),
+    /Invalid PR number/
+  );
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'openscad-dl-pr-test-'));
+  try {
+    const fakeBin = join(tmpDir, 'bin');
+    const outNested = join(tmpDir, 'out-nested');
+    const outLegacy = join(tmpDir, 'out-legacy');
+    mkdirSync(fakeBin, { recursive: true });
+
+    const artifactName = 'openscad-preview-antigravity-plugin-1.10.0-pr.97.g0386b0b-dirty';
+    const fakeGhPath = join(fakeBin, 'gh');
+    writeFileSync(
+      fakeGhPath,
+      `#!/usr/bin/env bash
+set -euo pipefail
+case "$1" in
+  repo)
+    echo "hugojacob/agy-openscad-extension"
+    ;;
+  pr)
+    printf "0386b0b74b2bbafa66a9279cbce808f5528c0462\\tfeat/test\\tTest PR\\n"
+    ;;
+  api)
+    if [[ "$2" == *"/actions/runs?"* ]]; then
+      printf "52081410994\\tcompleted\\tsuccess\\thttps://github.com/hugojacob/agy-openscad-extension/actions/runs/52081410994\\n"
+    elif [[ "$2" == *"/artifacts" ]]; then
+      echo "${artifactName}"
+    else
+      exit 1
+    fi
+    ;;
+  run)
+    DIR=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "--dir" ]; then
+        DIR="$2"
+        shift 2
+      else
+        shift
+      fi
+    done
+    if [ "\${FAKE_ARTIFACT_LAYOUT:-nested}" = "nested" ]; then
+      mkdir -p "\${DIR}/${artifactName}/scripts"
+      printf '{"name":"openscad-preview","version":"1.10.0-pr.97.g0386b0b-dirty"}\\n' > "\${DIR}/${artifactName}/plugin.json"
+      echo "// server" > "\${DIR}/${artifactName}/scripts/mcp-server.mjs"
+    else
+      mkdir -p "\${DIR}/scripts"
+      printf '{"name":"openscad-preview","version":"1.10.0-pr.97.g0386b0b-dirty"}\\n' > "\${DIR}/plugin.json"
+      echo "// server" > "\${DIR}/scripts/mcp-server.mjs"
+    fi
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`,
+      { encoding: 'utf8', mode: 0o755 }
+    );
+
+    const baseEnv = {
+      ...process.env,
+      PATH: `${fakeBin}:${process.env.PATH ?? ''}`,
+    };
+
+    // 1. Nested artifact layout (<artifact_name>.zip => <artifact_name>/plugin.json) with #97 prefix
+    const nestedOut = execFileSync('bash', [scriptPath, '#97', outNested], {
+      encoding: 'utf8',
+      env: { ...baseEnv, FAKE_ARTIFACT_LAYOUT: 'nested' },
+    });
+    const nestedDir = join(outNested, artifactName);
+    assert.equal(existsSync(join(nestedDir, 'plugin.json')), true);
+    assert.equal(existsSync(join(nestedDir, 'scripts', 'mcp-server.mjs')), true);
+    assert.equal(existsSync(join(nestedDir, artifactName)), false, 'must not double-nest artifact directory');
+    assert.match(nestedOut, /1\.10\.0-pr\.97\.g0386b0b-dirty/);
+
+    // 2. Legacy flat artifact layout fallback (plugin.json at zip root)
+    execFileSync('bash', [scriptPath, '97', '--out', outLegacy, '--repo', 'hugojacob/agy-openscad-extension'], {
+      encoding: 'utf8',
+      env: { ...baseEnv, FAKE_ARTIFACT_LAYOUT: 'flat' },
+    });
+    const legacyDir = join(outLegacy, artifactName);
+    assert.equal(existsSync(join(legacyDir, 'plugin.json')), true);
+    assert.equal(existsSync(join(legacyDir, 'scripts', 'mcp-server.mjs')), true);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 
 

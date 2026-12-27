@@ -60,17 +60,23 @@ jobs:
           GITHUB_SHA_VAL: ${{ github.sha }}
         run: |
           set -euo pipefail
-          rm -rf dist/artifact
-          mkdir -p dist
-          cp -a antigravity-plugin dist/artifact
+          rm -rf dist/artifact dist/artifact-stage
+          mkdir -p dist/artifact-stage
+          cp -a antigravity-plugin dist/artifact-stage/plugin
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            node scripts/stamp-artifact-version.mjs --dir dist/artifact
+            node scripts/stamp-artifact-version.mjs --dir dist/artifact-stage/plugin
+            ARTIFACT_NAME="$(grep '^artifact_name=' "$GITHUB_OUTPUT" | tail -n 1 | cut -d= -f2-)"
           else
+            ARTIFACT_NAME="openscad-preview-antigravity-plugin"
             {
-              echo "artifact_name=openscad-preview-antigravity-plugin"
-              echo "plugin_version=$(node -p "require('./dist/artifact/plugin.json').version")"
+              echo "artifact_name=$ARTIFACT_NAME"
+              echo "plugin_version=$(node -p "require('./dist/artifact-stage/plugin/plugin.json').version")"
             } >> "$GITHUB_OUTPUT"
           fi
+          mkdir -p dist/artifact
+          mv dist/artifact-stage/plugin "dist/artifact/$ARTIFACT_NAME"
+          rm -rf dist/artifact-stage
+          test -f "dist/artifact/$ARTIFACT_NAME/plugin.json"
 
       - name: Upload Antigravity Plugin artifact
         if: matrix.node-version == 24
