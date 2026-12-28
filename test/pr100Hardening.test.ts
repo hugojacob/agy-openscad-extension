@@ -466,6 +466,7 @@ test('P100-6: IterationStore markPinsConsumed preserves unconsumed live pins and
           point: [1, 2, 3],
           normal: [0, 0, 1],
           faceLabel: 'top',
+          boundsOffsets: null,
           note: 'old note text',
           priorTurn: false,
         },

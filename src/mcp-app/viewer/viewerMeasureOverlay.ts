@@ -425,6 +425,7 @@ export function renderMeasureOverlayFrame(frame: MeasureOverlayFrame | null): vo
               : '#38bdf8';
     const dash = line.preview ? '6 4' : '';
 
+    const reticleSvg = vdom.measureReticleSvg;
     const drawStyledSegment = (
       x1: number,
       y1: number,
@@ -457,8 +458,8 @@ export function renderMeasureOverlayFrame(frame: MeasureOverlayFrame | null): vo
         haloAttrs['stroke-dasharray'] = dashArr;
         mainAttrs['stroke-dasharray'] = dashArr;
       }
-      appendMeasureSvgNode(vdom.measureReticleSvg, 'line', haloAttrs);
-      appendMeasureSvgNode(vdom.measureReticleSvg, 'line', mainAttrs);
+      appendMeasureSvgNode(reticleSvg, 'line', haloAttrs);
+      appendMeasureSvgNode(reticleSvg, 'line', mainAttrs);
     };
 
     if (line.kind === 'angle' && line.apex) {
