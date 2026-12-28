@@ -3472,6 +3472,9 @@ esac
     assert.equal(existsSync(join(nestedDir, 'scripts', 'mcp-server.mjs')), true);
     assert.equal(existsSync(join(nestedDir, artifactName)), false, 'must not double-nest artifact directory');
     assert.match(nestedOut, /1\.10\.0-pr\.97\.g0386b0b-dirty/);
+    assert.match(nestedOut, /agy plugin validate --strict /);
+    assert.match(nestedOut, /agy plugin install /);
+    assert.match(nestedOut, /agy plugin disable openscad-preview && agy plugin enable openscad-preview/);
 
     // 2. Legacy flat artifact layout fallback (plugin.json at zip root)
     execFileSync('bash', [scriptPath, '97', '--out', outLegacy, '--repo', 'hugojacob/agy-openscad-extension'], {

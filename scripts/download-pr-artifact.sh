@@ -196,6 +196,12 @@ else
 fi
 
 PLUGIN_VERSION="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${TARGET_DIR}/plugin.json" | head -n 1)"
+PLUGIN_NAME="$(sed -n 's/^[[:space:]]*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${TARGET_DIR}/plugin.json" | head -n 1)"
+case "$PLUGIN_NAME" in
+  ''|*[!A-Za-z0-9._-]*)
+    PLUGIN_NAME="openscad-preview"
+    ;;
+esac
 
 echo ""
 echo "Ready: ${TARGET_DIR}"
@@ -206,3 +212,4 @@ echo ""
 echo "Next steps:"
 echo "  agy plugin validate --strict \"${TARGET_DIR}\""
 echo "  agy plugin install \"${TARGET_DIR}\""
+echo "  agy plugin disable ${PLUGIN_NAME} && agy plugin enable ${PLUGIN_NAME}  # restart the MCP app"
