@@ -2477,9 +2477,9 @@ describe('src/webview/styles.css Layout, Theme & Ergonomic Scrollbar Contracts',
 
       // Measure unit toggle changes emitted overlay frame activeLine badgeText from mm to in
       const frames: Array<{ badgeText: string | null }> = [];
-      h.renderer.onMeasureOverlayFrame = (frame) => {
+      h.renderer.setMeasureOverlayCallback((frame) => {
         if (frame) frames.push({ badgeText: frame.activeLine?.badgeText ?? null });
-      };
+      });
       h.renderer.setMeasureMode(true);
       // Click two points on the box to form a measurement
       h.canvas.dispatch('pointerdown', { clientX: 360, clientY: 300, button: 0, pointerId: 1 });
