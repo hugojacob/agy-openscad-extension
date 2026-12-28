@@ -16,7 +16,12 @@ import type {
   WorkspaceFilePayload,
 } from '../shared/protocol.ts';
 import { resolveGitHeadSummaryAsync, type ResolvedGitHeadSummary } from './gitSource.ts';
-import { IterationStore, isValidIterationId, isValidModelKey } from './iterationStore.ts';
+import {
+  IterationStore,
+  isValidIterationId,
+  isValidModelKey,
+  type LoadedIterationRecord,
+} from './iterationStore.ts';
 import { defaultServerLogger } from './logger.ts';
 import { PATH_SEC_VALID_DEFINE_KEY, type LocalFileBundle } from './pathSecurity.ts';
 import {
@@ -31,6 +36,11 @@ import {
   type BundledFontData,
   type WasmOutputSpec,
 } from './wasmWorkerTypes.ts';
+import {
+  collectExternalLibraryFilesAsync,
+  collectProjectFontsAsync,
+  resolveWorkspaceRootAsync,
+} from './workspaceDeps.ts';
 
 export const NODE_RUNTIME_INFO = detectNodeRuntimeInfo();
 
@@ -369,6 +379,12 @@ export async function serverResolvePersistedIterationMesh(
   iterationId: string,
   options?: {
     store?: IterationStore;
+    loadIterationAsync?: (
+      modelKey: string,
+      iterationId: string
+    ) => Promise<LoadedIterationRecord | null>;
+    absEntry?: string;
+    workspaceRoot?: string;
     timeoutMs?: number;
     supersedeKey?: string;
     supersedeGroupId?: string;
@@ -387,7 +403,9 @@ export async function serverResolvePersistedIterationMesh(
     return null;
   }
   const store = options?.store ?? getIterationStore();
-  const loaded = store.getIteration(modelKey, iterationId);
+  const loaded = options?.loadIterationAsync
+    ? await options.loadIterationAsync(modelKey, iterationId)
+    : store.getIteration(modelKey, iterationId);
   if (!loaded || loaded.summary.status !== 'ok') {
     return null;
   }
@@ -402,9 +420,25 @@ export async function serverResolvePersistedIterationMesh(
     };
   }
 
+  let wsRoot = options?.workspaceRoot;
+  if (!wsRoot && options?.absEntry) {
+    const absEntryPath = options.absEntry;
+    wsRoot = await resolveWorkspaceRootAsync(absEntryPath).catch(() => dirname(absEntryPath));
+  }
+  const [extLibs, projectFonts] = await Promise.all([
+    collectExternalLibraryFilesAsync(loaded.files, wsRoot, {
+      logger: defaultServerLogger,
+    }),
+    wsRoot
+      ? collectProjectFontsAsync(wsRoot, options?.absEntry ? dirname(options.absEntry) : undefined)
+      : Promise.resolve([]),
+  ]);
+
   const rendered = await serverRenderOffWith2dFallback({
     files: loaded.files,
     entryFile: loaded.entryFile,
+    libraryFiles: extLibs.libraryFiles,
+    projectFonts,
     backend: loaded.backend,
     overrides: loaded.overrides,
     timeoutMs: options?.timeoutMs,
@@ -437,7 +471,7 @@ export async function serverResolvePersistedIterationMesh(
     }
   }
 
-  store.cacheIterationMesh(modelKey, iterationId, {
+  await store.cacheIterationMeshAsync(modelKey, iterationId, {
     mode: rendered.mode,
     format: rendered.format,
     dataText,

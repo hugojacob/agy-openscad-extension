@@ -2,17 +2,21 @@
 // SPDX-License-Identifier: MIT
 // Licensed under the MIT License. See LICENSE for details.
 
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type { Dirent } from 'node:fs';
 import {
+  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  rmdirSync,
   rmSync,
   unlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -556,7 +560,10 @@ export function sanitizePersistedPins(raw: unknown): SpatialPin[] {
     }
 
     const rawUid = typeof obj.uid === 'string' ? obj.uid.trim().slice(0, 64) : '';
-    const uid = rawUid && !ITERATION_STORE_FORBIDDEN_KEYS.has(rawUid) ? rawUid : `pin_${out.length + 1}`;
+    const uid =
+      rawUid && !ITERATION_STORE_FORBIDDEN_KEYS.has(rawUid) && ITERATION_PIN_ID_RE.test(rawUid)
+        ? rawUid
+        : `pin_${out.length + 1}`;
 
     const numVal =
       typeof obj.number === 'number' && Number.isFinite(obj.number) && obj.number >= 1
@@ -840,7 +847,10 @@ function iterStoreMeasureDirBytes(realRoot: string, dirPath: string, sweepTmpNow
       if (st.isDirectory()) {
         bytes += iterStoreMeasureDirBytes(realRoot, full, sweepTmpNowMs);
       } else if (st.isFile()) {
-        if (entry.name.includes('.tmp.')) {
+        if (
+          entry.name.includes('.tmp.') ||
+          (entry.name.startsWith('.') && entry.name.endsWith('.tmp'))
+        ) {
           if (sweepTmpNowMs !== undefined && sweepTmpNowMs - st.mtimeMs > ITERATION_STALE_TMP_MS) {
             try {
               unlinkSync(full);
@@ -991,6 +1001,35 @@ function iterStoreSanitizeMetaEntry(raw: unknown): StoredIterationMeta | null {
   };
 }
 
+function iterStoreEnsureSafeRootDir(rawDir: string): string {
+  try {
+    const st = lstatSync(rawDir);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to open iteration store: root directory is a symlink ("${rawDir}")`);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`Refusing to open iteration store: root path is not a directory ("${rawDir}")`);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT') {
+      mkdirSync(rawDir, { recursive: true });
+      const createdSt = lstatSync(rawDir);
+      if (createdSt.isSymbolicLink()) {
+        throw new Error(`Refusing to open iteration store: root directory is a symlink ("${rawDir}")`);
+      }
+      if (!createdSt.isDirectory()) {
+        throw new Error(
+          `Refusing to open iteration store: root path is not a directory ("${rawDir}")`
+        );
+      }
+    } else {
+      throw err;
+    }
+  }
+  return realpathSync(rawDir);
+}
+
 export class IterationStore {
   private readonly storageRoot: string;
   private readonly realRoot: string;
@@ -1029,20 +1068,20 @@ export class IterationStore {
 
     if (options?.rootDir) {
       const explicitDir = resolve(options.rootDir);
-      mkdirSync(explicitDir, { recursive: true });
+      this.realRoot = iterStoreEnsureSafeRootDir(explicitDir);
       this.storageRoot = explicitDir;
-      this.realRoot = realpathSync(explicitDir);
     } else {
       const preferred = resolveIterationStoreDir(env);
       try {
-        mkdirSync(preferred, { recursive: true });
+        this.realRoot = iterStoreEnsureSafeRootDir(preferred);
         this.storageRoot = preferred;
-        this.realRoot = realpathSync(preferred);
-      } catch {
+      } catch (err) {
+        if (err instanceof Error && /symlink/i.test(err.message)) {
+          throw err;
+        }
         const fallback = join(tmpdir(), 'openscad-iterations');
-        mkdirSync(fallback, { recursive: true });
+        this.realRoot = iterStoreEnsureSafeRootDir(fallback);
         this.storageRoot = fallback;
-        this.realRoot = realpathSync(fallback);
       }
     }
   }
@@ -1413,31 +1452,52 @@ export class IterationStore {
   }
 
   /**
-   * Resolves active (non-prior-turn) spatial pins that triggered a new successful model change
-   * and marks them as prior-turn in local `pins.json` so subsequent unrelated edits do not
-   * re-attach the same pins. Error renders never consume active pins.
+   * Read-only lookup of active (non-prior-turn) spatial pins that triggered a new successful
+   * model change. Does NOT mutate `pins.json` until `markPinsConsumed()` runs after manifest write.
    */
-  private consumeTriggeringPins(modelKey: string, input: RecordIterationInput): SpatialPin[] {
+  private peekTriggeringPins(
+    modelKey: string,
+    input: RecordIterationInput
+  ): { triggeringPins: SpatialPin[]; uidsToConsume: string[] } {
     if (input.status !== 'ok') {
-      return [];
+      return { triggeringPins: [], uidsToConsume: [] };
     }
     if (input.triggeringPins !== undefined) {
-      return sanitizePersistedPins(input.triggeringPins);
+      return { triggeringPins: sanitizePersistedPins(input.triggeringPins), uidsToConsume: [] };
     }
     const existing = this.getPins(modelKey);
     const active = existing.filter((pin) => !pin.priorTurn);
-    if (active.length === 0) {
-      return [];
+    return {
+      triggeringPins: active,
+      uidsToConsume: active.map((pin) => pin.uid),
+    };
+  }
+
+  /**
+   * Marks previously peeked active pin UIDs as prior-turn in local `pins.json` after the
+   * iteration bundle and manifest have been safely persisted, preserving concurrently added pins.
+   */
+  private markPinsConsumed(modelKey: string, uidsToConsume: readonly string[]): void {
+    if (uidsToConsume.length === 0) {
+      return;
     }
+    const consumeSet = new Set(uidsToConsume);
     try {
-      const transitioned = existing.map((pin) =>
-        pin.priorTurn ? pin : { ...pin, priorTurn: true }
-      );
-      this.savePins(modelKey, transitioned);
+      const current = this.getPins(modelKey);
+      let changed = false;
+      const transitioned = current.map((pin) => {
+        if (!pin.priorTurn && consumeSet.has(pin.uid)) {
+          changed = true;
+          return { ...pin, priorTurn: true };
+        }
+        return pin;
+      });
+      if (changed) {
+        this.savePins(modelKey, transitioned);
+      }
     } catch {
       // Non-fatal if local pins.json cannot be updated; active pins are still archived in the bundle
     }
-    return active;
   }
 
   private readBundleSourceCode(itemsDir: string, meta: StoredIterationMeta): string | undefined {
@@ -1641,7 +1701,7 @@ export class IterationStore {
       : parseCustomizerParameters(input.sourceCode ?? '');
     const { parameterState } = buildIterationParameterSnapshot(resolvedParameters, cleanOverrides);
     const parameterCount = Object.keys(parameterState).length;
-    const triggeringPins = this.consumeTriggeringPins(identity.modelKey, input);
+    const { triggeringPins, uidsToConsume } = this.peekTriggeringPins(identity.modelKey, input);
 
     const entryFile = input.entryFile || 'main.scad';
     const effectiveExternalFiles = this.externalizeFiles
@@ -1770,6 +1830,7 @@ export class IterationStore {
     }
 
     this.writeManifest(modelDir, manifest);
+    this.markPinsConsumed(identity.modelKey, uidsToConsume);
 
     const quota = this.enforceDiskQuota({
       protectModelKey: identity.modelKey,
@@ -1948,7 +2009,7 @@ export class IterationStore {
         : parseCustomizerParameters(input.sourceCode ?? '');
       const { parameterState } = buildIterationParameterSnapshot(resolvedParameters, cleanOverrides);
       const parameterCount = Object.keys(parameterState).length;
-      const triggeringPins = this.consumeTriggeringPins(identity.modelKey, input);
+      const { triggeringPins, uidsToConsume } = this.peekTriggeringPins(identity.modelKey, input);
 
       const entryFile = input.entryFile || 'main.scad';
       const effectiveExternalFiles = this.externalizeFiles
@@ -2081,6 +2142,7 @@ export class IterationStore {
       }
 
       await this.writeManifestAsync(modelDir, manifest);
+      this.markPinsConsumed(identity.modelKey, uidsToConsume);
       await new Promise<void>((r) => setImmediate(r));
 
       const quota = this.enforceDiskQuota({
@@ -2140,17 +2202,19 @@ export class IterationStore {
   async migrateLegacyParameterMetadata(modelKey: string): Promise<LegacyParameterMigrationResult> {
     this.assertModelKey(modelKey);
     const modelDir = this.getModelDir(modelKey);
-    const manifest = this.readManifest(modelKey);
-    if (!manifest) {
+    const initialManifest = this.readManifest(modelKey);
+    if (!initialManifest) {
       return { migratedCount: 0, missingCount: 0, totalCount: 0, iterations: [] };
     }
 
     const itemsDir = join(modelDir, 'items');
-    let migratedCount = 0;
-    let missingCount = 0;
-    let dirty = false;
+    const updates = new Map<
+      string,
+      | { recovered: true; parameterState: Record<string, ParameterValue>; parameterCount: number }
+      | { recovered: false }
+    >();
 
-    for (const meta of manifest.iterations) {
+    for (const meta of initialManifest.iterations) {
       if (meta.parameterState !== undefined || meta.parameterMetadataMissing) {
         continue;
       }
@@ -2209,11 +2273,11 @@ export class IterationStore {
                 const parameterState =
                   rawParamState ??
                   buildIterationParameterSnapshot(resolvedParams, rawOverrides).parameterState;
-                meta.parameterState = parameterState;
-                meta.parameterCount = Object.keys(parameterState).length;
-                delete meta.parameterMetadataMissing;
-                migratedCount++;
-                dirty = true;
+                updates.set(meta.id, {
+                  recovered: true,
+                  parameterState,
+                  parameterCount: Object.keys(parameterState).length,
+                });
                 recovered = true;
               }
             }
@@ -2224,26 +2288,66 @@ export class IterationStore {
       }
 
       if (!recovered) {
-        meta.parameterMetadataMissing = true;
-        missingCount++;
-        dirty = true;
+        updates.set(meta.id, { recovered: false });
       }
     }
 
-    if (dirty) {
-      try {
-        this.writeManifest(modelDir, manifest);
-      } catch {
-        // Non-fatal if storage directory is read-only
-      }
+    if (updates.size === 0) {
+      const latest = this.readManifest(modelKey) ?? initialManifest;
+      return {
+        migratedCount: 0,
+        missingCount: 0,
+        totalCount: latest.iterations.length,
+        iterations: this.buildSummaries(modelDir, latest),
+      };
     }
 
-    return {
-      migratedCount,
-      missingCount,
-      totalCount: manifest.iterations.length,
-      iterations: this.buildSummaries(modelDir, manifest),
-    };
+    const lockPath = join(modelDir, '.manifest.lock');
+    iterStoreAssertWithinRealRoot(this.realRoot, lockPath);
+
+    return await withAdvisoryFileLockAsync(lockPath, async () => {
+      const manifest = this.readManifest(modelKey);
+      if (!manifest) {
+        return { migratedCount: 0, missingCount: 0, totalCount: 0, iterations: [] };
+      }
+      let migratedCount = 0;
+      let missingCount = 0;
+      let dirty = false;
+
+      for (const meta of manifest.iterations) {
+        if (meta.parameterState !== undefined || meta.parameterMetadataMissing) {
+          continue;
+        }
+        const upd = updates.get(meta.id);
+        if (!upd) continue;
+        if (upd.recovered) {
+          meta.parameterState = upd.parameterState;
+          meta.parameterCount = upd.parameterCount;
+          delete meta.parameterMetadataMissing;
+          migratedCount++;
+          dirty = true;
+        } else {
+          meta.parameterMetadataMissing = true;
+          missingCount++;
+          dirty = true;
+        }
+      }
+
+      if (dirty) {
+        try {
+          await this.writeManifestAsync(modelDir, manifest);
+        } catch {
+          // Non-fatal if storage directory is read-only
+        }
+      }
+
+      return {
+        migratedCount,
+        missingCount,
+        totalCount: manifest.iterations.length,
+        iterations: this.buildSummaries(modelDir, manifest),
+      };
+    });
   }
 
   getModelInfo(modelKey: string): StoredModelInfo | null {
@@ -2273,7 +2377,11 @@ export class IterationStore {
    * 3. Case-insensitive filename match / inline model fallback
    * Ties break by most recently updated (`updatedAt` descending).
    */
-  findModelByDisplayName(displayName: string, sourceCode?: string): StoredModelInfo | null {
+  findModelByDisplayName(
+    displayName: string,
+    sourceCode?: string,
+    options?: { requireSourceMatch?: boolean }
+  ): StoredModelInfo | null {
     const trimmed = typeof displayName === 'string' ? displayName.trim() : '';
     if (!trimmed) {
       return null;
@@ -2287,6 +2395,9 @@ export class IterationStore {
       typeof sourceCode === 'string' && sourceCode.length > 0
         ? sourceCode.replace(/\r\n/g, '\n')
         : null;
+    if (options?.requireSourceMatch && normalizedSource === null) {
+      return null;
+    }
 
     let entries: Dirent[];
     try {
@@ -2320,6 +2431,7 @@ export class IterationStore {
         score += 5;
       }
 
+      let matchedSource = false;
       if (normalizedSource !== null) {
         // Check latest + up to 4 recent bundles for an exact source match
         const itemsDir = this.getItemsDir(this.getModelDir(manifest.modelKey));
@@ -2333,9 +2445,13 @@ export class IterationStore {
           ) {
             // Latest iteration exact source match scores highest
             score += i === manifest.iterations.length - 1 ? 100 : 60;
+            matchedSource = true;
             break;
           }
         }
+      }
+      if (options?.requireSourceMatch && !matchedSource) {
+        continue;
       }
 
       if (
@@ -2636,6 +2752,91 @@ export class IterationStore {
     return true;
   }
 
+  /**
+   * Non-blocking locked variant of cacheIterationMesh using `.manifest.lock` and async gzip/writes.
+   */
+  async cacheIterationMeshAsync(
+    modelKey: string,
+    iterationId: string,
+    mesh: {
+      mode?: '3d' | '2d';
+      format?: 'off' | 'svg';
+      dataText: string;
+      triangleCount?: number;
+      bounds?: BoundingBox;
+    }
+  ): Promise<boolean> {
+    this.assertModelKey(modelKey);
+    this.assertIterationId(iterationId);
+
+    const modelDir = this.getModelDir(modelKey);
+    const meshDir = this.getMeshDir(modelDir);
+    const lockPath = join(modelDir, '.manifest.lock');
+    iterStoreAssertWithinRealRoot(this.realRoot, lockPath);
+
+    const meshGz = await iterStoreGzipAsync(Buffer.from(mesh.dataText, 'utf8'));
+
+    return await withAdvisoryFileLockAsync(lockPath, async () => {
+      const manifest = this.readManifest(modelKey);
+      if (!manifest) {
+        return false;
+      }
+      const meta = manifest.iterations.find((it) => it.id === iterationId);
+      if (!meta || meta.status !== 'ok') {
+        return false;
+      }
+
+      const mode: '3d' | '2d' = mesh.mode === '2d' ? '2d' : mesh.mode === '3d' ? '3d' : meta.mode;
+      const format: 'off' | 'svg' =
+        mesh.format === 'svg' || mode === '2d'
+          ? 'svg'
+          : mesh.format === 'off'
+            ? 'off'
+            : meta.format;
+      const meshFileName = `${meta.id}.${format}.gz`;
+
+      if (
+        meta.meshFileName &&
+        meta.meshFileName !== meshFileName &&
+        ITERATION_SAFE_FILENAME_RE.test(meta.meshFileName)
+      ) {
+        this.unlinkMeshFile(modelDir, meta.meshFileName);
+      }
+
+      await iterStoreWriteFileAtomicAsync(this.realRoot, join(meshDir, meshFileName), meshGz);
+
+      const semanticUnchanged =
+        this.meshSubdir === 'cache' &&
+        meta.mode === mode &&
+        meta.format === format &&
+        meta.hasCachedMesh === true &&
+        meta.meshFileName === meshFileName;
+
+      if (!semanticUnchanged) {
+        meta.mode = mode;
+        meta.format = format;
+        meta.hasCachedMesh = true;
+        meta.meshFileName = meshFileName;
+        meta.meshBytesDisk = meshGz.byteLength;
+        if (typeof mesh.triangleCount === 'number' && Number.isFinite(mesh.triangleCount)) {
+          meta.triangleCount = Math.max(0, Math.floor(mesh.triangleCount));
+        }
+        const safeBounds = iterStoreSanitizeBounds(mesh.bounds);
+        if (safeBounds) {
+          meta.bounds = safeBounds;
+        }
+        manifest.updatedAt = this.allocateTimestamp();
+        await this.writeManifestAsync(modelDir, manifest);
+      }
+
+      this.enforceDiskQuota({
+        protectModelKey: modelKey,
+        protectIterationId: iterationId,
+      });
+      return true;
+    });
+  }
+
   clearModel(modelKey: string): boolean {
     const modelDir = this.getModelDir(modelKey);
     if (!existsSync(modelDir)) {
@@ -2845,6 +3046,37 @@ export class IterationStore {
     return total;
   }
 
+  private tryAcquireSiblingLockSync(
+    modelDir: string
+  ): { lockPath: string; token: string } | null {
+    const lockPath = join(modelDir, '.manifest.lock');
+    iterStoreAssertWithinRealRoot(this.realRoot, lockPath);
+    const token = randomBytes(16).toString('hex');
+    try {
+      const fd = openSync(lockPath, 'wx');
+      try {
+        writeFileSync(fd, JSON.stringify({ pid: process.pid, token, ts: Date.now() }), 'utf8');
+      } finally {
+        closeSync(fd);
+      }
+      return { lockPath, token };
+    } catch {
+      return null;
+    }
+  }
+
+  private releaseSiblingLockSync(lock: { lockPath: string; token: string }): void {
+    try {
+      const raw = readFileSync(lock.lockPath, 'utf8');
+      const parsed = JSON.parse(raw) as { token?: unknown };
+      if (parsed && parsed.token === lock.token) {
+        unlinkSync(lock.lockPath);
+      }
+    } catch {
+      // Lock already removed or unreadable
+    }
+  }
+
   private enforceDiskQuota(protect?: {
     protectModelKey?: string;
     protectIterationId?: string;
@@ -2882,73 +3114,53 @@ export class IterationStore {
       itemsDir: string;
       manifest: StoredModelManifest;
       dirty: boolean;
+      emptyAfterQuota: boolean;
     }
 
+    const acquiredSiblingLocks: Array<{ modelDir: string; lockPath: string; token: string }> = [];
     const models = new Map<string, LoadedModelState>();
-    for (const mKey of modelKeys) {
-      const manifest = this.readManifest(mKey);
-      if (!manifest) continue;
-      const modelDir = join(this.realRoot, mKey);
-      models.set(mKey, {
-        modelKey: mKey,
-        modelDir,
-        itemsDir: join(modelDir, 'items'),
-        manifest,
-        dirty: false,
-      });
-    }
 
-    const isProtected = (mKey: string, iterId: string): boolean =>
-      Boolean(
-        protect?.protectModelKey === mKey && protect?.protectIterationId === iterId
-      );
-
-    let evictedMeshes = 0;
-    let evictedIterations = 0;
-
-    // Phase 1: Evict oldest cached meshes first while preserving .scad bundles
-    const meshCandidates: Array<{ state: LoadedModelState; meta: StoredIterationMeta }> = [];
-    for (const state of models.values()) {
-      for (const meta of state.manifest.iterations) {
-        if (meta.hasCachedMesh && meta.meshFileName && !isProtected(state.modelKey, meta.id)) {
-          meshCandidates.push({ state, meta });
+    try {
+      for (const mKey of modelKeys) {
+        const modelDir = join(this.realRoot, mKey);
+        if (mKey !== protect?.protectModelKey) {
+          const siblingLock = this.tryAcquireSiblingLockSync(modelDir);
+          if (!siblingLock) {
+            // Sibling model is actively locked by another operation/process; skip safely
+            continue;
+          }
+          acquiredSiblingLocks.push({ modelDir, ...siblingLock });
         }
+        const manifest = this.readManifest(mKey);
+        if (!manifest) continue;
+        models.set(mKey, {
+          modelKey: mKey,
+          modelDir,
+          itemsDir: join(modelDir, 'items'),
+          manifest,
+          dirty: false,
+          emptyAfterQuota: false,
+        });
       }
-    }
-    meshCandidates.sort(
-      (a, b) =>
-        a.meta.timestamp - b.meta.timestamp ||
-        a.meta.index - b.meta.index ||
-        a.state.modelKey.localeCompare(b.state.modelKey) ||
-        a.meta.id.localeCompare(b.meta.id)
-    );
 
-    for (const candidate of meshCandidates) {
-      if (totalBytes <= this.maxTotalBytes) break;
-      const { state, meta } = candidate;
-      let freed = this.unlinkMeshFile(state.modelDir, meta.meshFileName);
-      if (freed === 0 && meta.meshBytesDisk) {
-        freed = meta.meshBytesDisk;
-      }
-      meta.hasCachedMesh = false;
-      delete meta.meshFileName;
-      meta.meshBytesDisk = 0;
-      totalBytes = Math.max(0, totalBytes - freed);
-      state.dirty = true;
-      evictedMeshes++;
-    }
+      const isProtected = (mKey: string, iterId: string): boolean =>
+        Boolean(
+          protect?.protectModelKey === mKey && protect?.protectIterationId === iterId
+        );
 
-    // Phase 2: Fallback whole-iteration eviction if bundles alone still exceed maxTotalBytes
-    if (totalBytes > this.maxTotalBytes) {
-      const iterCandidates: Array<{ state: LoadedModelState; meta: StoredIterationMeta }> = [];
+      let evictedMeshes = 0;
+      let evictedIterations = 0;
+
+      // Phase 1: Evict oldest cached meshes first while preserving .scad bundles
+      const meshCandidates: Array<{ state: LoadedModelState; meta: StoredIterationMeta }> = [];
       for (const state of models.values()) {
         for (const meta of state.manifest.iterations) {
-          if (!isProtected(state.modelKey, meta.id)) {
-            iterCandidates.push({ state, meta });
+          if (meta.hasCachedMesh && meta.meshFileName && !isProtected(state.modelKey, meta.id)) {
+            meshCandidates.push({ state, meta });
           }
         }
       }
-      iterCandidates.sort(
+      meshCandidates.sort(
         (a, b) =>
           a.meta.timestamp - b.meta.timestamp ||
           a.meta.index - b.meta.index ||
@@ -2956,75 +3168,123 @@ export class IterationStore {
           a.meta.id.localeCompare(b.meta.id)
       );
 
-      for (const candidate of iterCandidates) {
+      for (const candidate of meshCandidates) {
         if (totalBytes <= this.maxTotalBytes) break;
         const { state, meta } = candidate;
         let freed = this.unlinkMeshFile(state.modelDir, meta.meshFileName);
-        if (meta.bundleFileName && ITERATION_SAFE_FILENAME_RE.test(meta.bundleFileName)) {
-          freed += iterStoreSafeUnlink(this.realRoot, join(state.itemsDir, meta.bundleFileName));
+        if (freed === 0 && meta.meshBytesDisk) {
+          freed = meta.meshBytesDisk;
         }
-        if (isValidIterationId(meta.id)) {
-          freed += iterStoreSafeRemoveDir(this.realRoot, join(state.itemsDir, meta.id));
-        }
-        if (freed === 0) {
-          freed = (meta.meshBytesDisk ?? 0) + (meta.bundleBytesDisk ?? 0);
-        }
-        const idx = state.manifest.iterations.indexOf(meta);
-        if (idx !== -1) {
-          state.manifest.iterations.splice(idx, 1);
-        }
+        meta.hasCachedMesh = false;
+        delete meta.meshFileName;
+        meta.meshBytesDisk = 0;
         totalBytes = Math.max(0, totalBytes - freed);
         state.dirty = true;
-        evictedIterations++;
-      }
-    }
-
-    // Phase 3: Last resort — if protected entry's own mesh alone pushes total over cap, evict its mesh
-    if (totalBytes > this.maxTotalBytes && protect?.protectModelKey && protect?.protectIterationId) {
-      const protectedState = models.get(protect.protectModelKey);
-      const protectedMeta = protectedState?.manifest.iterations.find(
-        (it) => it.id === protect.protectIterationId
-      );
-      if (
-        protectedState &&
-        protectedMeta &&
-        protectedMeta.hasCachedMesh &&
-        protectedMeta.meshFileName &&
-        ITERATION_SAFE_FILENAME_RE.test(protectedMeta.meshFileName)
-      ) {
-        const freed = this.unlinkMeshFile(protectedState.modelDir, protectedMeta.meshFileName);
-        protectedMeta.hasCachedMesh = false;
-        delete protectedMeta.meshFileName;
-        protectedMeta.meshBytesDisk = 0;
-        totalBytes = Math.max(0, totalBytes - (freed || 0));
-        protectedState.dirty = true;
         evictedMeshes++;
       }
-    }
 
-    // Flush dirty manifests (and clean up non-protected empty model dirs)
-    for (const state of models.values()) {
-      if (!state.dirty) continue;
-      if (
-        state.manifest.iterations.length === 0 &&
-        state.modelKey !== protect?.protectModelKey &&
-        this.getPins(state.modelKey).length === 0
-      ) {
-        try {
-          rmSync(state.modelDir, { recursive: true, force: true });
-        } catch {
-          // Ignore cleanup errors
+      // Phase 2: Fallback whole-iteration eviction if bundles alone still exceed maxTotalBytes
+      if (totalBytes > this.maxTotalBytes) {
+        const iterCandidates: Array<{ state: LoadedModelState; meta: StoredIterationMeta }> = [];
+        for (const state of models.values()) {
+          for (const meta of state.manifest.iterations) {
+            if (!isProtected(state.modelKey, meta.id)) {
+              iterCandidates.push({ state, meta });
+            }
+          }
         }
-        continue;
+        iterCandidates.sort(
+          (a, b) =>
+            a.meta.timestamp - b.meta.timestamp ||
+            a.meta.index - b.meta.index ||
+            a.state.modelKey.localeCompare(b.state.modelKey) ||
+            a.meta.id.localeCompare(b.meta.id)
+        );
+
+        for (const candidate of iterCandidates) {
+          if (totalBytes <= this.maxTotalBytes) break;
+          const { state, meta } = candidate;
+          let freed = this.unlinkMeshFile(state.modelDir, meta.meshFileName);
+          if (meta.bundleFileName && ITERATION_SAFE_FILENAME_RE.test(meta.bundleFileName)) {
+            freed += iterStoreSafeUnlink(this.realRoot, join(state.itemsDir, meta.bundleFileName));
+          }
+          if (isValidIterationId(meta.id)) {
+            freed += iterStoreSafeRemoveDir(this.realRoot, join(state.itemsDir, meta.id));
+          }
+          if (freed === 0) {
+            freed = (meta.meshBytesDisk ?? 0) + (meta.bundleBytesDisk ?? 0);
+          }
+          const idx = state.manifest.iterations.indexOf(meta);
+          if (idx !== -1) {
+            state.manifest.iterations.splice(idx, 1);
+          }
+          totalBytes = Math.max(0, totalBytes - freed);
+          state.dirty = true;
+          evictedIterations++;
+        }
       }
-      try {
-        this.writeManifest(state.modelDir, state.manifest);
-      } catch {
-        // Ignore flush failures
+
+      // Phase 3: Last resort — if protected entry's own mesh alone pushes total over cap, evict its mesh
+      if (totalBytes > this.maxTotalBytes && protect?.protectModelKey && protect?.protectIterationId) {
+        const protectedState = models.get(protect.protectModelKey);
+        const protectedMeta = protectedState?.manifest.iterations.find(
+          (it) => it.id === protect.protectIterationId
+        );
+        if (
+          protectedState &&
+          protectedMeta &&
+          protectedMeta.hasCachedMesh &&
+          protectedMeta.meshFileName &&
+          ITERATION_SAFE_FILENAME_RE.test(protectedMeta.meshFileName)
+        ) {
+          const freed = this.unlinkMeshFile(protectedState.modelDir, protectedMeta.meshFileName);
+          protectedMeta.hasCachedMesh = false;
+          delete protectedMeta.meshFileName;
+          protectedMeta.meshBytesDisk = 0;
+          totalBytes = Math.max(0, totalBytes - (freed || 0));
+          protectedState.dirty = true;
+          evictedMeshes++;
+        }
+      }
+
+      // Flush dirty manifests (and clean up non-protected empty model contents without removing .manifest.lock)
+      for (const state of models.values()) {
+        if (!state.dirty) continue;
+        if (
+          state.manifest.iterations.length === 0 &&
+          state.modelKey !== protect?.protectModelKey &&
+          this.getPins(state.modelKey).length === 0
+        ) {
+          iterStoreSafeUnlink(this.realRoot, join(state.modelDir, 'manifest.json'));
+          iterStoreSafeUnlink(this.realRoot, join(state.modelDir, 'pins.json'));
+          iterStoreSafeRemoveDir(this.realRoot, join(state.modelDir, 'items'));
+          iterStoreSafeRemoveDir(this.realRoot, join(state.modelDir, 'cache'));
+          iterStoreSafeRemoveDir(this.realRoot, join(state.modelDir, 'source'));
+          state.emptyAfterQuota = true;
+          continue;
+        }
+        try {
+          this.writeManifest(state.modelDir, state.manifest);
+        } catch {
+          // Ignore flush failures
+        }
+      }
+
+      return { evictedMeshes, evictedIterations };
+    } finally {
+      for (const lock of acquiredSiblingLocks) {
+        this.releaseSiblingLockSync(lock);
+      }
+      for (const state of models.values()) {
+        if (state.emptyAfterQuota) {
+          try {
+            rmdirSync(state.modelDir);
+          } catch {
+            // Directory non-empty or concurrently recreated
+          }
+        }
       }
     }
-
-    return { evictedMeshes, evictedIterations };
   }
 
   /**
@@ -3065,124 +3325,149 @@ export class IterationStore {
     if (this.readManifest(modelKey)) {
       return false;
     }
-    const legacyManifest = legacyStore.readManifest(modelKey);
-    if (!legacyManifest) {
-      return false;
-    }
 
     const targetModelDir = this.getModelDir(modelKey);
-    const targetItemsDir = this.getItemsDir(targetModelDir);
-    const targetMeshDir = this.getMeshDir(targetModelDir);
-    const legacyModelDir = legacyStore.getModelDir(modelKey);
-    const legacyItemsDir = legacyStore.getItemsDir(legacyModelDir);
+    const lockPath = join(targetModelDir, '.manifest.lock');
+    iterStoreAssertWithinRealRoot(this.realRoot, lockPath);
 
-    const migratedIterations: StoredIterationMeta[] = [];
-    let latestOkFiles: WorkspaceFilePayload[] | null = null;
-
-    for (const meta of legacyManifest.iterations) {
-      await new Promise<void>((r) => setImmediate(r));
-      const cloned: StoredIterationMeta = { ...meta };
-
-      if (meta.bundleFileName && ITERATION_SAFE_FILENAME_RE.test(meta.bundleFileName)) {
-        const legacyBundlePath = join(legacyItemsDir, meta.bundleFileName);
-        if (iterStoreIsRegularFile(legacyStore.realRoot, legacyBundlePath)) {
-          try {
-            const rawJson = iterStoreReadTextOrGzipSync(legacyBundlePath);
-            const parsed = JSON.parse(rawJson) as Record<string, unknown>;
-            const targetBundleName = this.compressBundles
-              ? `${meta.id}.bundle.json.gz`
-              : `${meta.id}.bundle.json`;
-
-            let outPayload: Record<string, unknown> = parsed;
-            let externalBytes = 0;
-
-            if (this.externalizeFiles && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-              const entryFile =
-                typeof parsed.entryFile === 'string' && parsed.entryFile.trim().length > 0
-                  ? parsed.entryFile
-                  : meta.entryFile;
-              const legacySource = typeof parsed.sourceCode === 'string' ? parsed.sourceCode : '';
-              const legacyFiles = iterStoreSanitizeWorkspaceFiles(parsed.files);
-              const effectiveFiles = iterStoreEnsureEntryInFiles(entryFile, legacySource, legacyFiles);
-              externalBytes = await this.writeExternalFilesAsync(
-                this.getIterationFilesDir(targetItemsDir, meta.id),
-                effectiveFiles,
-                true
-              );
-              if (meta.status === 'ok') {
-                latestOkFiles = effectiveFiles;
-              }
-              const { sourceCode: _omittedSource, ...restMeta } = parsed;
-              outPayload = {
-                ...restMeta,
-                schemaVersion: 2,
-                entryFile,
-                externalFilesDir: meta.id,
-                files: effectiveFiles.map((f) => ({
-                  path: f.path,
-                  encoding: f.encoding === 'base64' ? 'base64' : 'utf8',
-                  external: true as const,
-                })),
-              };
-            }
-
-            const targetBytes = this.compressBundles
-              ? await iterStoreGzipAsync(Buffer.from(JSON.stringify(outPayload), 'utf8'))
-              : Buffer.from(JSON.stringify(outPayload, null, 2) + '\n', 'utf8');
-            await iterStoreWriteFileAtomicAsync(
-              this.realRoot,
-              join(targetItemsDir, targetBundleName),
-              targetBytes
-            );
-            cloned.bundleFileName = targetBundleName;
-            cloned.bundleBytesDisk = targetBytes.byteLength + externalBytes;
-          } catch {
-            // Skip unreadable legacy bundle cleanly
-          }
-        }
+    return await withAdvisoryFileLockAsync(lockPath, async () => {
+      if (this.readManifest(modelKey)) {
+        return false;
+      }
+      const legacyManifest = legacyStore.readManifest(modelKey);
+      if (!legacyManifest) {
+        return false;
       }
 
-      if (meta.hasCachedMesh && meta.meshFileName && ITERATION_SAFE_FILENAME_RE.test(meta.meshFileName)) {
-        const legacyMeshPath = legacyStore.resolveExistingMeshPath(legacyModelDir, meta.meshFileName);
-        if (legacyMeshPath) {
-          try {
-            const meshBuf = readFileSync(legacyMeshPath);
-            await iterStoreWriteFileAtomicAsync(
-              this.realRoot,
-              join(targetMeshDir, meta.meshFileName),
-              meshBuf
-            );
-            cloned.hasCachedMesh = true;
-            cloned.meshBytesDisk = meshBuf.byteLength;
-          } catch {
+      const targetItemsDir = this.getItemsDir(targetModelDir);
+      const targetMeshDir = this.getMeshDir(targetModelDir);
+      const legacyModelDir = legacyStore.getModelDir(modelKey);
+      const legacyItemsDir = legacyStore.getItemsDir(legacyModelDir);
+
+      const migratedIterations: StoredIterationMeta[] = [];
+      let latestOkFiles: WorkspaceFilePayload[] | null = null;
+
+      for (const meta of legacyManifest.iterations) {
+        await new Promise<void>((r) => setImmediate(r));
+        const cloned: StoredIterationMeta = { ...meta };
+
+        if (meta.bundleFileName && ITERATION_SAFE_FILENAME_RE.test(meta.bundleFileName)) {
+          const legacyBundlePath = join(legacyItemsDir, meta.bundleFileName);
+          if (iterStoreIsRegularFile(legacyStore.realRoot, legacyBundlePath)) {
+            try {
+              const rawJson = iterStoreReadTextOrGzipSync(legacyBundlePath);
+              const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+              const targetBundleName = this.compressBundles
+                ? `${meta.id}.bundle.json.gz`
+                : `${meta.id}.bundle.json`;
+
+              let outPayload: Record<string, unknown> = parsed;
+              let externalBytes = 0;
+
+              if (
+                this.externalizeFiles &&
+                parsed &&
+                typeof parsed === 'object' &&
+                !Array.isArray(parsed)
+              ) {
+                const entryFile =
+                  typeof parsed.entryFile === 'string' && parsed.entryFile.trim().length > 0
+                    ? parsed.entryFile
+                    : meta.entryFile;
+                const legacySource = typeof parsed.sourceCode === 'string' ? parsed.sourceCode : '';
+                const legacyFiles = iterStoreSanitizeWorkspaceFiles(parsed.files);
+                const effectiveFiles = iterStoreEnsureEntryInFiles(
+                  entryFile,
+                  legacySource,
+                  legacyFiles
+                );
+                externalBytes = await this.writeExternalFilesAsync(
+                  this.getIterationFilesDir(targetItemsDir, meta.id),
+                  effectiveFiles,
+                  true
+                );
+                if (meta.status === 'ok') {
+                  latestOkFiles = effectiveFiles;
+                }
+                const { sourceCode: _omittedSource, ...restMeta } = parsed;
+                outPayload = {
+                  ...restMeta,
+                  schemaVersion: 2,
+                  entryFile,
+                  externalFilesDir: meta.id,
+                  files: effectiveFiles.map((f) => ({
+                    path: f.path,
+                    encoding: f.encoding === 'base64' ? 'base64' : 'utf8',
+                    external: true as const,
+                  })),
+                };
+              }
+
+              const targetBytes = this.compressBundles
+                ? await iterStoreGzipAsync(Buffer.from(JSON.stringify(outPayload), 'utf8'))
+                : Buffer.from(JSON.stringify(outPayload, null, 2) + '\n', 'utf8');
+              await iterStoreWriteFileAtomicAsync(
+                this.realRoot,
+                join(targetItemsDir, targetBundleName),
+                targetBytes
+              );
+              cloned.bundleFileName = targetBundleName;
+              cloned.bundleBytesDisk = targetBytes.byteLength + externalBytes;
+            } catch {
+              // Skip unreadable legacy bundle cleanly
+            }
+          }
+        }
+
+        if (
+          meta.hasCachedMesh &&
+          meta.meshFileName &&
+          ITERATION_SAFE_FILENAME_RE.test(meta.meshFileName)
+        ) {
+          const legacyMeshPath = legacyStore.resolveExistingMeshPath(
+            legacyModelDir,
+            meta.meshFileName
+          );
+          if (legacyMeshPath) {
+            try {
+              const meshBuf = readFileSync(legacyMeshPath);
+              await iterStoreWriteFileAtomicAsync(
+                this.realRoot,
+                join(targetMeshDir, meta.meshFileName),
+                meshBuf
+              );
+              cloned.hasCachedMesh = true;
+              cloned.meshBytesDisk = meshBuf.byteLength;
+            } catch {
+              cloned.hasCachedMesh = false;
+              delete cloned.meshFileName;
+              cloned.meshBytesDisk = 0;
+            }
+          } else {
             cloned.hasCachedMesh = false;
             delete cloned.meshFileName;
             cloned.meshBytesDisk = 0;
           }
-        } else {
-          cloned.hasCachedMesh = false;
-          delete cloned.meshFileName;
-          cloned.meshBytesDisk = 0;
         }
+
+        migratedIterations.push(cloned);
       }
 
-      migratedIterations.push(cloned);
-    }
+      if (this.externalizeFiles && latestOkFiles) {
+        await this.writeExternalFilesAsync(this.getSourceDir(targetModelDir), latestOkFiles, true);
+      }
 
-    if (this.externalizeFiles && latestOkFiles) {
-      await this.writeExternalFilesAsync(this.getSourceDir(targetModelDir), latestOkFiles, true);
-    }
+      const nextManifest: StoredModelManifest = {
+        ...legacyManifest,
+        iterations: migratedIterations,
+      };
+      await this.writeManifestAsync(targetModelDir, nextManifest);
 
-    const nextManifest: StoredModelManifest = {
-      ...legacyManifest,
-      iterations: migratedIterations,
-    };
-    await this.writeManifestAsync(targetModelDir, nextManifest);
-
-    const legacyPins = legacyStore.getPins(modelKey);
-    if (legacyPins.length > 0) {
-      this.savePins(modelKey, legacyPins);
-    }
-    return true;
+      const legacyPins = legacyStore.getPins(modelKey);
+      if (legacyPins.length > 0) {
+        this.savePins(modelKey, legacyPins);
+      }
+      return true;
+    });
   }
 }

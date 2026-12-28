@@ -23,7 +23,6 @@ import { getIterationStore, getServerDir } from './wasmRuntime.ts';
 export const SERVER_STANDALONE_TIMELINE_MAX_MESH_BYTES = Math.floor(3.5 * 1024 * 1024); // 3.5 MiB so dual keys stay well under 10 MiB HTML cap
 const SERVER_STANDALONE_HTML_MARKERS = [
   '__OPENSCAD_PRELOADED_PAYLOAD__',
-  'OpenSCAD 3D Preview',
 ] as const;
 const SERVER_STANDALONE_HTML_MAX_OVERWRITE_BYTES = 12 * 1024 * 1024;
 
@@ -178,7 +177,8 @@ export function writeStandalonePreviewHtml(
   payload: Record<string, unknown>,
   displayName: string,
   requestedPath?: string,
-  workspaceRoot?: string
+  workspaceRoot?: string,
+  getViewerHtmlFn: () => string = () => getViewerHtml()
 ): string {
   const { targetPath, matchedRealRoot } = serverResolveSafeStandaloneHtmlPath(
     displayName,
@@ -186,12 +186,12 @@ export function writeStandalonePreviewHtml(
     workspaceRoot
   );
 
-  const template = getViewerHtml();
+  const template = getViewerHtmlFn();
   const safeJson = escapeJsonForScriptTag(JSON.stringify(payload));
   const preloadTag = `<script>window.__OPENSCAD_PRELOADED_PAYLOAD__ = ${safeJson};</script>`;
   const html = template.includes('<!--OPENSCAD_PRELOAD-->')
-    ? template.replace('<!--OPENSCAD_PRELOAD-->', preloadTag)
-    : template.replace('</body>', `${preloadTag}\n</body>`);
+    ? template.replace('<!--OPENSCAD_PRELOAD-->', () => preloadTag)
+    : template.replace('</body>', () => `${preloadTag}\n</body>`);
 
   writeFileAtomicSafe(targetPath, html, {
     matchedRealRoot,
@@ -218,8 +218,8 @@ export async function writeStandalonePreviewHtmlAsync(
   const safeJson = escapeJsonForScriptTag(JSON.stringify(payload));
   const preloadTag = `<script>window.__OPENSCAD_PRELOADED_PAYLOAD__ = ${safeJson};</script>`;
   const html = template.includes('<!--OPENSCAD_PRELOAD-->')
-    ? template.replace('<!--OPENSCAD_PRELOAD-->', preloadTag)
-    : template.replace('</body>', `${preloadTag}\n</body>`);
+    ? template.replace('<!--OPENSCAD_PRELOAD-->', () => preloadTag)
+    : template.replace('</body>', () => `${preloadTag}\n</body>`);
 
   await writeFileAtomicSafeAsync(targetPath, html, {
     matchedRealRoot,

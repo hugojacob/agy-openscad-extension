@@ -96,8 +96,12 @@ async function handleDeferredMeshLookup(
         modelKey: iterModelKey,
         ensureGit: false,
       });
+      const resolvedAbsEntry = sctx.resolveAuthorizedEntryPath(iterModelKey, undefined);
       const resolved = await serverResolvePersistedIterationMesh(iterModelKey, iterId, {
         store: storeHandle.store,
+        loadIterationAsync: storeHandle.loadIterationAsync,
+        absEntry: resolvedAbsEntry,
+        workspaceRoot: storeHandle.workspaceRoot,
         timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
         rpcRequestId: id,
       });
@@ -256,9 +260,7 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
         id,
         result: {
           content: [{ type: 'text', text: `Opened ${file?.name ?? 'OpenSCAD file'} in viewer.` }],
-          structuredContent: {
-            file: file ?? null,
-          },
+          structuredContent: file ? { file } : {},
         },
       });
       return;

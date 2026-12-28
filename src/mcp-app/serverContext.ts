@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 // Licensed under the MIT License. See LICENSE for details.
 
-import { existsSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
@@ -11,6 +11,7 @@ import {
 } from './deferredAssets.ts';
 import {
   IterationStore,
+  computeModelKey,
   type LoadedIterationRecord,
   type StoredModelInfo,
 } from './iterationStore.ts';
@@ -72,7 +73,8 @@ export interface ServerContext {
   resolveAuthorizedEntryPath(modelKey?: string, projectId?: string): string | undefined;
   findModelAcrossStores(
     displayName: string,
-    sourceCode?: string
+    sourceCode?: string,
+    options?: { requireSourceMatch?: boolean }
   ): { model: StoredModelInfo; store: IterationStore; workspaceRoot?: string } | null;
   authorizedProjects: AuthorizedProjectRegistry;
   deferredAssets: DeferredAssetStore;
@@ -119,7 +121,27 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
   };
 
   const getOrCreateWorkspaceStore = (realWorkspaceRoot: string): IterationStore => {
-    const historyDir = join(realWorkspaceRoot, WORKSPACE_HISTORY_DIR_NAME);
+    const canonicalWsRoot = realpathSync(realWorkspaceRoot);
+    const historyDir = join(canonicalWsRoot, WORKSPACE_HISTORY_DIR_NAME);
+    try {
+      const st = lstatSync(historyDir);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(
+          `Refusing to open symlinked or non-directory workspace history root: "${historyDir}"`
+        );
+      }
+      if (realpathSync(historyDir) !== historyDir) {
+        throw new Error(
+          `Refusing to open workspace history root resolving outside workspace: "${historyDir}"`
+        );
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== 'ENOENT') {
+        throw err;
+      }
+    }
+
     const existing = workspaceStores.get(historyDir);
     if (existing) {
       workspaceStores.delete(historyDir);
@@ -141,6 +163,27 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
     return created;
   };
 
+  const validateStoredScadPathForModel = (
+    candidatePath: string | undefined,
+    expectedModelKey: string
+  ): string | undefined => {
+    if (!candidatePath || !existsSync(candidatePath)) {
+      return undefined;
+    }
+    try {
+      const canonical = realpathSync(candidatePath);
+      if (!canonical.toLowerCase().endsWith('.scad')) {
+        return undefined;
+      }
+      if (computeModelKey({ filePath: canonical }).modelKey !== expectedModelKey) {
+        return undefined;
+      }
+      return canonical;
+    } catch {
+      return undefined;
+    }
+  };
+
   const resolveAuthorizedEntryPath = (
     modelKey?: string,
     projectId?: string
@@ -150,16 +193,22 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
     if (direct) return direct;
     if (modelKey) {
       const indexed = getWorkspaceIndex().lookup(modelKey);
-      if (indexed?.filePath && existsSync(indexed.filePath)) {
-        return indexed.filePath;
+      const validIndexed = validateStoredScadPathForModel(indexed?.filePath, modelKey);
+      if (validIndexed) {
+        return validIndexed;
       }
       if (indexed?.workspaceRoot) {
         const histDir = join(indexed.workspaceRoot, WORKSPACE_HISTORY_DIR_NAME);
         if (existsSync(histDir)) {
-          const wsStore = getOrCreateWorkspaceStore(indexed.workspaceRoot);
-          const info = wsStore.getModelInfo(modelKey);
-          if (info?.filePath && existsSync(info.filePath)) {
-            return info.filePath;
+          try {
+            const wsStore = getOrCreateWorkspaceStore(indexed.workspaceRoot);
+            const info = wsStore.getModelInfo(modelKey);
+            const validInfo = validateStoredScadPathForModel(info?.filePath, modelKey);
+            if (validInfo) {
+              return validInfo;
+            }
+          } catch {
+            // Skip unsafe/unreadable workspace history root
           }
         }
       }
@@ -330,7 +379,8 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
 
   const findModelAcrossStores = (
     displayName: string,
-    sourceCode?: string
+    sourceCode?: string,
+    options?: { requireSourceMatch?: boolean }
   ): { model: StoredModelInfo; store: IterationStore; workspaceRoot?: string } | null => {
     const candidateRoots = new Set<string>();
     const envWsRoot = process.env.OPENSCAD_WORKSPACE_ROOT?.trim();
@@ -346,7 +396,7 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
     for (const wsRoot of candidateRoots) {
       try {
         const wsStore = getOrCreateWorkspaceStore(wsRoot);
-        const match = wsStore.findModelByDisplayName(displayName, sourceCode);
+        const match = wsStore.findModelByDisplayName(displayName, sourceCode, options);
         if (match) {
           return { model: match, store: wsStore, workspaceRoot: wsRoot };
         }
@@ -360,7 +410,7 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
     }
 
     const defaultStore = resolveStore();
-    const fallbackMatch = defaultStore.findModelByDisplayName(displayName, sourceCode);
+    const fallbackMatch = defaultStore.findModelByDisplayName(displayName, sourceCode, options);
     if (fallbackMatch) {
       return { model: fallbackMatch, store: defaultStore };
     }

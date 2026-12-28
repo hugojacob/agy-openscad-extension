@@ -413,14 +413,14 @@ function parseAndSanitizeViewer2dSvg(
   return { svgEl, viewBox };
 }
 
-function styleViewer2dNeutralSvgShapes(root: Element): void {
+function styleViewer2dNeutralSvgShapes(root: Element, forceNeutralFill = false): void {
   const shapes = root.querySelectorAll(SVG_DIFF_SHAPE_SELECTOR);
   shapes.forEach((el) => {
     const tag = el.localName.toLowerCase();
     const fill = (el.getAttribute('fill') ?? '').trim().toLowerCase();
     if (tag === 'line' || tag === 'polyline') {
       el.setAttribute('fill', 'none');
-    } else if (!fill || fill === 'lightgray') {
+    } else if (forceNeutralFill || !fill || fill === 'lightgray') {
       el.setAttribute('fill', 'rgba(249, 215, 44, 0.85)');
     }
     el.setAttribute('stroke', '#38bdf8');
@@ -465,7 +465,7 @@ function buildUnifiedSplitSideSvg(
     }
   }
 
-  styleViewer2dNeutralSvgShapes(sideSvg);
+  styleViewer2dNeutralSvgShapes(sideSvg, !sourceEl);
   return sideSvg;
 }
 
@@ -476,6 +476,7 @@ function buildUnifiedSplitSideSvg(
  */
 export class Viewer2D {
   private readonly container: HTMLElement;
+  private readonly inputAbort = new AbortController();
   private primaryPane: HTMLDivElement;
   private svgHost: HTMLDivElement;
   private splitBeforePane: HTMLDivElement;
@@ -630,6 +631,7 @@ export class Viewer2D {
       this.splitBeforePane.style.clipPath = '';
       this.splitAfterPane.style.display = 'none';
       this.splitAfterPane.style.clipPath = '';
+      this.renderMeasureSvgOverlay();
       return;
     }
 
@@ -650,6 +652,7 @@ export class Viewer2D {
       this.primaryPane.style.display = 'flex';
       this.primaryPane.style.clipPath = `inset(0 0 0 ${leftPct}%)`;
     }
+    this.renderMeasureSvgOverlay();
   }
 
   public refreshThemeColors(isLightThemeOverride?: boolean): void {
@@ -706,6 +709,7 @@ export class Viewer2D {
     this.splitAfterHost.replaceChildren();
     this.updateMeasureFeaturesFromSvg(svgText);
     this.applySplitWipeLayout();
+    this.renderMeasureSvgOverlay();
 
     if (!preserveView) {
       this.fitToView();
@@ -834,8 +838,16 @@ export class Viewer2D {
     this.svgHost.replaceChildren(compositeSvg);
     this.splitBeforeHost.replaceChildren(splitBeforeSvg);
     this.splitAfterHost.replaceChildren(splitAfterSvg);
+    const measureSourceSvg =
+      trimmedAfter ||
+      (addedSvg ?? '').trim() ||
+      (unchangedSvg ?? '').trim() ||
+      trimmedBefore ||
+      (removedSvg ?? '').trim();
+    this.updateMeasureFeaturesFromSvg(measureSourceSvg);
     this.applyDiffLayerVisibility();
     this.applySplitWipeLayout();
+    this.renderMeasureSvgOverlay();
 
     if (!preserveView) {
       this.fitToView();
@@ -1073,8 +1085,18 @@ export class Viewer2D {
     };
   }
 
+  private getActiveOverlaySvg(): SVGSVGElement | null {
+    if (this.primaryPane.style.display === 'none') {
+      return (
+        (this.splitAfterHost.querySelector('svg') as SVGSVGElement | null) ??
+        (this.splitBeforeHost.querySelector('svg') as SVGSVGElement | null)
+      );
+    }
+    return this.svgHost.querySelector('svg') as SVGSVGElement | null;
+  }
+
   private clientToSvgCoords(clientX: number, clientY: number): { svgX: number; svgY: number; unitsPerPx: number } | null {
-    const svg = this.svgHost.querySelector('svg');
+    const svg = this.getActiveOverlaySvg();
     if (!svg || typeof svg.getBoundingClientRect !== 'function') return null;
     const rect = svg.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
@@ -1091,13 +1113,16 @@ export class Viewer2D {
   }
 
   private renderMeasureSvgOverlay(): void {
-    const svg = this.svgHost.querySelector('svg');
+    for (const host of [this.svgHost, this.splitBeforeHost, this.splitAfterHost]) {
+      const hostSvg = host.querySelector('svg');
+      const existing = hostSvg?.querySelector('g[data-measure-overlay="true"]');
+      if (existing && existing.parentNode) {
+        existing.parentNode.removeChild(existing);
+      }
+    }
+    const svg = this.getActiveOverlaySvg();
     if (!svg || typeof document === 'undefined' || typeof document.createElementNS !== 'function') {
       return;
-    }
-    const existing = svg.querySelector('g[data-measure-overlay="true"]');
-    if (existing && existing.parentNode) {
-      existing.parentNode.removeChild(existing);
     }
     if (!this.measureP1Svg && this.keptMeasurements.length === 0) {
       return;
@@ -1260,53 +1285,81 @@ export class Viewer2D {
     }
   }
 
+  public dispose(): void {
+    this.inputAbort.abort();
+    this.svgHost.replaceChildren();
+    this.splitBeforeHost.replaceChildren();
+    this.splitAfterHost.replaceChildren();
+  }
+
   private bindEvents(): void {
-    this.container.addEventListener('pointerdown', (e) => {
-      this.dragging = true;
-      this.dragMoved = false;
-      this.downX = e.clientX;
-      this.downY = e.clientY;
-      this.lastX = e.clientX;
-      this.lastY = e.clientY;
-      this.container.setPointerCapture(e.pointerId);
-    });
+    const signal = this.inputAbort.signal;
+    this.container.addEventListener(
+      'pointerdown',
+      (e) => {
+        this.dragging = true;
+        this.dragMoved = false;
+        this.downX = e.clientX;
+        this.downY = e.clientY;
+        this.lastX = e.clientX;
+        this.lastY = e.clientY;
+        this.container.setPointerCapture(e.pointerId);
+      },
+      { signal }
+    );
 
-    this.container.addEventListener('pointermove', (e) => {
-      if (!this.dragging) {
-        if (this.measureMode) {
-          this.handleMeasureHover(e.clientX, e.clientY);
+    this.container.addEventListener(
+      'pointermove',
+      (e) => {
+        if (!this.dragging) {
+          if (this.measureMode) {
+            this.handleMeasureHover(e.clientX, e.clientY);
+          }
+          return;
         }
-        return;
-      }
-      if (!this.dragMoved && Math.hypot(e.clientX - this.downX, e.clientY - this.downY) > 4) {
-        this.dragMoved = true;
-      }
-      if (!this.measureMode || this.dragMoved) {
-        this.offsetX += e.clientX - this.lastX;
-        this.offsetY += e.clientY - this.lastY;
-        this.applyTransform();
-      }
-      this.lastX = e.clientX;
-      this.lastY = e.clientY;
-    });
+        if (!this.dragMoved && Math.hypot(e.clientX - this.downX, e.clientY - this.downY) > 4) {
+          this.dragMoved = true;
+        }
+        if (!this.measureMode || this.dragMoved) {
+          this.offsetX += e.clientX - this.lastX;
+          this.offsetY += e.clientY - this.lastY;
+          this.applyTransform();
+        }
+        this.lastX = e.clientX;
+        this.lastY = e.clientY;
+      },
+      { signal }
+    );
 
-    this.container.addEventListener('pointerleave', () => {
-      if (this.measureMode) {
-        this.onMeasureHover?.(null);
-      }
-    });
+    this.container.addEventListener(
+      'pointerleave',
+      () => {
+        if (this.measureMode) {
+          this.onMeasureHover?.(null);
+        }
+      },
+      { signal }
+    );
 
-    this.container.addEventListener('pointerup', (e) => {
-      const wasClick = !this.dragMoved && e.button === 0;
-      this.endDrag(e.pointerId);
-      if (wasClick && this.measureMode) {
-        this.handleMeasureClick(e.clientX, e.clientY);
-      }
-    });
+    this.container.addEventListener(
+      'pointerup',
+      (e) => {
+        const wasClick = !this.dragMoved && e.button === 0;
+        this.endDrag(e.pointerId);
+        if (wasClick && this.measureMode) {
+          this.handleMeasureClick(e.clientX, e.clientY);
+        }
+      },
+      { signal }
+    );
 
-    this.container.addEventListener('pointercancel', (e) => {
-      this.endDrag(e.pointerId);
-    });
+    this.container.addEventListener(
+      'pointercancel',
+      (e) => {
+        this.endDrag(e.pointerId);
+      },
+      { signal }
+    );
 
     this.container.addEventListener(
       'wheel',
@@ -1316,7 +1369,7 @@ export class Viewer2D {
         this.scale = Math.max(0.1, Math.min(50, this.scale * factor));
         this.applyTransform();
       },
-      { passive: false }
+      { passive: false, signal }
     );
   }
 }

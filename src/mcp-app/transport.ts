@@ -63,6 +63,9 @@ export function createBoundedLineReader(
   let skippingOversized = false;
   let oversizedBytes = 0;
   let closed = false;
+  let paused = false;
+  let endSeen = false;
+  const pendingBuffers: Buffer[] = [];
 
   const flushLine = (): void => {
     if (skippingOversized) {
@@ -82,12 +85,23 @@ export function createBoundedLineReader(
     options.onLine(trimmedCr);
   };
 
-  const onData = (rawChunk: Buffer | string): void => {
+  const finishEnd = (): void => {
     if (closed) return;
-    const buf = typeof rawChunk === 'string' ? Buffer.from(rawChunk, 'utf8') : rawChunk;
+    if (skippingOversized || bufferedBytes > 0) {
+      flushLine();
+    }
+    closed = true;
+    options.onClose?.();
+  };
+
+  const processChunk = (buf: Buffer): void => {
     let offset = 0;
 
     while (offset < buf.length && !closed) {
+      if (paused) {
+        pendingBuffers.unshift(Buffer.from(buf.subarray(offset)));
+        return;
+      }
       const nlIdx = buf.indexOf(0x0a, offset);
       if (nlIdx === -1) {
         const slice = buf.subarray(offset);
@@ -117,23 +131,36 @@ export function createBoundedLineReader(
         chunks.push(Buffer.from(slice));
         bufferedBytes += slice.length;
       }
-      flushLine();
       offset = nlIdx + 1;
+      flushLine();
     }
+  };
+
+  const onData = (rawChunk: Buffer | string): void => {
+    if (closed) return;
+    const buf = typeof rawChunk === 'string' ? Buffer.from(rawChunk, 'utf8') : rawChunk;
+    if (paused) {
+      if (buf.length > 0) {
+        pendingBuffers.push(Buffer.from(buf));
+      }
+      return;
+    }
+    processChunk(buf);
   };
 
   const onEnd = (): void => {
     if (closed) return;
-    if (skippingOversized || bufferedBytes > 0) {
-      flushLine();
+    if (paused || pendingBuffers.length > 0) {
+      endSeen = true;
+      return;
     }
-    closed = true;
-    options.onClose?.();
+    finishEnd();
   };
 
   const onClose = (): void => {
     if (closed) return;
     closed = true;
+    pendingBuffers.length = 0;
     options.onClose?.();
   };
 
@@ -144,17 +171,31 @@ export function createBoundedLineReader(
   return {
     pause: () => {
       if (!closed) {
+        paused = true;
         input.pause();
       }
     },
     resume: () => {
-      if (!closed) {
-        input.resume();
+      if (closed) return;
+      paused = false;
+      while (!paused && !closed && pendingBuffers.length > 0) {
+        const nextBuf = pendingBuffers.shift()!;
+        processChunk(nextBuf);
+      }
+      if (!paused && !closed) {
+        if (endSeen) {
+          endSeen = false;
+          finishEnd();
+        } else {
+          input.resume();
+        }
       }
     },
     close: () => {
       if (closed) return;
       closed = true;
+      paused = false;
+      pendingBuffers.length = 0;
       input.off('data', onData);
       input.off('end', onEnd);
       input.off('close', onClose);
@@ -220,7 +261,6 @@ export function parseJsonRpcLine(rawLine: string): JsonRpcParseOutcome {
 
   if (
     record.id !== undefined &&
-    record.id !== null &&
     typeof record.id !== 'string' &&
     typeof record.id !== 'number'
   ) {
@@ -228,7 +268,7 @@ export function parseJsonRpcLine(rawLine: string): JsonRpcParseOutcome {
       kind: 'error',
       id: null,
       code: JSONRPC_INVALID_REQUEST,
-      message: 'Invalid Request: "id" must be a string, number, or null',
+      message: 'Invalid Request: "id" must be a string or number (omit "id" for notifications)',
     };
   }
 
@@ -248,7 +288,7 @@ export function parseJsonRpcLine(rawLine: string): JsonRpcParseOutcome {
     kind: 'request',
     request: {
       jsonrpc: '2.0',
-      ...(record.id !== undefined ? { id: record.id as string | number | null } : {}),
+      ...(record.id !== undefined ? { id: record.id as string | number } : {}),
       method: record.method,
       ...(record.params !== undefined ? { params: record.params as Record<string, unknown> } : {}),
     },
@@ -265,7 +305,11 @@ export class JsonRpcTransport {
   private readonly maxQueuedWrites: number;
   private readonly maxQueuedBytes: number;
   private readonly onBackpressureChange?: (paused: boolean) => void;
-  private readonly pendingWriteQueue: Array<{ payload: string; bytes: number }> = [];
+  private readonly pendingWriteQueue: Array<{
+    payload: string;
+    bytes: number;
+    isNotification: boolean;
+  }> = [];
   private queuedBytes = 0;
   private droppedWrites = 0;
   private readonly inFlight = new Set<Promise<void>>();
@@ -351,15 +395,55 @@ export class JsonRpcTransport {
     }
     const payload = `${JSON.stringify(msg)}\n`;
     const bytes = Buffer.byteLength(payload, 'utf8');
+    const isNotification = msg.id === undefined;
     if (this.waitingForDrain || this.pendingWriteQueue.length > 0) {
+      if (
+        !isNotification &&
+        (this.pendingWriteQueue.length >= this.maxQueuedWrites ||
+          this.queuedBytes + bytes > this.maxQueuedBytes)
+      ) {
+        // Evict oldest queued notifications first to preserve RPC responses/errors
+        for (let i = 0; i < this.pendingWriteQueue.length; ) {
+          if (
+            this.pendingWriteQueue.length < this.maxQueuedWrites &&
+            this.queuedBytes + bytes <= this.maxQueuedBytes
+          ) {
+            break;
+          }
+          if (this.pendingWriteQueue[i].isNotification) {
+            const [evicted] = this.pendingWriteQueue.splice(i, 1);
+            this.queuedBytes = Math.max(0, this.queuedBytes - evicted.bytes);
+            this.droppedWrites++;
+            continue;
+          }
+          i++;
+        }
+      }
       if (
         this.pendingWriteQueue.length >= this.maxQueuedWrites ||
         this.queuedBytes + bytes > this.maxQueuedBytes
       ) {
         this.droppedWrites++;
+        if (!isNotification) {
+          try {
+            process.stderr.write(
+              JSON.stringify({
+                ts: new Date().toISOString(),
+                level: 'warning',
+                logger: 'openscad-preview',
+                component: 'transport',
+                message: 'Dropped outbound JSON-RPC response due to saturated write queue',
+                queuedWrites: this.pendingWriteQueue.length,
+                queuedBytes: this.queuedBytes,
+              }) + '\n'
+            );
+          } catch {
+            // Ignore stderr write errors during saturated transport
+          }
+        }
         return false;
       }
-      this.pendingWriteQueue.push({ payload, bytes });
+      this.pendingWriteQueue.push({ payload, bytes, isNotification });
       this.queuedBytes += bytes;
       this.syncBackpressureState();
       return false;
@@ -472,11 +556,10 @@ export class JsonRpcTransport {
   }
 
   private syncBackpressureState(): void {
+    // Pause stdin only on stdout drain/queue backpressure so notifications/cancelled and ping
+    // remain readable even when maxConcurrent in-flight slots are saturated.
     const shouldPause =
-      !this.closed &&
-      (this.waitingForDrain ||
-        this.pendingWriteQueue.length > 0 ||
-        this.inFlight.size >= this.maxConcurrent);
+      !this.closed && (this.waitingForDrain || this.pendingWriteQueue.length > 0);
     if (shouldPause !== this.backpressureActive) {
       this.backpressureActive = shouldPause;
       this.onBackpressureChange?.(shouldPause);

@@ -838,6 +838,7 @@ function schedulePersistPins(): void {
     clearTimeout(pinsSaveTimer);
   }
   const modelKeyToSave = currentModelKey;
+  const projectIdToSave = currentProjectId;
   const snapshot = spatialPins.map((p) => ({ ...p }));
   pinsSaveTimer = setTimeout(() => {
     pinsSaveTimer = undefined;
@@ -846,12 +847,24 @@ function schedulePersistPins(): void {
       arguments: {
         action: 'save_pins',
         modelKey: modelKeyToSave,
+        projectId: projectIdToSave ?? undefined,
         pins: snapshot,
       },
     }).catch(() => {
       // Non-fatal if host/server cannot persist pins right now
     });
   }, 220);
+}
+
+function findPinOverlayElement(
+  cls: 'pin-target' | 'pin-tag',
+  uid: string
+): HTMLButtonElement | null {
+  const candidates = pinOverlay.querySelectorAll<HTMLButtonElement>(`.${cls}`);
+  for (const el of candidates) {
+    if (el.dataset.pinUid === uid) return el;
+  }
+  return null;
 }
 
 function openPinPopover(uid: string): void {
@@ -943,12 +956,8 @@ function updatePinOverlayPositions(runImmediateRaycast = false): void {
   const xrayOn = renderer3d.isXRayActive();
 
   for (const pin of visiblePins) {
-    const targetEl = pinOverlay.querySelector<HTMLButtonElement>(
-      `.pin-target[data-pin-uid="${pin.uid}"]`
-    );
-    const tagEl = pinOverlay.querySelector<HTMLButtonElement>(
-      `.pin-tag[data-pin-uid="${pin.uid}"]`
-    );
+    const targetEl = findPinOverlayElement('pin-target', pin.uid);
+    const tagEl = findPinOverlayElement('pin-tag', pin.uid);
     if (!targetEl || !tagEl) continue;
 
     const proj = projectWorldToScreen(pin.point, viewProj, width, height);
@@ -1024,6 +1033,7 @@ function updatePinOverlayPositions(runImmediateRaycast = false): void {
 function handleCameraChanged(): void {
   if (currentMode !== '3d') return;
   syncViewCubeTransform();
+  renderKeptMeasurementPills();
   if (spatialPins.length === 0) return;
   updatePinOverlayPositions(false);
   schedulePinOcclusionRaycast();
@@ -2471,8 +2481,17 @@ function getSupersedeKey(prefix = 'render'): string {
 
 let isExportingStl = false;
 
+function getActiveExportTargetId(): string | null {
+  const isViewingHeadInDiff =
+    (renderer3d.isDiffMode() || viewer2d.isDiffMode()) && activeDiffMode === 'head';
+  if (isViewingHeadInDiff && timelineSelection?.fromId) {
+    return timelineSelection.fromId;
+  }
+  return timelineSelection?.toId || activeIterationId;
+}
+
 function getActiveExportIterationId(): string | null {
-  const targetId = timelineSelection?.toId || activeIterationId;
+  const targetId = getActiveExportTargetId();
   if (!targetId) return null;
   if (targetId === 'git_head') return 'git_head';
   const latest = getLatestTimelineIteration();
@@ -2481,7 +2500,7 @@ function getActiveExportIterationId(): string | null {
 }
 
 function getActiveExportVersionLabel(): string {
-  const targetId = timelineSelection?.toId || activeIterationId;
+  const targetId = getActiveExportTargetId();
   if (targetId === 'git_head') return 'HEAD';
   if (targetId) {
     const matched = timelineIterations.find((it) => it.id === targetId);
@@ -2858,6 +2877,7 @@ function renderCustomizerUI(
     if (isViewingHistoricalIteration()) {
       return;
     }
+    renderGeneration++;
     liveCustomizerOverrides = { ...customizerOverrides };
     if (customizerDebounce) clearTimeout(customizerDebounce);
     customizerDebounce = setTimeout(() => {
@@ -4130,6 +4150,9 @@ async function loadIterationById(iterId: string, preserveCamera: boolean): Promi
   if (!currentModelKey) return;
   const cachedPayload = getCachedViewerIterationPayload(currentModelKey, iterId, iter.depsSha256);
   if (cachedPayload) {
+    renderGeneration++;
+    setSpinner(false);
+    setCheckoutProgressBanner(false, undefined, undefined, false);
     activeIterationId = iterId;
     activeDiffRangeLabel = null;
     applyRenderResult(cachedPayload, preserveCamera, false);
@@ -4226,6 +4249,9 @@ async function loadIterationDiff(
     requestedMode
   );
   if (cachedDiff) {
+    renderGeneration++;
+    setSpinner(false);
+    setCheckoutProgressBanner(false, undefined, undefined, false);
     applyRenderResult(cachedDiff, preserveCamera, false);
     return;
   }
@@ -4495,6 +4521,7 @@ async function handleClearInlineTimeline(): Promise<void> {
       arguments: {
         action: 'clear_iterations',
         modelKey: currentModelKey,
+        projectId: currentProjectId ?? undefined,
       },
     });
     timelineIterations = [];
@@ -4770,6 +4797,7 @@ function syncTimelineFromPayload(
     historyLoadedViaFileOpen = false;
     customizerUserDismissedWhileHistorical = false;
     clearAllPins(false);
+    clearAllKeptMeasurements();
   }
   if (nextModelKey) {
     currentModelKey = nextModelKey;
@@ -4994,7 +5022,7 @@ function applyRenderResult(
     if (payload.projectId !== undefined) {
       currentProjectId = payload.projectId;
     }
-    if (!payload.isDiff && !viewingHistorical) {
+    if (!payload.isDiff && !viewingHistorical && customizerDebounce === undefined) {
       const nextLive =
         payload.overrides !== undefined ? { ...payload.overrides } : { ...liveCustomizerOverrides };
       customizerOverrides = nextLive;
@@ -5231,6 +5259,7 @@ function applyRenderResult(
         hudStats.textContent = `2D Diff ${rangeLabel}${fallbackNote} · ${Math.round(payload.durationMs ?? 0)} ms`;
         syncSplitWipeUi();
         syncPinsAfterRender(wasExternal, '2d', timelineSync.switchedModel);
+        syncMeasureModeForActiveViewport('2d');
         updateHistoricalCustomizerGuard();
       } catch (err) {
         showEmptyState('SVG Diff Error', err instanceof Error ? err.message : String(err));
@@ -5318,6 +5347,7 @@ function applyRenderResult(
       btnDiff.classList.add('active');
       setDiffUiMode('overlay');
       syncPinsAfterRender(wasExternal, '3d', timelineSync.switchedModel);
+      syncMeasureModeForActiveViewport('3d');
       updateHistoricalCustomizerGuard();
       if (!isStandaloneMode) {
         rpcNotify('ui/notifications/size-changed', { height: 560 });
@@ -5354,6 +5384,7 @@ function applyRenderResult(
       viewer2d.setSvg(payload.dataText, sameModelPreserveCamera);
       hudStats.textContent = `2D SVG · ${Math.round(payload.durationMs ?? 0)} ms${cachedSuffix}`;
       syncPinsAfterRender(wasExternal, '2d', timelineSync.switchedModel);
+      syncMeasureModeForActiveViewport('2d');
       updateHistoricalCustomizerGuard();
     } catch (err) {
       showEmptyState('SVG Parse Error', err instanceof Error ? err.message : String(err));
@@ -5373,6 +5404,7 @@ function applyRenderResult(
         `${sx.toFixed(1)} × ${sy.toFixed(1)} × ${sz.toFixed(1)} mm · ` +
         `${mesh.triangleCount.toLocaleString()} tris · ${Math.round(payload.durationMs ?? 0)} ms${cachedSuffix}`;
       syncPinsAfterRender(wasExternal, '3d', timelineSync.switchedModel);
+      syncMeasureModeForActiveViewport('3d');
       updateHistoricalCustomizerGuard();
       if (!isStandaloneMode) {
         rpcNotify('ui/notifications/size-changed', { height: 560 });
@@ -5380,6 +5412,22 @@ function applyRenderResult(
     } catch (err) {
       showEmptyState('Mesh Parse Error', err instanceof Error ? err.message : String(err));
     }
+  }
+}
+
+function syncMeasureModeForActiveViewport(mode: '2d' | '3d'): void {
+  if (mode === '2d') {
+    renderer3d.setMeasureMode(false, false);
+    viewer2d.setMeasureMode(measureMode, false);
+    renderMeasureOverlayFrame(null);
+    renderMeasureReticleSvg(null);
+    renderKeptMeasurementPills();
+    handleMeasurementUpdate(viewer2d.getMeasurementState());
+  } else {
+    viewer2d.setMeasureMode(false, false);
+    renderer3d.setMeasureMode(measureMode, false);
+    renderKeptMeasurementPills();
+    handleMeasurementUpdate(renderer3d.getMeasurementState());
   }
 }
 
@@ -5410,6 +5458,7 @@ function setDiffUiMode(mode: DiffDisplayMode): void {
     }
   }
   syncSplitWipeUi();
+  updateExportStlButtonState();
 }
 
 function exitDiffMode(restoreNormal = true): void {
@@ -5445,6 +5494,7 @@ function exitDiffMode(restoreNormal = true): void {
     updateHistoricalCustomizerGuard();
   }
   syncSplitWipeUi();
+  updateExportStlButtonState();
 }
 
 async function requestServerDiff(): Promise<void> {
@@ -5511,21 +5561,41 @@ async function fetchDeferredMesh(
       ]);
       if (gen !== renderGeneration) return;
 
-      const dataText = originPayload.meshDeferred ? curSc?.dataText : originPayload.dataText;
-      const headDataText = originPayload.headMeshDeferred
-        ? headSc?.dataText
-        : originPayload.headDataText;
-      const unchangedDataText = originPayload.unchangedMeshDeferred
-        ? unchangedSc?.dataText
-        : originPayload.unchangedDataText;
-      const addedDataText = originPayload.addedMeshDeferred
-        ? addedSc?.dataText
-        : originPayload.addedDataText;
-      const removedDataText = originPayload.removedMeshDeferred
-        ? removedSc?.dataText
-        : originPayload.removedDataText;
+      const resolveChannel = (
+        deferred: boolean | undefined,
+        fetched: RenderPayload | undefined,
+        inline: string | undefined
+      ): string | undefined =>
+        deferred ? (fetched?.ok && typeof fetched.dataText === 'string' ? fetched.dataText : undefined) : inline;
 
-      if (dataText !== undefined && headDataText !== undefined) {
+      const dataText = resolveChannel(originPayload.meshDeferred, curSc, originPayload.dataText);
+      const headDataText = resolveChannel(
+        originPayload.headMeshDeferred,
+        headSc,
+        originPayload.headDataText
+      );
+      const unchangedDataText = resolveChannel(
+        originPayload.unchangedMeshDeferred,
+        unchangedSc,
+        originPayload.unchangedDataText
+      );
+      const addedDataText = resolveChannel(
+        originPayload.addedMeshDeferred,
+        addedSc,
+        originPayload.addedDataText
+      );
+      const removedDataText = resolveChannel(
+        originPayload.removedMeshDeferred,
+        removedSc,
+        originPayload.removedDataText
+      );
+
+      if (typeof dataText === 'string' && typeof headDataText === 'string') {
+        const missingCsg3Channel =
+          (Boolean(originPayload.unchangedMeshDeferred) && typeof unchangedDataText !== 'string') ||
+          (Boolean(originPayload.addedMeshDeferred) && typeof addedDataText !== 'string') ||
+          (Boolean(originPayload.removedMeshDeferred) && typeof removedDataText !== 'string');
+        const downgradeToOverlay = missingCsg3Channel && originPayload.computationMode === 'csg3';
         applyRenderResult(
           {
             ...originPayload,
@@ -5534,11 +5604,16 @@ async function fetchDeferredMesh(
             unchangedMeshDeferred: false,
             addedMeshDeferred: false,
             removedMeshDeferred: false,
+            computationMode: downgradeToOverlay ? 'overlay' : originPayload.computationMode,
+            fallbackReason: downgradeToOverlay
+              ? (originPayload.fallbackReason ?? 'deferred_channel_expired')
+              : originPayload.fallbackReason,
+            diffStats: downgradeToOverlay ? undefined : originPayload.diffStats,
             dataText,
             headDataText,
-            unchangedDataText,
-            addedDataText,
-            removedDataText,
+            unchangedDataText: downgradeToOverlay ? undefined : unchangedDataText,
+            addedDataText: downgradeToOverlay ? undefined : addedDataText,
+            removedDataText: downgradeToOverlay ? undefined : removedDataText,
           },
           preserveCamera
         );
@@ -5547,7 +5622,38 @@ async function fetchDeferredMesh(
     } catch {
       if (gen !== renderGeneration) return;
     }
-    await requestServerDiff();
+    const fallbackFromIter = originPayload.fromIterationId
+      ? timelineIterations.find((it) => it.id === originPayload.fromIterationId)
+      : undefined;
+    const fallbackToIter = originPayload.toIterationId
+      ? timelineIterations.find((it) => it.id === originPayload.toIterationId)
+      : undefined;
+    if (
+      fallbackFromIter &&
+      fallbackToIter &&
+      fallbackFromIter.id !== fallbackToIter.id &&
+      canDiffIterationPair(fallbackFromIter, fallbackToIter) &&
+      currentModelKey
+    ) {
+      setSpinner(false);
+      await loadIterationDiff(
+        fallbackFromIter.id,
+        fallbackToIter.id,
+        originPayload.computationMode ?? 'csg3',
+        preserveCamera
+      );
+      return;
+    }
+    if (currentProjectId) {
+      setSpinner(false);
+      await requestServerDiff();
+      return;
+    }
+    setSpinner(false);
+    showEmptyState(
+      'Diff Geometry Expired',
+      'Deferred diff geometry is no longer cached. Re-run the diff to regenerate.'
+    );
     return;
   }
 
@@ -5556,7 +5662,7 @@ async function fetchDeferredMesh(
     try {
       const sc = await fetchDeferredSingleAsset(originPayload.deferredMeshId);
       if (gen !== renderGeneration) return;
-      if (sc?.ok && sc.dataText) {
+      if (sc?.ok && typeof sc.dataText === 'string') {
         applyRenderResult(
           {
             ...originPayload,
@@ -5573,7 +5679,15 @@ async function fetchDeferredMesh(
       if (gen !== renderGeneration) return;
     }
   }
-  await requestServerRender(preserveCamera);
+  if (currentProjectId || currentSourceCode) {
+    await requestServerRender(preserveCamera);
+    return;
+  }
+  setSpinner(false);
+  showEmptyState(
+    'Geometry Expired',
+    'Deferred geometry is no longer cached. Re-run preview to regenerate.'
+  );
 }
 
 function buildRenderArgs(
@@ -5993,6 +6107,9 @@ async function dispatchToAgent(
     ]);
     const activeIter = getActiveIterationSummary();
     const spatialMeasurement = buildSpatialMeasurementVector(currentMeasurement);
+    const modeKeptMeasurements = keptMeasurements.filter(
+      (km) => Boolean(km.is2d) === (currentMode === '2d')
+    );
     const fullTelemetryText = formatSpatialPromptPayload({
       displayName: currentDisplayName,
       mode: currentMode,
@@ -6002,7 +6119,7 @@ async function dispatchToAgent(
       pins: spatialPins,
       overrides: customizerOverrides,
       measurement: spatialMeasurement,
-      keptMeasurements: keptMeasurements.length > 0 ? keptMeasurements : undefined,
+      keptMeasurements: modeKeptMeasurements.length > 0 ? modeKeptMeasurements : undefined,
       xrayMode: currentMode === '3d' && renderer3d.isXRayActive(),
       snapshotPath,
       activeIterationLabel: activeIter?.label,
@@ -6116,6 +6233,7 @@ async function loadAntigravityFile(name: string, resourceUri: string): Promise<v
   historyDrawerUserToggled = false;
   clearViewerRevisionCaches();
   clearAllPins(false);
+  clearAllKeptMeasurements();
   renderTimelineBar(false);
   lastModelIdentity = resourceUri;
   hudFile.textContent = name;
@@ -6162,6 +6280,7 @@ btnCancelRender?.addEventListener('click', () => {
   const keyToCancel = activeRequestKey;
   renderGeneration++;
   setSpinner(false);
+  setCheckoutProgressBanner(false, undefined, undefined, false);
   hudStats.textContent = 'Render cancelled';
   void rpcRequest('tools/call', {
     name: 'render_scad',
@@ -7030,6 +7149,7 @@ btnMeasSnap?.addEventListener('click', () => {
 });
 btnMeasUnit?.addEventListener('click', () => {
   measureUnit = measureUnit === 'mm' ? 'in' : 'mm';
+  renderer3d.setMeasureUnit(measureUnit);
   try {
     window.localStorage?.setItem('openscad.measureUnit', measureUnit);
   } catch {
@@ -7144,12 +7264,8 @@ function syncActivePinNote(noteText: string): void {
   if (!pin) return;
   pin.note = noteText;
   const tooltip = formatPinTooltip(pin);
-  const targetEl = pinOverlay.querySelector<HTMLButtonElement>(
-    `.pin-target[data-pin-uid="${pin.uid}"]`
-  );
-  const tagEl = pinOverlay.querySelector<HTMLButtonElement>(
-    `.pin-tag[data-pin-uid="${pin.uid}"]`
-  );
+  const targetEl = findPinOverlayElement('pin-target', pin.uid);
+  const tagEl = findPinOverlayElement('pin-tag', pin.uid);
   if (targetEl) {
     targetEl.title = tooltip;
   }
@@ -7584,6 +7700,7 @@ btnConsoleClose.addEventListener('click', () => {
 
 const resizeObserver = new ResizeObserver(() => {
   renderer3d.resize();
+  renderKeptMeasurementPills();
   syncResponsiveViewportLayout();
   positionTimelineThumbsAndRange();
 });
@@ -7595,6 +7712,7 @@ if (timelineTicksEl) {
   resizeObserver.observe(timelineTicksEl);
 }
 
+renderer3d.setMeasureUnit(measureUnit);
 syncViewCubeModeUi();
 syncResponsiveViewportLayout();
 syncViewCubeTransform();
@@ -7608,6 +7726,7 @@ window.addEventListener('unload', () => {
   viewerRpc.dispose();
   resizeObserver.disconnect();
   renderer3d.dispose();
+  viewer2d.dispose();
 });
 
 // Support standalone HTML preview mode (generated for non-UI / CLI clients)

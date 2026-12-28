@@ -116,6 +116,7 @@ async function handleRenderExportAction(
     const rawVersionLabel =
       typeof args.versionLabel === 'string' ? args.versionLabel.trim() : '';
 
+    const overwrite = args.overwrite === true;
     let absEntry: string | undefined;
     let resolvedModelKey = rawModelKey && isValidModelKey(rawModelKey) ? rawModelKey : '';
     let matchedWorkspaceRoot: string | undefined;
@@ -124,8 +125,10 @@ async function handleRenderExportAction(
       if (!resolvedModelKey && absEntry) {
         resolvedModelKey = computeModelKey({ filePath: absEntry }).modelKey;
       }
-    } else if (rawDisplayName) {
-      const matched = sctx.findModelAcrossStores(rawDisplayName, rawCode);
+    } else if (rawDisplayName && !overwrite) {
+      const matched = sctx.findModelAcrossStores(rawDisplayName, rawCode, {
+        requireSourceMatch: true,
+      });
       if (matched) {
         resolvedModelKey = matched.model.modelKey;
         matchedWorkspaceRoot = matched.workspaceRoot;
@@ -147,7 +150,6 @@ async function handleRenderExportAction(
     const requestedFormat = args.exportFormat ?? args.format ?? 'stl';
     const backend: RenderBackend = args.backend === 'cgal' ? 'cgal' : 'manifold';
     let effectiveOverrides = sanitizeOverrides(args.overrides);
-    const overwrite = args.overwrite === true;
     const timeoutMs = typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined;
 
     if (absEntry && overwrite && !sctx.authorizedProjects.hasPath(absEntry)) {
@@ -214,6 +216,7 @@ async function handleRenderExportAction(
         rpcRequestId: ctx.id,
         serverContext: sctx,
         onProgress: ctx.onProgress,
+        registerAuthorizedProject: false,
       });
       ctx.transport.send({
         jsonrpc: '2.0',
@@ -390,7 +393,8 @@ async function handleRenderListIterationsAction(
       const matched = rawDisplayName
         ? sctx.findModelAcrossStores(
             rawDisplayName,
-            typeof args.code === 'string' ? args.code : undefined
+            typeof args.code === 'string' ? args.code : undefined,
+            { requireSourceMatch: true }
           )
         : null;
       if (matched) {
@@ -832,6 +836,7 @@ async function handleRenderDiffIterationsAction(
               files: fromOp.files,
               entryFile: fromOp.entryFile,
               overrides: fromOp.overrides,
+              ...(fromOp.absEntry ? { absEntry: fromOp.absEntry } : {}),
               ...(fromOp.libraryFiles ? { libraryFiles: fromOp.libraryFiles } : {}),
               ...(fromOp.projectFonts ? { projectFonts: fromOp.projectFonts } : {}),
             },
@@ -843,6 +848,7 @@ async function handleRenderDiffIterationsAction(
               files: toOp.files,
               entryFile: toOp.entryFile,
               overrides: toOp.overrides,
+              ...(toOp.absEntry ? { absEntry: toOp.absEntry } : {}),
               ...(toOp.libraryFiles ? { libraryFiles: toOp.libraryFiles } : {}),
               ...(toOp.projectFonts ? { projectFonts: toOp.projectFonts } : {}),
             },

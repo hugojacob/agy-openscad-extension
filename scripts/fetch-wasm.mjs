@@ -4,35 +4,62 @@
 // Licensed under the MIT License. See LICENSE for details.
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
-const DEFAULT_WASM_URL =
-  process.env.OPENSCAD_WASM_URL ||
+const OFFICIAL_WASM_URL =
   'https://files.openscad.org/rc/OpenSCAD-2026.11-RC1-WebAssembly-web.zip';
+const DEFAULT_WASM_URL = process.env.OPENSCAD_WASM_URL || OFFICIAL_WASM_URL;
+const EXPECTED_SHA256 = {
+  'openscad.js': '30908fca827b8673b368344a0bdab20eefc7468032df33741afbb3937822db34',
+  'openscad.wasm': 'aad48e8f8c7b7cd89d2f865e4a7691f38eb7f9c40fbbc2289d4f11c771467151',
+};
 
 const ROOT = resolve(import.meta.dirname, '..');
 const OUT_DIR = join(ROOT, 'dist', 'wasm');
 const FORCE = process.argv.includes('--force');
 
+function sha256File(filePath) {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+}
+
+function verifyExtractedSha256(filePath, filename) {
+  if (DEFAULT_WASM_URL !== OFFICIAL_WASM_URL) {
+    return;
+  }
+  const expected = EXPECTED_SHA256[filename];
+  if (!expected) return;
+  const actual = sha256File(filePath);
+  if (actual !== expected) {
+    throw new Error(
+      `SHA-256 mismatch for ${filename}: expected ${expected}, got ${actual}.`
+    );
+  }
+}
+
 function findFileRecursive(dir, filename) {
   for (const entry of readdirSync(dir)) {
     const full = join(dir, entry);
-    const st = statSync(full);
+    const st = lstatSync(full);
+    if (st.isSymbolicLink()) {
+      continue;
+    }
     if (st.isDirectory()) {
       const found = findFileRecursive(full, filename);
       if (found) return found;
-    } else if (entry === filename) {
+    } else if (st.isFile() && entry === filename) {
       return full;
     }
   }
@@ -44,6 +71,8 @@ async function main() {
   const targetWasm = join(OUT_DIR, 'openscad.wasm');
 
   if (!FORCE && existsSync(targetJs) && existsSync(targetWasm)) {
+    verifyExtractedSha256(targetJs, 'openscad.js');
+    verifyExtractedSha256(targetWasm, 'openscad.wasm');
     console.log('[fetch-wasm] dist/wasm/openscad.js and openscad.wasm already present. Skipping.');
     return;
   }
@@ -74,9 +103,11 @@ async function main() {
       );
     }
 
+    verifyExtractedSha256(jsSrc, 'openscad.js');
+    verifyExtractedSha256(wasmSrc, 'openscad.wasm');
     copyFileSync(jsSrc, targetJs);
     copyFileSync(wasmSrc, targetWasm);
-    console.log('[fetch-wasm] Extracted openscad.js and openscad.wasm into dist/wasm/.');
+    console.log('[fetch-wasm] Verified SHA-256 and extracted openscad.js and openscad.wasm into dist/wasm/.');
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

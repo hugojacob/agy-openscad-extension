@@ -478,6 +478,7 @@ export async function evaluateScadExport(params: {
   rpcRequestId?: string | number;
   serverContext?: ServerContext;
   onProgress?: ProgressReporter;
+  registerAuthorizedProject?: boolean;
 }) {
   const startTime = performance.now();
   const ctx = params.serverContext ?? getDefaultServerContext();
@@ -519,7 +520,9 @@ export async function evaluateScadExport(params: {
       projectFonts = bundle.projectFonts;
       displayName = params.displayName?.trim() || basename(bundle.absEntry);
       realEntryFile = bundle.absEntry;
-      ctx.authorizedProjects.register(bundle.absEntry);
+      if (params.registerAuthorizedProject !== false) {
+        ctx.authorizedProjects.register(bundle.absEntry);
+      }
     } else if (params.overrideFiles) {
       files = params.overrideFiles.files;
       entryFile = params.overrideFiles.entryFile;

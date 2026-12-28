@@ -201,8 +201,42 @@ async function ensureHistoryReadmeAsync(
   const readmePath = join(historyDir, WORKSPACE_HISTORY_README_NAME);
 
   try {
-    await mkdir(historyDir, { recursive: true });
+    try {
+      const existingHistSt = await lstat(historyDir);
+      if (existingHistSt.isSymbolicLink() || !existingHistSt.isDirectory()) {
+        logger.warn('Refusing to use symlinked or non-directory .openscad_history root', {
+          component: 'workspaceHistoryGit',
+          historyDir,
+        });
+        return null;
+      }
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      if (code === 'ENOENT') {
+        await mkdir(historyDir, { recursive: true });
+        const createdHistSt = await lstat(historyDir);
+        if (createdHistSt.isSymbolicLink() || !createdHistSt.isDirectory()) {
+          logger.warn('Refusing to use symlinked or non-directory .openscad_history root', {
+            component: 'workspaceHistoryGit',
+            historyDir,
+          });
+          return null;
+        }
+      } else {
+        throw err;
+      }
+    }
+
     const realHistoryDir = await realpath(historyDir);
+    if (realHistoryDir !== join(realWorkspaceRoot, WORKSPACE_HISTORY_DIR_NAME)) {
+      logger.warn('Refusing .openscad_history path resolving outside workspace root', {
+        component: 'workspaceHistoryGit',
+        historyDir,
+        realHistoryDir,
+      });
+      return null;
+    }
+
     let alreadyExists = false;
     try {
       const st = await lstat(readmePath);
@@ -223,7 +257,7 @@ async function ensureHistoryReadmeAsync(
 
     if (!alreadyExists) {
       await writeFileAtomicSafeAsync(readmePath, WORKSPACE_HISTORY_README_CONTENT, {
-        matchedRealRoot: realHistoryDir,
+        matchedRealRoot: realWorkspaceRoot,
         label: '.openscad_history/README.md',
         tempPrefix: 'openscad-readme',
       });
@@ -288,7 +322,17 @@ export async function ensureWorkspaceGitRepoAsync(
     await ensureGitInfoExcludeAsync(gitCommonDir, logger);
   }
 
-  const historyDir = (await ensureHistoryReadmeAsync(realWs, logger)) ?? join(realWs, WORKSPACE_HISTORY_DIR_NAME);
+  const historyDir = await ensureHistoryReadmeAsync(realWs, logger);
+  if (!historyDir) {
+    return {
+      ok: false,
+      repoRoot,
+      workspaceRoot: realWs,
+      gitCommonDir: gitCommonDir ?? undefined,
+      reason: 'Refusing to use unsafe or unreadable .openscad_history directory',
+      createdRepo,
+    };
+  }
   return {
     ok: true,
     repoRoot,

@@ -96,7 +96,7 @@ export function createViewerRpcClient(options: ViewerRpcClientOptions = {}): Vie
       return;
     }
     if (event.source !== hostWin.parent) return;
-    if (pinnedOrigin && event.origin && event.origin !== 'null' && event.origin !== pinnedOrigin) {
+    if (pinnedOrigin && event.origin !== pinnedOrigin) {
       return;
     }
     const msg = event.data;
