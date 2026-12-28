@@ -512,6 +512,8 @@ export class Viewer2D {
     circles: [],
     unitToMm: 1,
   };
+  private beforeMeasureFeatures: SvgMeasureFeatures | null = null;
+  private afterMeasureFeatures: SvgMeasureFeatures | null = null;
   private measureP1Svg: Vec2 | null = null;
   private measureP2SvgRaw: Vec2 | null = null;
   private measureP2SvgEff: Vec2 | null = null;
@@ -595,6 +597,7 @@ export class Viewer2D {
       this.splitWipeRightMode = rightMode;
     }
     this.applySplitWipeLayout();
+    this.renderMeasureSvgOverlay();
   }
 
   public setSplitWipeRatio(ratio: number): void {
@@ -608,6 +611,7 @@ export class Viewer2D {
   public setSplitWipeRightMode(rightMode: SplitWipeRightMode): void {
     this.splitWipeRightMode = rightMode === 'after' ? 'after' : 'csg';
     this.applySplitWipeLayout();
+    this.renderMeasureSvgOverlay();
   }
 
   public getSplitWipeState(): {
@@ -703,6 +707,8 @@ export class Viewer2D {
     this.isDiffModeActive = false;
     this.hasSplitBeforeSvg = false;
     this.hasSplitAfterSvg = false;
+    this.beforeMeasureFeatures = null;
+    this.afterMeasureFeatures = null;
     this.diffLayerVisibility = { ...DEFAULT_DIFF_LAYER_VISIBILITY };
     this.svgHost.replaceChildren(imported);
     this.splitBeforeHost.replaceChildren();
@@ -838,13 +844,20 @@ export class Viewer2D {
     this.svgHost.replaceChildren(compositeSvg);
     this.splitBeforeHost.replaceChildren(splitBeforeSvg);
     this.splitAfterHost.replaceChildren(splitAfterSvg);
-    const measureSourceSvg =
+    const beforeMeasureSourceSvg =
+      trimmedBefore || (removedSvg ?? '').trim() || (unchangedSvg ?? '').trim();
+    const afterMeasureSourceSvg =
       trimmedAfter ||
       (addedSvg ?? '').trim() ||
       (unchangedSvg ?? '').trim() ||
-      trimmedBefore ||
-      (removedSvg ?? '').trim();
-    this.updateMeasureFeaturesFromSvg(measureSourceSvg);
+      beforeMeasureSourceSvg;
+    this.beforeMeasureFeatures = beforeMeasureSourceSvg
+      ? svgMeasExtractFeatures(beforeMeasureSourceSvg)
+      : null;
+    this.afterMeasureFeatures = afterMeasureSourceSvg
+      ? svgMeasExtractFeatures(afterMeasureSourceSvg)
+      : null;
+    this.updateMeasureFeaturesFromSvg(afterMeasureSourceSvg);
     this.applyDiffLayerVisibility();
     this.applySplitWipeLayout();
     this.renderMeasureSvgOverlay();
@@ -1112,6 +1125,20 @@ export class Viewer2D {
     return { svgX, svgY, unitsPerPx };
   }
 
+  private getMeasureFeaturesAtClientX(clientX: number): SvgMeasureFeatures {
+    if (this.splitWipeEnabled && this.isDiffModeActive && this.hasSplitBeforeSvg) {
+      const rect = this.container.getBoundingClientRect();
+      if (rect.width > 0) {
+        const normX = (clientX - rect.left) / rect.width;
+        if (normX < this.splitWipeRatio) {
+          return this.beforeMeasureFeatures ?? this.measureFeatures;
+        }
+        return this.afterMeasureFeatures ?? this.measureFeatures;
+      }
+    }
+    return this.measureFeatures;
+  }
+
   private renderMeasureSvgOverlay(): void {
     for (const host of [this.svgHost, this.splitBeforeHost, this.splitAfterHost]) {
       const hostSvg = host.querySelector('svg');
@@ -1179,15 +1206,25 @@ export class Viewer2D {
     }
 
     svg.appendChild(g);
+
+    // Dual-pane mirror: while Split Wipe is active, mirror the overlay group into splitBeforeHost
+    // so measurements remain continuous across the vertical wipe divider.
+    if (this.splitWipeEnabled && this.isDiffModeActive && this.hasSplitBeforeSvg) {
+      const splitBeforeSvg = this.splitBeforeHost.querySelector('svg') as SVGSVGElement | null;
+      if (splitBeforeSvg && splitBeforeSvg !== svg && typeof g.cloneNode === 'function') {
+        splitBeforeSvg.appendChild(g.cloneNode(true));
+      }
+    }
   }
 
   private handleMeasureClick(clientX: number, clientY: number): void {
     const mapped = this.clientToSvgCoords(clientX, clientY);
     if (!mapped) return;
+    const activeFeatures = this.getMeasureFeaturesAtClientX(clientX);
     const snapped = svgMeasSnapPoint(
       mapped.svgX,
       mapped.svgY,
-      this.measureFeatures,
+      activeFeatures,
       mapped.unitsPerPx,
       this.measureSnapEnabled
     );
@@ -1213,7 +1250,7 @@ export class Viewer2D {
         this.measureP1Svg,
         snapped.svgPoint,
         this.measureAxisLock,
-        this.measureFeatures.unitToMm
+        activeFeatures.unitToMm
       );
       this.measureP2SvgRaw = snapped.svgPoint;
       this.measureP2SvgEff = locked.p2SvgEffective;
@@ -1243,10 +1280,11 @@ export class Viewer2D {
       this.onMeasureHover?.(null);
       return;
     }
+    const activeFeatures = this.getMeasureFeaturesAtClientX(clientX);
     const snapped = svgMeasSnapPoint(
       mapped.svgX,
       mapped.svgY,
-      this.measureFeatures,
+      activeFeatures,
       mapped.unitsPerPx,
       this.measureSnapEnabled
     );
@@ -1257,7 +1295,7 @@ export class Viewer2D {
         this.measureP1Svg,
         snapped.svgPoint,
         this.measureAxisLock,
-        this.measureFeatures.unitToMm
+        activeFeatures.unitToMm
       ).distanceMm;
     }
     this.onMeasureHover?.({

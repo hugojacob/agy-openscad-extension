@@ -1793,3 +1793,32 @@ export function computeSnapMarkerVisibility(
   }
   return { opacity, scale };
 }
+
+/**
+ * Formats a kept M1–M5 measurement label in the requested display unit (`mm` or `in`),
+ * reusing `radiusMm`, `angleDeg`, `distance`, and `circleDiameter`.
+ */
+export function formatKeptMeasurementLabel(
+  km: Pick<
+    KeptMeasurement,
+    'mode' | 'p2' | 'distance' | 'angleDeg' | 'circleDiameter' | 'radiusMm' | 'label'
+  >,
+  unit: MeasureUnit
+): string {
+  if (km.mode === 'angle' && typeof km.angleDeg === 'number' && Number.isFinite(km.angleDeg)) {
+    return `∠${km.angleDeg.toFixed(1)}°`;
+  }
+  if (typeof km.radiusMm === 'number' && Number.isFinite(km.radiusMm)) {
+    return `R ${formatMeasureLength(km.radiusMm, unit)}`;
+  }
+  if (km.mode === 'wall' && typeof km.distance === 'number' && Number.isFinite(km.distance)) {
+    return `Wall ${formatMeasureLength(km.distance, unit)}`;
+  }
+  if (km.p2 === null && typeof km.circleDiameter === 'number' && Number.isFinite(km.circleDiameter)) {
+    return `Ø${formatMeasureLength(km.circleDiameter, unit)}`;
+  }
+  if (typeof km.distance === 'number' && Number.isFinite(km.distance)) {
+    return formatMeasureLength(km.distance, unit);
+  }
+  return km.label;
+}

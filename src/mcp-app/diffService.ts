@@ -36,7 +36,7 @@ import {
   type ServerContext,
 } from './serverContext.ts';
 import {
-  serverBuildStandaloneTimeline,
+  serverBuildStandaloneTimelineAsync,
   writeStandalonePreviewHtmlAsync,
 } from './standaloneHtml.ts';
 import {
@@ -733,10 +733,13 @@ export async function evaluateScadDiff(params: {
         ensureGit: false,
       });
       readOnlyStore = storeHandle.store;
-      const existingIters = storeHandle.store.listIterations(modelIdentity.modelKey);
+      const existingIters = await storeHandle.store.listIterationsAsync(modelIdentity.modelKey);
       if (existingIters.length > 0) {
         const latestRecorded = existingIters[existingIters.length - 1];
-        if (latestRecorded.depsSha256 === currentRender.depsSha256) {
+        if (
+          latestRecorded.status === 'ok' &&
+          latestRecorded.depsSha256 === currentRender.depsSha256
+        ) {
           matchingCurrentIterId = latestRecorded.id;
         }
         const built = await serverBuildTimelineMetadata({
@@ -874,7 +877,7 @@ export async function evaluateScadDiff(params: {
         let standaloneTimeline: StandaloneTimelineEntry[] | undefined;
         let htmlTimeline: TimelineMetadata | undefined = readOnlyTimeline;
         if (readOnlyTimeline) {
-          standaloneTimeline = serverBuildStandaloneTimeline({
+          standaloneTimeline = await serverBuildStandaloneTimelineAsync({
             modelKey: modelIdentity.modelKey,
             timeline: readOnlyTimeline,
             activeIds: readOnlyTimeline.activeIterationId

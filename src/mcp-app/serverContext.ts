@@ -12,6 +12,7 @@ import {
 import {
   IterationStore,
   computeModelKey,
+  isValidModelKey,
   type LoadedIterationRecord,
   type StoredModelInfo,
 } from './iterationStore.ts';
@@ -19,6 +20,7 @@ import { ServerLogger, defaultServerLogger } from './logger.ts';
 import {
   AuthorizedProjectRegistry,
   defaultAuthorizedProjects,
+  isWithinRealRoot,
 } from './pathSecurity.ts';
 import { getViewerHtml } from './standaloneHtml.ts';
 import type { WasmWorkerPool } from './wasmEngine.ts';
@@ -71,11 +73,17 @@ export interface ServerContext {
     ensureGit?: boolean;
   }): Promise<ResolvedIterationStoreHandle>;
   resolveAuthorizedEntryPath(modelKey?: string, projectId?: string): string | undefined;
+  resolveAuthorizedEntryPathAsync(modelKey?: string, projectId?: string): Promise<string | undefined>;
   findModelAcrossStores(
     displayName: string,
     sourceCode?: string,
     options?: { requireSourceMatch?: boolean }
   ): { model: StoredModelInfo; store: IterationStore; workspaceRoot?: string } | null;
+  findModelAcrossStoresAsync(
+    displayName: string,
+    sourceCode?: string,
+    options?: { requireSourceMatch?: boolean }
+  ): Promise<{ model: StoredModelInfo; store: IterationStore; workspaceRoot?: string } | null>;
   authorizedProjects: AuthorizedProjectRegistry;
   deferredAssets: DeferredAssetStore;
   logger: ServerLogger;
@@ -165,7 +173,8 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
 
   const validateStoredScadPathForModel = (
     candidatePath: string | undefined,
-    expectedModelKey: string
+    expectedModelKey: string,
+    expectedWorkspaceRoot?: string
   ): string | undefined => {
     if (!candidatePath || !existsSync(candidatePath)) {
       return undefined;
@@ -174,6 +183,12 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
       const canonical = realpathSync(candidatePath);
       if (!canonical.toLowerCase().endsWith('.scad')) {
         return undefined;
+      }
+      if (expectedWorkspaceRoot) {
+        const canonicalRoot = realpathSync(expectedWorkspaceRoot);
+        if (!isWithinRealRoot(canonicalRoot, canonical)) {
+          return undefined;
+        }
       }
       if (computeModelKey({ filePath: canonical }).modelKey !== expectedModelKey) {
         return undefined;
@@ -193,7 +208,11 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
     if (direct) return direct;
     if (modelKey) {
       const indexed = getWorkspaceIndex().lookup(modelKey);
-      const validIndexed = validateStoredScadPathForModel(indexed?.filePath, modelKey);
+      const validIndexed = validateStoredScadPathForModel(
+        indexed?.filePath,
+        modelKey,
+        indexed?.workspaceRoot
+      );
       if (validIndexed) {
         return validIndexed;
       }
@@ -203,7 +222,11 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
           try {
             const wsStore = getOrCreateWorkspaceStore(indexed.workspaceRoot);
             const info = wsStore.getModelInfo(modelKey);
-            const validInfo = validateStoredScadPathForModel(info?.filePath, modelKey);
+            const validInfo = validateStoredScadPathForModel(
+              info?.filePath,
+              modelKey,
+              indexed.workspaceRoot
+            );
             if (validInfo) {
               return validInfo;
             }
@@ -226,10 +249,20 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
     const defaultStore = resolveStore();
     const wsIndex = getWorkspaceIndex();
 
+    const indexedLookup = params.modelKey ? wsIndex.lookup(params.modelKey) : undefined;
+    const validatedIndexedEntry =
+      params.modelKey && indexedLookup
+        ? validateStoredScadPathForModel(
+            indexedLookup.filePath,
+            params.modelKey,
+            indexedLookup.workspaceRoot
+          )
+        : undefined;
+
     const effectiveEntry =
       params.absEntry ??
       (params.projectId ? authorizedProjects.get(params.projectId) : undefined) ??
-      (params.modelKey ? wsIndex.lookup(params.modelKey)?.filePath : undefined);
+      validatedIndexedEntry;
 
     let targetWsRoot = params.workspaceRoot;
     if (!targetWsRoot && effectiveEntry) {
@@ -243,17 +276,16 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
         });
       }
     }
-    if (!targetWsRoot && params.modelKey) {
-      const indexed = wsIndex.lookup(params.modelKey);
-      if (indexed?.workspaceRoot && existsSync(join(indexed.workspaceRoot, WORKSPACE_HISTORY_DIR_NAME))) {
-        targetWsRoot = indexed.workspaceRoot;
+    if (!targetWsRoot && indexedLookup?.workspaceRoot) {
+      if (existsSync(join(indexedLookup.workspaceRoot, WORKSPACE_HISTORY_DIR_NAME))) {
+        targetWsRoot = indexedLookup.workspaceRoot;
       }
     }
 
     const defaultLoadIterationAsync = async (
       mKey: string,
       iterId: string
-    ): Promise<LoadedIterationRecord | null> => defaultStore.getIteration(mKey, iterId);
+    ): Promise<LoadedIterationRecord | null> => defaultStore.getIterationAsync(mKey, iterId);
 
     if (!targetWsRoot) {
       return {
@@ -281,7 +313,7 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
     } else if (!existsSync(join(realWs, WORKSPACE_HISTORY_DIR_NAME))) {
       // Read-only lookup on a workspace that hasn't initialized .openscad_history yet:
       // if legacy history exists in defaultStore, initialize .openscad_history and migrate it!
-      if (params.modelKey && defaultStore.getModelInfo(params.modelKey)) {
+      if (params.modelKey && (await defaultStore.getModelInfoAsync(params.modelKey))) {
         await ensureWorkspaceGitRepoAsync(realWs, logger);
       } else {
         return {
@@ -327,7 +359,7 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
       mKey: string,
       iterId: string
     ): Promise<LoadedIterationRecord | null> => {
-      const loaded = wsStore.getIteration(mKey, iterId);
+      const loaded = await wsStore.getIterationAsync(mKey, iterId);
       if (!loaded || !loaded.missingExternalFiles || loaded.missingExternalFiles.length === 0) {
         return loaded;
       }
@@ -349,7 +381,7 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
             error: err,
           });
         }
-        return wsStore.getIteration(mKey, iterId) ?? loaded;
+        return (await wsStore.getIterationAsync(mKey, iterId)) ?? loaded;
       }
       return loaded;
     };
@@ -357,7 +389,10 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
     if (params.modelKey) {
       wsIndex.register(params.modelKey, realWs, effectiveEntry);
       // Seamlessly migrate any pre-existing history from ${PLUGIN_DATA}/iterations into .openscad_history
-      if (wsStore.getModelInfo(params.modelKey) === null && defaultStore.getModelInfo(params.modelKey)) {
+      if (
+        (await wsStore.getModelInfoAsync(params.modelKey)) === null &&
+        (await defaultStore.getModelInfoAsync(params.modelKey))
+      ) {
         const migrated = await wsStore.migrateModelFromLegacyStoreAsync(defaultStore, params.modelKey);
         if (migrated) {
           await commitHistoryAsync(
@@ -383,14 +418,20 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
     options?: { requireSourceMatch?: boolean }
   ): { model: StoredModelInfo; store: IterationStore; workspaceRoot?: string } | null => {
     const candidateRoots = new Set<string>();
-    const envWsRoot = process.env.OPENSCAD_WORKSPACE_ROOT?.trim();
-    if (envWsRoot && existsSync(join(envWsRoot, WORKSPACE_HISTORY_DIR_NAME))) {
-      candidateRoots.add(envWsRoot);
-    }
-    for (const root of getWorkspaceIndex().listWorkspaceRoots()) {
-      if (existsSync(join(root, WORKSPACE_HISTORY_DIR_NAME))) {
-        candidateRoots.add(root);
+    const addCanonicalRoot = (rawRoot: string | undefined): void => {
+      const trimmed = rawRoot?.trim();
+      if (!trimmed || !existsSync(join(trimmed, WORKSPACE_HISTORY_DIR_NAME))) {
+        return;
       }
+      try {
+        candidateRoots.add(realpathSync(trimmed));
+      } catch {
+        // Ignore unresolvable candidate root
+      }
+    };
+    addCanonicalRoot(process.env.OPENSCAD_WORKSPACE_ROOT);
+    for (const root of getWorkspaceIndex().listWorkspaceRoots()) {
+      addCanonicalRoot(root);
     }
 
     for (const wsRoot of candidateRoots) {
@@ -417,11 +458,107 @@ export function createServerContext(overrides: PartialServerContext = {}): Serve
     return null;
   };
 
+  const resolveAuthorizedEntryPathAsync = async (
+    modelKey?: string,
+    projectId?: string
+  ): Promise<string | undefined> => {
+    const defaultStore = resolveStore();
+    if (projectId) {
+      return authorizedProjects.resolveForModel(modelKey ?? '', projectId, defaultStore);
+    }
+    if (modelKey && isValidModelKey(modelKey)) {
+      const inMemorySessionPath = authorizedProjects.findPathForModelKey(modelKey);
+      if (inMemorySessionPath) {
+        return inMemorySessionPath;
+      }
+      const defaultInfo = await defaultStore.getModelInfoAsync(modelKey);
+      const validDefault = validateStoredScadPathForModel(defaultInfo?.filePath, modelKey);
+      if (validDefault) return validDefault;
+
+      const indexed = getWorkspaceIndex().lookup(modelKey);
+      const validIndexed = validateStoredScadPathForModel(
+        indexed?.filePath,
+        modelKey,
+        indexed?.workspaceRoot
+      );
+      if (validIndexed) return validIndexed;
+
+      if (indexed?.workspaceRoot) {
+        const histDir = join(indexed.workspaceRoot, WORKSPACE_HISTORY_DIR_NAME);
+        if (existsSync(histDir)) {
+          try {
+            const wsStore = getOrCreateWorkspaceStore(indexed.workspaceRoot);
+            const info = await wsStore.getModelInfoAsync(modelKey);
+            const validInfo = validateStoredScadPathForModel(
+              info?.filePath,
+              modelKey,
+              indexed.workspaceRoot
+            );
+            if (validInfo) return validInfo;
+          } catch {
+            // Skip unsafe/unreadable workspace history root
+          }
+        }
+      }
+    }
+    return undefined;
+  };
+
+  const findModelAcrossStoresAsync = async (
+    displayName: string,
+    sourceCode?: string,
+    options?: { requireSourceMatch?: boolean }
+  ): Promise<{ model: StoredModelInfo; store: IterationStore; workspaceRoot?: string } | null> => {
+    const candidateRoots = new Set<string>();
+    const addCanonicalRoot = (rawRoot: string | undefined): void => {
+      const trimmed = rawRoot?.trim();
+      if (!trimmed || !existsSync(join(trimmed, WORKSPACE_HISTORY_DIR_NAME))) return;
+      try {
+        candidateRoots.add(realpathSync(trimmed));
+      } catch {
+        // Ignore unresolvable candidate root
+      }
+    };
+    addCanonicalRoot(process.env.OPENSCAD_WORKSPACE_ROOT);
+    for (const root of getWorkspaceIndex().listWorkspaceRoots()) {
+      addCanonicalRoot(root);
+    }
+
+    for (const wsRoot of candidateRoots) {
+      try {
+        const wsStore = getOrCreateWorkspaceStore(wsRoot);
+        const match = await wsStore.findModelByDisplayNameAsync(displayName, sourceCode, options);
+        if (match) {
+          return { model: match, store: wsStore, workspaceRoot: wsRoot };
+        }
+      } catch (err) {
+        logger.debug('Skipped unreadable workspace .openscad_history during async model lookup', {
+          component: 'serverContext',
+          wsRoot,
+          error: err,
+        });
+      }
+    }
+
+    const defaultStore = resolveStore();
+    const fallbackMatch = await defaultStore.findModelByDisplayNameAsync(
+      displayName,
+      sourceCode,
+      options
+    );
+    if (fallbackMatch) {
+      return { model: fallbackMatch, store: defaultStore };
+    }
+    return null;
+  };
+
   return {
     getIterationStore: resolveStore,
     resolveIterationStoreForModelAsync,
     resolveAuthorizedEntryPath,
+    resolveAuthorizedEntryPathAsync,
     findModelAcrossStores,
+    findModelAcrossStoresAsync,
     authorizedProjects,
     deferredAssets,
     logger,

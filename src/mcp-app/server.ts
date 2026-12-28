@@ -10,8 +10,9 @@ import {
   JsonRpcTransport,
   MAX_JSONRPC_LINE_BYTES,
   createBoundedLineReader,
-  parseJsonRpcLine,
+  parseJsonRpcFrame,
   type BoundedLineReader,
+  type JsonRpcReplySink,
 } from './transport.ts';
 import { ensureValidProcessCwd } from './wasmEngine.ts';
 import {
@@ -21,6 +22,54 @@ import {
 } from './wasmRuntime.ts';
 
 const SERVER_MAX_CONCURRENT_REQUESTS = 32;
+
+function isConcurrencyExemptMethod(method: string): boolean {
+  return (
+    method === 'notifications/cancelled' ||
+    method === 'notifications/initialized' ||
+    method === 'ping'
+  );
+}
+
+function createBatchReplyCollector(
+  transport: JsonRpcTransport,
+  collected: Record<string, unknown>[]
+): JsonRpcReplySink {
+  return {
+    send: (msg) => {
+      collected.push(msg);
+      return true;
+    },
+    sendNotification: (method, params) => transport.sendNotification(method, params),
+    sendError: (id, code, message, data) => {
+      collected.push({
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code,
+          message,
+          ...(data !== undefined ? { data } : {}),
+        },
+      });
+      return true;
+    },
+    sendToolError: (id, message) => {
+      collected.push({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          isError: true,
+          content: [{ type: 'text', text: message }],
+          structuredContent: {
+            ok: false,
+            error: message,
+          },
+        },
+      });
+      return true;
+    },
+  };
+}
 
 export function startStdioMcpServer(): void {
   ensureValidProcessCwd();
@@ -37,6 +86,21 @@ export function startStdioMcpServer(): void {
         reader?.pause();
       } else {
         reader?.resume();
+      }
+    },
+    onDrop: ({ kind, queuedWrites, queuedBytes }) => {
+      if (kind === 'response') {
+        defaultServerLogger.warn('Dropped outbound JSON-RPC response due to saturated write queue', {
+          component: 'transport',
+          queuedWrites,
+          queuedBytes,
+        });
+      } else {
+        defaultServerLogger.debug('Dropped outbound JSON-RPC notification due to saturated queue', {
+          component: 'transport',
+          queuedWrites,
+          queuedBytes,
+        });
       }
     },
   });
@@ -69,17 +133,77 @@ export function startStdioMcpServer(): void {
   reader = createBoundedLineReader(process.stdin, {
     maxLineBytes: MAX_JSONRPC_LINE_BYTES,
     onLine: (line) => {
-      const parsed = parseJsonRpcLine(line);
+      const negotiated = handler.getNegotiatedProtocolVersion();
+      const allowBatch = negotiated === '2025-03-26' || negotiated === '2024-11-05';
+      const parsed = parseJsonRpcFrame(line, { allowBatch });
       if (parsed.kind === 'empty') {
         return;
       }
       if (parsed.kind === 'error') {
-        transport.sendError(parsed.id, parsed.code, parsed.message);
+        if (!parsed.suppressReply) {
+          transport.sendError(parsed.id, parsed.code, parsed.message);
+        }
+        return;
+      }
+
+      if (parsed.kind === 'batch') {
+        const nonExemptCount = parsed.items.filter(
+          (item) => item.kind === 'request' && !isConcurrencyExemptMethod(item.request.method)
+        ).length;
+        if (nonExemptCount > 0 && !transport.canAcceptRequest(nonExemptCount)) {
+          const busyReplies: Record<string, unknown>[] = [];
+          for (const item of parsed.items) {
+            if (item.kind === 'error' && !item.suppressReply) {
+              busyReplies.push({
+                jsonrpc: '2.0',
+                id: item.id,
+                error: { code: item.code, message: item.message },
+              });
+            } else if (
+              item.kind === 'request' &&
+              item.request.id !== undefined &&
+              item.request.id !== null
+            ) {
+              busyReplies.push({
+                jsonrpc: '2.0',
+                id: item.request.id,
+                error: {
+                  code: -32000,
+                  message: `Server busy: exceeded maximum concurrent request limit (${transport.concurrencyLimit}).`,
+                },
+              });
+            }
+          }
+          if (busyReplies.length > 0) {
+            transport.sendBatch(busyReplies);
+          }
+          return;
+        }
+
+        const batchReplies: Record<string, unknown>[] = [];
+        const collector = createBatchReplyCollector(transport, batchReplies);
+        const batchTask = (async () => {
+          const tasks: Promise<void>[] = [];
+          for (const item of parsed.items) {
+            if (item.kind === 'error') {
+              if (!item.suppressReply) {
+                collector.sendError(item.id, item.code, item.message);
+              }
+            } else if (item.kind === 'request') {
+              tasks.push(handler.handleRequest(item.request, collector));
+            }
+          }
+          await Promise.allSettled(tasks);
+          if (batchReplies.length > 0) {
+            transport.sendBatch(batchReplies);
+          }
+        })();
+        transport.trackRequest(batchTask, nonExemptCount);
         return;
       }
 
       const req = parsed.request;
-      if (req.method !== 'notifications/cancelled' && !transport.canAcceptRequest()) {
+      if (!isConcurrencyExemptMethod(req.method) && !transport.canAcceptRequest()) {
         if (req.id !== undefined && req.id !== null) {
           transport.sendError(
             req.id,

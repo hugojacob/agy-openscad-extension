@@ -339,8 +339,13 @@ export async function serverBuildTimelineMetadata(params: {
   store?: IterationStore;
 }): Promise<{ timeline: TimelineMetadata; gitHead: ResolvedGitHeadSummary | null }> {
   const store = params.store ?? getIterationStore();
-  const recorded = params.recordedIterations ?? store.listIterations(params.modelKey);
-  const persistedPins = store.getPins(params.modelKey);
+  const [recorded, persistedPins, legacyMigrationCount] = await Promise.all([
+    params.recordedIterations !== undefined
+      ? Promise.resolve(params.recordedIterations)
+      : store.listIterationsAsync(params.modelKey),
+    store.getPinsAsync(params.modelKey),
+    store.countPendingLegacyParameterMigrationAsync(params.modelKey),
+  ]);
   const latestMode: '3d' | '2d' =
     recorded.length > 0 ? recorded[recorded.length - 1].mode : '3d';
 
@@ -358,7 +363,6 @@ export async function serverBuildTimelineMetadata(params: {
         : null;
 
   const iterations: IterationSummary[] = gitHead ? [gitHead.summary, ...recorded] : [...recorded];
-  const legacyMigrationCount = store.countPendingLegacyParameterMigration(params.modelKey);
 
   return {
     timeline: {
@@ -405,7 +409,7 @@ export async function serverResolvePersistedIterationMesh(
   const store = options?.store ?? getIterationStore();
   const loaded = options?.loadIterationAsync
     ? await options.loadIterationAsync(modelKey, iterationId)
-    : store.getIteration(modelKey, iterationId);
+    : await store.getIterationAsync(modelKey, iterationId);
   if (!loaded || loaded.summary.status !== 'ok') {
     return null;
   }

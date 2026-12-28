@@ -2,10 +2,28 @@
 // SPDX-License-Identifier: MIT
 // Licensed under the MIT License. See LICENSE for details.
 
-import type { ToolInputSchema, ToolOutputSchema } from './protocolValidation.ts';
+import {
+  RENDER_SCAD_ACTION_REQUIRED_FIELDS,
+  type JsonSchemaConditionalRule,
+  type ToolInputSchema,
+  type ToolOutputSchema,
+} from './protocolValidation.ts';
 
 export const VIEWER_RESOURCE_URI = 'ui://openscad/viewer.html';
+export const HEALTH_RESOURCE_URI = 'openscad://runtime/health';
 export const SERVER_INFO = { name: 'openscad-preview', version: '1.10.0' };
+
+const RENDER_SCAD_ACTION_ALL_OF: readonly JsonSchemaConditionalRule[] = Object.entries(
+  RENDER_SCAD_ACTION_REQUIRED_FIELDS
+).map(([action, requiredFields]) => ({
+  if: {
+    properties: { action: { enum: [action] } },
+    required: ['action'],
+  },
+  then: {
+    required: [...requiredFields],
+  },
+}));
 
 export interface ToolAnnotations {
   readOnlyHint: boolean;
@@ -592,6 +610,7 @@ export const MCP_TOOLS: readonly ToolDefinition[] = [
           description: 'Optional per-diff character budget for get_iteration_diff_context.',
         },
       },
+      allOf: RENDER_SCAD_ACTION_ALL_OF,
     },
     outputSchema: {
       type: 'object',

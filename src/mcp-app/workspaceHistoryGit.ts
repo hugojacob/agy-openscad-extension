@@ -5,7 +5,7 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
-import { access, lstat, mkdir, readdir, readFile, realpath, unlink } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, realpath, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -149,7 +149,23 @@ async function ensureGitInfoExcludeAsync(
   const pattern = `${WORKSPACE_HISTORY_DIR_NAME}/`;
 
   try {
-    await mkdir(infoDir, { recursive: true });
+    try {
+      const infoSt = await lstat(infoDir);
+      if (infoSt.isSymbolicLink() || !infoSt.isDirectory()) {
+        logger.warn('Skipping non-directory or symlinked .git/info path', {
+          component: 'workspaceHistoryGit',
+          infoDir,
+        });
+        return;
+      }
+    } catch (infoErr) {
+      const infoCode = (infoErr as { code?: string }).code;
+      if (infoCode === 'ENOENT') {
+        await mkdir(infoDir, { recursive: true });
+      } else {
+        throw infoErr;
+      }
+    }
     let existing = '';
     try {
       const st = await lstat(excludePath);
@@ -308,7 +324,7 @@ export async function ensureWorkspaceGitRepoAsync(
       return {
         ok: false,
         workspaceRoot: realWs,
-        historyDir: fallbackHistoryDir ?? join(realWs, WORKSPACE_HISTORY_DIR_NAME),
+        historyDir: fallbackHistoryDir ?? undefined,
         reason: initRes.message,
       };
     }
@@ -398,10 +414,18 @@ export async function commitWorkspaceHistoryAsync(params: {
       };
     }
 
-    const wsHistPathExists = async (p: string): Promise<boolean> => {
+    const wsHistFileExists = async (p: string): Promise<boolean> => {
       try {
-        await access(p);
-        return true;
+        const st = await lstat(p);
+        return !st.isSymbolicLink() && st.isFile();
+      } catch {
+        return false;
+      }
+    };
+    const wsHistDirExists = async (p: string): Promise<boolean> => {
+      try {
+        const st = await lstat(p);
+        return !st.isSymbolicLink() && st.isDirectory();
       } catch {
         return false;
       }
@@ -409,7 +433,7 @@ export async function commitWorkspaceHistoryAsync(params: {
 
     const toStageFiles: string[] = [];
     const readmeAbs = join(historyAbs, WORKSPACE_HISTORY_README_NAME);
-    if (await wsHistPathExists(readmeAbs)) {
+    if (await wsHistFileExists(readmeAbs)) {
       toStageFiles.push(`${historyRel}/${WORKSPACE_HISTORY_README_NAME}`);
     }
 
@@ -452,14 +476,14 @@ export async function commitWorkspaceHistoryAsync(params: {
     for (const mKey of targetModelKeys) {
       const modelAbs = join(historyAbs, mKey);
       const modelRel = `${historyRel}/${mKey}`;
-      if (!(await wsHistPathExists(modelAbs))) {
+      if (!(await wsHistDirExists(modelAbs))) {
         continue;
       }
-      if (await wsHistPathExists(join(modelAbs, 'manifest.json'))) {
+      if (await wsHistFileExists(join(modelAbs, 'manifest.json'))) {
         toStageFiles.push(`${modelRel}/manifest.json`);
       }
       const sourceAbs = join(modelAbs, 'source');
-      if (await wsHistPathExists(sourceAbs)) {
+      if (await wsHistDirExists(sourceAbs)) {
         try {
           await collectRegularFiles(sourceAbs, `${modelRel}/source`);
         } catch (err) {
@@ -471,7 +495,7 @@ export async function commitWorkspaceHistoryAsync(params: {
         }
       }
       const itemsAbs = join(modelAbs, 'items');
-      if (await wsHistPathExists(itemsAbs)) {
+      if (await wsHistDirExists(itemsAbs)) {
         try {
           const itemEntries = await readdir(itemsAbs, { withFileTypes: true });
           for (const item of itemEntries) {

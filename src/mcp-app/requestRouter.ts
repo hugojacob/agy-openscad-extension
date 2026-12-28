@@ -16,22 +16,25 @@ import {
 } from './protocolValidation.ts';
 import { dispatchRenderScadAction } from './renderActions.ts';
 import {
-  createServerContext,
   getDefaultServerContext,
   type ProgressReporter,
   type ServerContext,
 } from './serverContext.ts';
+import { getGitRefBundleCacheStats } from './gitSource.ts';
 import {
+  HEALTH_RESOURCE_URI,
   MCP_TOOLS,
   SERVER_INFO,
   VIEWER_RESOURCE_URI,
   findToolDefinition,
 } from './toolsSchema.ts';
 import {
+  JSONRPC_INTERNAL_ERROR,
   JSONRPC_INVALID_PARAMS,
   JSONRPC_INVALID_REQUEST,
   JSONRPC_METHOD_NOT_FOUND,
   JSONRPC_SERVER_NOT_INITIALIZED,
+  type JsonRpcReplySink,
   type JsonRpcRequest,
   type JsonRpcTransport,
 } from './transport.ts';
@@ -51,14 +54,14 @@ export interface McpServerHandlerOptions {
 }
 
 export interface McpServerHandler {
-  handleRequest(req: JsonRpcRequest): Promise<void>;
+  handleRequest(req: JsonRpcRequest, replyTransport?: JsonRpcReplySink): Promise<void>;
   getClientSupportsUi(): boolean;
   getLifecycleState(): McpLifecycleState;
   getNegotiatedProtocolVersion(): string | null;
 }
 
 async function handleDeferredMeshLookup(
-  transport: JsonRpcTransport,
+  reply: JsonRpcReplySink,
   sctx: ServerContext,
   id: string | number,
   args: Record<string, unknown>
@@ -70,7 +73,7 @@ async function handleDeferredMeshLookup(
   const deferredId = args.deferredMeshId;
   const cached = sctx.deferredAssets.get(deferredId);
   if (cached) {
-    transport.send({
+    reply.send({
       jsonrpc: '2.0',
       id,
       result: {
@@ -114,7 +117,7 @@ async function handleDeferredMeshLookup(
           },
           deferredId
         );
-        transport.send({
+        reply.send({
           jsonrpc: '2.0',
           id,
           result: {
@@ -133,7 +136,7 @@ async function handleDeferredMeshLookup(
     }
   }
 
-  transport.send({
+  reply.send({
     jsonrpc: '2.0',
     id,
     result: {
@@ -166,24 +169,18 @@ function extractProgressToken(params: Record<string, unknown> | undefined): stri
 /**
  * Creates a pure, directly testable MCP JSON-RPC 2.0 request router decoupled from
  * process.stdin/process.stdout and CLI signal handlers, with lifecycle enforcement,
- * structured logging (`logging/setLevel`), progress notifications, and full ServerContext DI.
+ * structured logging (`logging/setLevel`), progress notifications, runtime health
+ * introspection (`openscad://runtime/health`), and full ServerContext DI.
  */
 export function createMcpServerHandler(options: McpServerHandlerOptions): McpServerHandler {
   const { transport } = options;
   const baseCtx = options.serverContext ?? getDefaultServerContext();
   const sctx: ServerContext = options.getViewerHtmlFn
-    ? createServerContext({
-        getIterationStore: baseCtx.getIterationStore,
-        authorizedProjects: baseCtx.authorizedProjects,
-        deferredAssets: baseCtx.deferredAssets,
-        logger: baseCtx.logger,
-        getViewerHtml: options.getViewerHtmlFn,
-        getWasmPool: baseCtx.getWasmPool,
-        getWasmPoolIfInitialized: baseCtx.getWasmPoolIfInitialized,
-      })
+    ? { ...baseCtx, getViewerHtml: options.getViewerHtmlFn }
     : baseCtx;
 
   const enforceLifecycle = options.enforceLifecycle ?? true;
+  const serverStartedAt = performance.now();
 
   sctx.logger.setNotificationSink(({ level, logger, data }) => {
     transport.sendNotification('notifications/message', { level, logger, data });
@@ -193,13 +190,51 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
   let lifecycleState: McpLifecycleState = 'uninitialized';
   let negotiatedProtocolVersion: string | null = null;
 
+  function buildSanitizedHealthPayload(): Record<string, unknown> {
+    const mem = process.memoryUsage();
+    const pool = sctx.getWasmPoolIfInitialized();
+    return {
+      server: {
+        name: SERVER_INFO.name,
+        version: SERVER_INFO.version,
+        uptimeMs: Math.max(0, Math.round(performance.now() - serverStartedAt)),
+        lifecycleState,
+        negotiatedProtocolVersion,
+        clientSupportsUi,
+      },
+      runtime: {
+        nodeVersion: NODE_RUNTIME_INFO.nodeVersion,
+        nodeMajor: NODE_RUNTIME_INFO.nodeMajor,
+        isBundledRuntime: NODE_RUNTIME_INFO.isBundledRuntime,
+        isSupported: NODE_RUNTIME_INFO.isSupported,
+        platform: process.platform,
+        arch: process.arch,
+      },
+      memory: {
+        rssBytes: mem.rss,
+        heapUsedBytes: mem.heapUsed,
+        heapTotalBytes: mem.heapTotal,
+        externalBytes: mem.external,
+      },
+      transport: transport.getStats(),
+      caches: {
+        deferredAssetsCount: sctx.deferredAssets.size,
+        deferredAssetsBytes: sctx.deferredAssets.bytes,
+        authorizedProjectsCount: sctx.authorizedProjects.size,
+        gitRefBundleCache: getGitRefBundleCacheStats(),
+      },
+      wasmPool: pool ? { initialized: true, ...pool.getMetrics() } : { initialized: false },
+    };
+  }
+
   async function handleToolsCall(
+    reply: JsonRpcReplySink,
     id: string | number,
     params: Record<string, unknown> | undefined
   ): Promise<void> {
     const rawToolName = params?.name;
     if (typeof rawToolName !== 'string' || rawToolName.trim().length === 0) {
-      transport.sendError(
+      reply.sendError(
         id,
         JSONRPC_INVALID_PARAMS,
         'Invalid params: tools/call requires a non-empty string "name".'
@@ -209,7 +244,7 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
 
     const toolDef = findToolDefinition(rawToolName);
     if (!toolDef) {
-      transport.sendError(id, JSONRPC_INVALID_PARAMS, `Unknown tool: ${rawToolName}`);
+      reply.sendError(id, JSONRPC_INVALID_PARAMS, `Unknown tool: ${rawToolName}`);
       return;
     }
 
@@ -218,7 +253,7 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
       rawArgs !== undefined &&
       (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs))
     ) {
-      transport.sendError(
+      reply.sendError(
         id,
         JSONRPC_INVALID_PARAMS,
         'Invalid params: tools/call "arguments" must be an object when provided.'
@@ -228,7 +263,7 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
 
     const validated = validateToolArguments(toolDef.inputSchema, rawArgs, toolDef.name);
     if (!validated.ok) {
-      transport.sendToolError(id, validated.error);
+      reply.sendToolError(id, validated.error);
       return;
     }
     const args = validated.args;
@@ -255,7 +290,7 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
 
     if (toolDef.name === 'view_scad_file') {
       const file = args.file as { name?: string; resourceUri?: string } | undefined;
-      transport.send({
+      reply.send({
         jsonrpc: '2.0',
         id,
         result: {
@@ -268,14 +303,14 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
 
     if (toolDef.name === 'render_scad') {
       const handledAction = await dispatchRenderScadAction(
-        { transport, id, serverContext: sctx, onProgress },
+        { transport: reply, id, serverContext: sctx, onProgress },
         args
       );
       if (handledAction) {
         return;
       }
 
-      const handledDeferred = await handleDeferredMeshLookup(transport, sctx, id, args);
+      const handledDeferred = await handleDeferredMeshLookup(reply, sctx, id, args);
       if (handledDeferred) {
         return;
       }
@@ -332,7 +367,7 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
         serverContext: sctx,
         onProgress,
       });
-      transport.send({ jsonrpc: '2.0', id, result: evalResult });
+      reply.send({ jsonrpc: '2.0', id, result: evalResult });
       return;
     }
 
@@ -358,7 +393,7 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
         serverContext: sctx,
         onProgress,
       });
-      transport.send({ jsonrpc: '2.0', id, result: diffResult });
+      reply.send({ jsonrpc: '2.0', id, result: diffResult });
       return;
     }
 
@@ -379,7 +414,7 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
         serverContext: sctx,
         onProgress,
       });
-      transport.send({ jsonrpc: '2.0', id, result: exportResult });
+      reply.send({ jsonrpc: '2.0', id, result: exportResult });
       return;
     }
 
@@ -423,7 +458,7 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
         }
       }
 
-      transport.send({
+      reply.send({
         jsonrpc: '2.0',
         id,
         result: {
@@ -436,7 +471,11 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
     }
   }
 
-  async function handleRequest(req: JsonRpcRequest): Promise<void> {
+  async function handleRequest(
+    req: JsonRpcRequest,
+    replyTransport?: JsonRpcReplySink
+  ): Promise<void> {
+    const reply: JsonRpcReplySink = replyTransport ?? transport;
     const { id, method, params } = req;
 
     if (method === 'notifications/cancelled') {
@@ -462,7 +501,7 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
       method !== 'initialize' &&
       method !== 'ping'
     ) {
-      transport.sendError(
+      reply.sendError(
         id,
         JSONRPC_SERVER_NOT_INITIALIZED,
         `Server not initialized: call "initialize" before invoking "${method}".`
@@ -474,7 +513,7 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
       switch (method) {
         case 'initialize': {
           if (enforceLifecycle && lifecycleState === 'initialized') {
-            transport.sendError(id, JSONRPC_INVALID_REQUEST, 'Server already initialized.');
+            reply.sendError(id, JSONRPC_INVALID_REQUEST, 'Server already initialized.');
             return;
           }
           const clientCaps = params?.capabilities as
@@ -484,7 +523,7 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
           const protocolVersion = negotiateProtocolVersion(params?.protocolVersion);
           negotiatedProtocolVersion = protocolVersion;
           lifecycleState = 'initialized';
-          transport.send({
+          reply.send({
             jsonrpc: '2.0',
             id,
             result: {
@@ -517,14 +556,14 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
         }
 
         case 'ping': {
-          transport.send({ jsonrpc: '2.0', id, result: {} });
+          reply.send({ jsonrpc: '2.0', id, result: {} });
           return;
         }
 
         case 'logging/setLevel': {
           const level = params?.level;
           if (!isValidMcpLogLevel(level)) {
-            transport.sendError(
+            reply.sendError(
               id,
               JSONRPC_INVALID_PARAMS,
               `Invalid log level: ${JSON.stringify(level)}`
@@ -532,17 +571,17 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
             return;
           }
           sctx.logger.setClientLogLevel(level);
-          transport.send({ jsonrpc: '2.0', id, result: {} });
+          reply.send({ jsonrpc: '2.0', id, result: {} });
           return;
         }
 
         case 'tools/list': {
-          transport.send({ jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } });
+          reply.send({ jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } });
           return;
         }
 
         case 'resources/list': {
-          transport.send({
+          reply.send({
             jsonrpc: '2.0',
             id,
             result: {
@@ -561,6 +600,13 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
                     },
                   },
                 },
+                {
+                  uri: HEALTH_RESOURCE_URI,
+                  name: 'OpenSCAD Runtime Health & Telemetry',
+                  description:
+                    'Sanitized read-only JSON snapshot of MCP server runtime, memory, transport queue, cache, and WASM worker pool metrics (no host paths).',
+                  mimeType: 'application/json',
+                },
               ],
             },
           });
@@ -569,11 +615,27 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
 
         case 'resources/read': {
           const uri = params?.uri as string | undefined;
-          if (uri !== VIEWER_RESOURCE_URI) {
-            transport.sendError(id, -32002, `Unknown resource URI: ${String(uri)}`);
+          if (uri === HEALTH_RESOURCE_URI) {
+            reply.send({
+              jsonrpc: '2.0',
+              id,
+              result: {
+                contents: [
+                  {
+                    uri: HEALTH_RESOURCE_URI,
+                    mimeType: 'application/json',
+                    text: JSON.stringify(buildSanitizedHealthPayload()),
+                  },
+                ],
+              },
+            });
             return;
           }
-          transport.send({
+          if (uri !== VIEWER_RESOURCE_URI) {
+            reply.sendError(id, -32002, `Unknown resource URI: ${String(uri)}`);
+            return;
+          }
+          reply.send({
             jsonrpc: '2.0',
             id,
             result: {
@@ -599,7 +661,7 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
 
         case 'tools/call': {
           const startedAt = performance.now();
-          await handleToolsCall(id, params);
+          await handleToolsCall(reply, id, params);
           const pool = sctx.getWasmPoolIfInitialized();
           sctx.logger.debug('Completed tools/call', {
             component: 'requestRouter',
@@ -612,7 +674,7 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
         }
 
         default: {
-          transport.sendError(id, JSONRPC_METHOD_NOT_FOUND, `Method not found: ${method}`);
+          reply.sendError(id, JSONRPC_METHOD_NOT_FOUND, `Method not found: ${method}`);
         }
       }
     } catch (err) {
@@ -622,7 +684,11 @@ export function createMcpServerHandler(options: McpServerHandlerOptions): McpSer
         method,
         error: err,
       });
-      transport.sendError(id, -32000, err instanceof Error ? err.message : String(err));
+      reply.sendError(
+        id,
+        JSONRPC_INTERNAL_ERROR,
+        err instanceof Error ? err.message : String(err)
+      );
     }
   }
 

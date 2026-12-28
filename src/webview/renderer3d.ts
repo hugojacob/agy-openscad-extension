@@ -144,6 +144,8 @@ export interface MeasureOverlayCandidate {
 export interface MeasureOverlayCircleRim {
   readonly id: number;
   readonly points: readonly (readonly [number, number])[];
+  readonly closed?: boolean;
+  readonly segments?: readonly (readonly (readonly [number, number])[])[];
   readonly highlighted: boolean;
   readonly radiusActive: boolean;
   readonly onHoveredFace: boolean;
@@ -156,6 +158,7 @@ export interface MeasureOverlayActiveLine {
   readonly p2: readonly [number, number] | null;
   readonly apex?: readonly [number, number] | null;
   readonly arcPoints?: readonly (readonly [number, number])[];
+  readonly arcSegments?: readonly (readonly (readonly [number, number])[])[];
   readonly badgeAnchor?: readonly [number, number] | null;
   readonly badgeText?: string | null;
   readonly showChord?: boolean;
@@ -696,8 +699,16 @@ export class Renderer3D {
 
   private initGlPrograms(): void {
     const gl = this.gl;
-    this.meshProgram = linkProgram(gl, MESH_VS, MESH_FS);
-    this.lineProgram = linkProgram(gl, LINE_VS, LINE_FS);
+    const meshProgram = linkProgram(gl, MESH_VS, MESH_FS);
+    let lineProgram: WebGLProgram;
+    try {
+      lineProgram = linkProgram(gl, LINE_VS, LINE_FS);
+    } catch (err) {
+      gl.deleteProgram(meshProgram);
+      throw err;
+    }
+    this.meshProgram = meshProgram;
+    this.lineProgram = lineProgram;
 
     // Cache all uniform locations once at link time (zero per-frame lookups)
     this.meshUniforms = {
@@ -721,6 +732,9 @@ export class Renderer3D {
   }
 
   private restoreGlContext(): void {
+    if (typeof this.gl.isContextLost === 'function' && this.gl.isContextLost()) {
+      return;
+    }
     // Per WebGL2 spec, all handles from the lost context are invalidated; drop references before re-creating
     this.opaqueMeshRes = null;
     this.translucentMeshRes = null;
@@ -749,6 +763,7 @@ export class Renderer3D {
     this.anglePlaneGridRes = null;
     this.anglePlaneSectorRes = null;
     this.anglePlaneSeamRes = null;
+    this.clearMeasureHover(false);
 
     this.initGlPrograms();
     this.contextLost = false;
@@ -848,7 +863,7 @@ export class Renderer3D {
     };
   }
 
-  private getActivePickCandidates(): PickableMeshCandidate[] {
+  private getActivePickCandidates(normX?: number): PickableMeshCandidate[] {
     if (!this.isDiffMode()) {
       return this.currentMesh && this.currentMesh.positions.length >= 9
         ? [{ mesh: this.currentMesh }]
@@ -863,6 +878,18 @@ export class Renderer3D {
       return this.diffHeadMesh && this.diffHeadMesh.positions.length >= 9
         ? [{ mesh: this.diffHeadMesh }]
         : [];
+    }
+    if (this.splitWipeEnabled && normX !== undefined) {
+      if (normX < this.splitWipeRatio) {
+        return this.diffHeadMesh && this.diffHeadMesh.positions.length >= 9
+          ? [{ mesh: this.diffHeadMesh, diffRole: 'removed' }]
+          : [];
+      }
+      if (this.splitWipeRightMode === 'after') {
+        return this.diffCurrentMesh && this.diffCurrentMesh.positions.length >= 9
+          ? [{ mesh: this.diffCurrentMesh, diffRole: 'added' }]
+          : [];
+      }
     }
 
     const candidates: PickableMeshCandidate[] = [];
@@ -1499,19 +1526,34 @@ export class Renderer3D {
     if (this.measureAxisLock === axis) return;
     this.measureAxisLock = axis;
     if (this.measureSubMode === '2pt' && this.measurement.p1 && this.measurement.p2Raw) {
-      const locked = applyAxisLock(this.measurement.p1, this.measurement.p2Raw, axis);
+      const p1 = this.measurement.p1;
+      const p2Raw = this.measurement.p2Raw;
+      const locked = applyAxisLock(p1, p2Raw, axis);
+      let radiusResult = null;
+      let circlePairSpacing = null;
+      let faceAngle = null;
+      if (axis === 'free') {
+        const c1 = this.measurement.circle1 ?? null;
+        const c2 = this.measurement.circle2 ?? null;
+        radiusResult = detectCircleRadiusMeasurement(
+          this.measurement.snap1 ?? null,
+          c1,
+          this.measurement.snap2 ?? null,
+          c2
+        );
+        circlePairSpacing = !radiusResult && c1 && c2 ? computeCirclePairSpacing(c1, c2) : null;
+        const n1 = this.measurement.normal1 ?? null;
+        const n2 = this.measurement.normal2 ?? null;
+        faceAngle = n1 && n2 ? computeFaceAngleAndClearance(p1, n1, p2Raw, n2) : null;
+      }
       this.measurement = {
         ...this.measurement,
         axisLock: axis,
         p2: locked.p2Effective,
-        distance: locked.distance,
-        ...(axis !== 'free'
-          ? {
-              radiusResult: null,
-              circlePairSpacing: null,
-              faceAngle: null,
-            }
-          : {}),
+        distance: radiusResult ? radiusResult.radius : locked.distance,
+        radiusResult,
+        circlePairSpacing,
+        faceAngle,
       };
       this.rebuildMeasurementBuffers();
       this.onMeasurementChange?.(this.measurement);
@@ -1622,29 +1664,17 @@ export class Renderer3D {
       return null;
     }
     const normX = (clientX - rect.left) / rect.width;
-    let candidates: PickableMeshCandidate[];
-    let preferDeltaOverUnchanged =
-      this.xrayMode && this.isDiffMode() && this.diffDisplayMode === 'overlay';
-
-    if (this.isDiffMode() && this.diffDisplayMode === 'overlay' && this.splitWipeEnabled) {
-      if (normX < this.splitWipeRatio) {
-        candidates =
-          this.diffHeadMesh && this.diffHeadMesh.positions.length >= 9
-            ? [{ mesh: this.diffHeadMesh, diffRole: 'removed' }]
-            : [];
-        preferDeltaOverUnchanged = false;
-      } else if (this.splitWipeRightMode === 'after') {
-        candidates =
-          this.diffCurrentMesh && this.diffCurrentMesh.positions.length >= 9
-            ? [{ mesh: this.diffCurrentMesh, diffRole: 'added' }]
-            : [];
-        preferDeltaOverUnchanged = false;
-      } else {
-        candidates = this.getActivePickCandidates();
-      }
-    } else {
-      candidates = this.getActivePickCandidates();
-    }
+    const isSplitSingleSide =
+      this.isDiffMode() &&
+      this.diffDisplayMode === 'overlay' &&
+      this.splitWipeEnabled &&
+      (normX < this.splitWipeRatio || this.splitWipeRightMode === 'after');
+    const preferDeltaOverUnchanged =
+      !isSplitSingleSide &&
+      this.xrayMode &&
+      this.isDiffMode() &&
+      this.diffDisplayMode === 'overlay';
+    const candidates = this.getActivePickCandidates(normX);
 
     if (candidates.length === 0) {
       return null;
@@ -2752,10 +2782,14 @@ export class Renderer3D {
     const x = point[0], y = point[1], z = point[2];
     const cx = vp[0] * x + vp[4] * y + vp[8] * z + vp[12];
     const cy = vp[1] * x + vp[5] * y + vp[9] * z + vp[13];
+    const cz = vp[2] * x + vp[6] * y + vp[10] * z + vp[14];
     const cw = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
     if (!Number.isFinite(cw) || cw <= 1e-6) return null;
+    const ndcZ = cz / cw;
+    if (!Number.isFinite(ndcZ) || ndcZ < -1 || ndcZ > 1) return null;
     const ndcX = cx / cw;
     const ndcY = cy / cw;
+    if (!Number.isFinite(ndcX) || !Number.isFinite(ndcY)) return null;
     return {
       x: (ndcX * 0.5 + 0.5) * rect.width,
       y: (0.5 - ndcY * 0.5) * rect.height,
@@ -2925,9 +2959,19 @@ export class Renderer3D {
     }
   }
 
-  private getActiveMeasureMesh(): ParsedMesh | null {
-    if (this.isDiffMode() && this.diffDisplayMode === 'head') {
-      return this.diffHeadMesh ?? this.currentMesh;
+  private getActiveMeasureMesh(normX?: number): ParsedMesh | null {
+    if (this.isDiffMode()) {
+      if (this.diffDisplayMode === 'head') {
+        return this.diffHeadMesh ?? this.currentMesh;
+      }
+      if (
+        this.diffDisplayMode === 'overlay' &&
+        this.splitWipeEnabled &&
+        normX !== undefined &&
+        normX < this.splitWipeRatio
+      ) {
+        return this.diffHeadMesh ?? this.currentMesh;
+      }
     }
     return this.diffCurrentMesh ?? this.currentMesh;
   }
@@ -2984,11 +3028,12 @@ export class Renderer3D {
     const vp = this.getViewProjectionMatrix();
     const project = (pt: Vec3) => this.projectWorldPointToCss(pt, rect, vp);
     const settings = this.measureVisualSettings;
-    const activeMesh = this.getActiveMeasureMesh();
-    const cache =
-      activeMesh && !this.isHighPolyHoverCapped() ? this.getMeshMeasureCache(activeMesh) : null;
     const hover = this.measureHover;
     const cursor = this.lastHoverCursorCss;
+    const cursorNormX = cursor ? cursor.x / width : undefined;
+    const activeMesh = this.getActiveMeasureMesh(cursorNormX);
+    const cache =
+      activeMesh && !this.isHighPolyHoverCapped() ? this.getMeshMeasureCache(activeMesh) : null;
     const hoveredFaceId = hover?.faceClusterId ?? null;
 
     // 1. Face Auto-Reveal hovered face boundary edges
@@ -3012,17 +3057,33 @@ export class Renderer3D {
       }
     }
 
-    // 2. Highlighted 3D Circle Borders (Rim)
+    // 2. Highlighted 3D Circle Borders (Rim) — break polylines on null so clipped rims never bridge across the viewport
     const circleRims: MeasureOverlayCircleRim[] = [];
     const activeRad = this.measurement.radiusResult ?? hover?.radiusResult ?? null;
     if (cache && this.measureSubMode !== 'wall' && settings.filters.rim) {
       for (const c of cache.circles) {
         const pts2d: Array<readonly [number, number]> = [];
+        const segments: Array<Array<readonly [number, number]>> = [];
+        let currentSeg: Array<readonly [number, number]> = [];
+        let hadClipped = false;
         for (let i = 0; i < c.rimPoints.length; i++) {
           const pr = project(c.rimPoints[i]);
-          if (pr) pts2d.push([pr.x, pr.y]);
+          if (pr) {
+            const pt: readonly [number, number] = [pr.x, pr.y];
+            pts2d.push(pt);
+            currentSeg.push(pt);
+          } else {
+            hadClipped = true;
+            if (currentSeg.length >= 2) {
+              segments.push(currentSeg);
+            }
+            currentSeg = [];
+          }
         }
-        if (pts2d.length < 6) continue;
+        if (currentSeg.length >= 2) {
+          segments.push(currentSeg);
+        }
+        if (pts2d.length < 2 || segments.length === 0) continue;
         const radiusActive = activeRad?.circle.id === c.id;
         const highlighted =
           radiusActive ||
@@ -3038,6 +3099,8 @@ export class Renderer3D {
         circleRims.push({
           id: c.id,
           points: pts2d,
+          closed: !hadClipped,
+          segments,
           highlighted,
           radiusActive,
           onHoveredFace,
@@ -3154,11 +3217,25 @@ export class Renderer3D {
       const endS = endWorld ? project(endWorld) : null;
       if (p1s) {
         const arcPoints: Array<readonly [number, number]> = [];
+        const arcSegments: Array<Array<readonly [number, number]>> = [];
+        let curArcSeg: Array<readonly [number, number]> = [];
         let badgeAnchor: readonly [number, number] | null = null;
         if (this.currentAnglePlane) {
           for (const pt of this.currentAnglePlane.arcCurvePoints) {
             const pr = project(pt);
-            if (pr) arcPoints.push([pr.x, pr.y]);
+            if (pr) {
+              const p2d: readonly [number, number] = [pr.x, pr.y];
+              arcPoints.push(p2d);
+              curArcSeg.push(p2d);
+            } else {
+              if (curArcSeg.length >= 2) {
+                arcSegments.push(curArcSeg);
+              }
+              curArcSeg = [];
+            }
+          }
+          if (curArcSeg.length >= 2) {
+            arcSegments.push(curArcSeg);
           }
           const ba = project(this.currentAnglePlane.badgeAnchor);
           if (ba) badgeAnchor = [ba.x, ba.y];
@@ -3175,6 +3252,7 @@ export class Renderer3D {
           apex: apexS ? [apexS.x, apexS.y] : null,
           p2: endS ? [endS.x, endS.y] : null,
           arcPoints,
+          arcSegments,
           badgeAnchor,
           badgeText: typeof liveAng === 'number' ? `∠${liveAng.toFixed(1)}°` : null,
           showChord: settings.showAnglePlane && Boolean(apexS && endS),
@@ -3205,9 +3283,13 @@ export class Renderer3D {
       }
     }
 
-    const lockedSnap =
+    const projectedLockedSnap =
       hover && hover.snapKind !== 'surface' && this.measureSubMode !== 'wall'
-        ? { x: hover.screenX, y: hover.screenY, kind: hover.snapKind }
+        ? project(hover.point)
+        : null;
+    const lockedSnap =
+      projectedLockedSnap && hover
+        ? { x: projectedLockedSnap.x, y: projectedLockedSnap.y, kind: hover.snapKind }
         : null;
 
     this.onMeasureOverlayFrame({

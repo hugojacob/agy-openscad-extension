@@ -326,22 +326,30 @@ test('P1: snapshotStore symlink/atomic hardening, sanitizeOverrides bounds, boun
     assert.equal(closedCount, 1);
     reader.close();
 
-    // 4. JsonRpcTransport enforces maxQueuedWrites + signals inbound backpressure pause/resume
+    // 4. JsonRpcTransport enforces maxReservedResponseWrites + notification queue eviction + backpressure pause/resume
     const bpOut = new CaptureWritable();
     bpOut.returnFalseOnWrite = true;
     const bpStates: boolean[] = [];
     const bpTransport = new JsonRpcTransport({
       output: bpOut as unknown as Writable,
       maxQueuedWrites: 2,
+      maxReservedResponseWrites: 2,
       onBackpressureChange: (paused) => bpStates.push(paused),
     });
     bpTransport.send({ jsonrpc: '2.0', id: 1, result: {} }); // writes immediately, triggers waitingForDrain
-    bpTransport.send({ jsonrpc: '2.0', id: 2, result: {} }); // queued #1
-    bpTransport.send({ jsonrpc: '2.0', id: 3, result: {} }); // queued #2
-    bpTransport.send({ jsonrpc: '2.0', id: 4, result: {} }); // dropped (exceeds maxQueuedWrites=2)
+    bpTransport.send({ jsonrpc: '2.0', id: 2, result: {} }); // queued response #1
+    bpTransport.send({ jsonrpc: '2.0', id: 3, result: {} }); // queued response #2
+    bpTransport.send({ jsonrpc: '2.0', id: 4, result: {} }); // dropped response (exceeds maxReservedResponseWrites=2)
     assert.equal(bpTransport.queuedWriteCount, 2);
     assert.equal(bpTransport.droppedWriteCount, 1);
+    assert.equal(bpTransport.droppedResponseCount, 1);
     assert.equal(bpStates[0], true);
+
+    // Notifications evict oldest notification without dropping reserved responses
+    bpTransport.send({ jsonrpc: '2.0', method: 'notifications/progress', params: { seq: 1 } });
+    bpTransport.send({ jsonrpc: '2.0', method: 'notifications/progress', params: { seq: 2 } });
+    bpTransport.send({ jsonrpc: '2.0', method: 'notifications/progress', params: { seq: 3 } });
+    assert.equal(bpTransport.droppedResponseCount, 1, 'notifications must never evict reserved responses');
 
     bpOut.returnFalseOnWrite = false;
     bpOut.emit('drain');

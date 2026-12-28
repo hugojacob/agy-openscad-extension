@@ -376,6 +376,18 @@ export class AuthorizedProjectRegistry {
     return false;
   }
 
+  findPathForModelKey(modelKey: string): string | undefined {
+    if (!modelKey || !isValidModelKey(modelKey)) {
+      return undefined;
+    }
+    for (const existing of this.projects.values()) {
+      if (computeModelKey({ filePath: existing }).modelKey === modelKey) {
+        return existing;
+      }
+    }
+    return undefined;
+  }
+
   clear(): void {
     this.projects.clear();
   }

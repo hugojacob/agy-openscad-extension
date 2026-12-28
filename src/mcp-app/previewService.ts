@@ -27,7 +27,7 @@ import {
   type ServerContext,
 } from './serverContext.ts';
 import {
-  serverBuildStandaloneTimeline,
+  serverBuildStandaloneTimelineAsync,
   writeStandalonePreviewHtmlAsync,
 } from './standaloneHtml.ts';
 import type { CustomizerOverrideValue, WasmRenderResponse } from './wasmEngine.ts';
@@ -490,7 +490,7 @@ export async function evaluateScad(params: EvaluateScadParams) {
           const inlineSources = resolvedGitHead
             ? { git_head: resolvedGitHead.sourceCode }
             : undefined;
-          standaloneTimeline = serverBuildStandaloneTimeline({
+          standaloneTimeline = await serverBuildStandaloneTimelineAsync({
             modelKey: recordedModelKey,
             timeline,
             activeIds: activeIterationId ? [activeIterationId] : [],

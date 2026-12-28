@@ -1044,12 +1044,15 @@ test('lazy revision checkout: checks out ONLY revisions being diffed (never all 
   transport.dispose();
 });
 
-test('viewer.ts revision checkout, diff, and restore flows stay non-blocking and cache checked-out revisions client-side', () => {
-  const viewerSrc = readFileSync(resolve(REPO_ROOT, 'src/mcp-app/viewer.ts'), 'utf8');
+test('viewer revision checkout, diff, and restore flows stay non-blocking and cache checked-out revisions client-side', () => {
+  const viewerSrc = [
+    readFileSync(resolve(REPO_ROOT, 'src/mcp-app/viewer/viewerTimelineActions.ts'), 'utf8'),
+    readFileSync(resolve(REPO_ROOT, 'src/mcp-app/viewer/viewerDiff.ts'), 'utf8'),
+  ].join('\n');
 
   const extractFn = (name: string): string => {
-    const m = viewerSrc.match(new RegExp(`async function ${name}\\b[\\s\\S]{0,7000}?\\n\\}`));
-    assert.ok(m, `src/mcp-app/viewer.ts must define ${name}`);
+    const m = viewerSrc.match(new RegExp(`(?:export\\s+)?async function ${name}\\b[\\s\\S]{0,7000}?\\n\\}`));
+    assert.ok(m, `src/mcp-app/viewer/{viewerTimelineActions,viewerDiff}.ts must define ${name}`);
     return m[0];
   };
 

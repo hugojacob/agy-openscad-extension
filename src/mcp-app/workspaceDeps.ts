@@ -3,7 +3,7 @@
 // Licensed under the MIT License. See LICENSE for details.
 
 import { execFile } from 'node:child_process';
-import { readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -394,6 +394,18 @@ export async function collectProjectFontsAsync(
   return fonts;
 }
 
+const WDEPS_EXACT_FORBIDDEN_DIRS = new Set([
+  '/tmp',
+  '/private/tmp',
+  '/var',
+  '/private/var',
+  '/private/var/folders',
+  '/home',
+  '/users',
+]);
+const WDEPS_SENSITIVE_HOME_SUBDIRS = ['/.ssh', '/.aws', '/.gnupg', '/.config', '/.kube'];
+const WDEPS_MAX_LIBS_CONFIG_BYTES = 64 * 1024;
+
 function wdepsIsForbiddenLibraryRoot(realDir: string): boolean {
   if (dirname(realDir) === realDir) {
     return true;
@@ -407,13 +419,19 @@ function wdepsIsForbiddenLibraryRoot(realDir: string): boolean {
   ) {
     return false;
   }
+  if (WDEPS_EXACT_FORBIDDEN_DIRS.has(normalized) || /^[a-z]:\/users$/.test(normalized)) {
+    return true;
+  }
+  if (normalized === '/root' || normalized.startsWith('/root/')) {
+    return true;
+  }
   for (const forbidden of WDEPS_FORBIDDEN_OS_ROOTS) {
     if (normalized === forbidden || normalized.startsWith(`${forbidden}/`)) {
       return true;
     }
   }
-  // Reject bare Windows drive system directories (e.g. C:/Windows)
-  if (/^[a-z]:\/windows(?:\/|$)/.test(normalized)) {
+  // Reject bare Windows drive system directories (e.g. C:/Windows, C:/ProgramData)
+  if (/^[a-z]:\/(?:windows|programdata)(?:\/|$)/.test(normalized)) {
     return true;
   }
   const home = homedir();
@@ -421,6 +439,12 @@ function wdepsIsForbiddenLibraryRoot(realDir: string): boolean {
     const normHome = home.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
     if (normalized === normHome) {
       return true;
+    }
+    for (const sub of WDEPS_SENSITIVE_HOME_SUBDIRS) {
+      const sensitivePrefix = `${normHome}${sub}`;
+      if (normalized === sensitivePrefix || normalized.startsWith(`${sensitivePrefix}/`)) {
+        return true;
+      }
     }
   }
   return false;
@@ -438,6 +462,22 @@ async function wdepsReadWorkspaceLibsConfig(
   const cfgPath = join(workspaceRoot, '.openscad-libs.json');
   let rawText: string;
   try {
+    const st = await lstat(cfgPath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      logger.warn('Ignoring non-regular or symlinked .openscad-libs.json', {
+        component: 'workspaceDeps',
+        file: cfgPath,
+      });
+      return [];
+    }
+    if (st.size > WDEPS_MAX_LIBS_CONFIG_BYTES) {
+      logger.warn('Ignoring oversized .openscad-libs.json configuration', {
+        component: 'workspaceDeps',
+        file: cfgPath,
+        size: st.size,
+      });
+      return [];
+    }
     rawText = await readFile(cfgPath, 'utf8');
   } catch {
     return [];
@@ -486,7 +526,7 @@ async function wdepsReadWorkspaceLibsConfig(
  *   1. `OPENSCADPATH` environment variable
  *   2. Workspace `.openscad-libs.json` (optional, confined within workspace root)
  *   3. `${PLUGIN_DATA}/libraries`
- *   4. Workspace `libraries/` and `vendor/`
+ *   4. Workspace `libraries/` and `vendor/` (strictly confined within workspace root)
  *   5. Standard OS OpenSCAD library paths
  */
 export async function discoverLibraryRootsAsync(
@@ -532,7 +572,7 @@ export async function discoverLibraryRootsAsync(
     candidates.push({ rawPath: join(pluginData, 'libraries'), source: 'plugin_data' });
   }
 
-  // 4. Workspace libraries/ and vendor/
+  // 4. Workspace libraries/ and vendor/ (strictly confined inside canonicalWorkspace)
   if (canonicalWorkspace) {
     candidates.push({ rawPath: join(canonicalWorkspace, 'libraries'), source: 'workspace' });
     candidates.push({ rawPath: join(canonicalWorkspace, 'vendor'), source: 'workspace' });
@@ -568,7 +608,19 @@ export async function discoverLibraryRootsAsync(
   const seenRealRoots = new Set<string>();
   for (const cand of candidates) {
     try {
-      const realDir = await realpath(resolve(cand.rawPath));
+      const resolvedRaw = resolve(cand.rawPath);
+      const realDir = await realpath(resolvedRaw);
+      if (cand.source === 'workspace' && canonicalWorkspace) {
+        const contained = await isWithinRealRootAsync(canonicalWorkspace, realDir);
+        if (!contained) {
+          logger.warn('Ignoring workspace library directory escaping workspace root', {
+            component: 'workspaceDeps',
+            source: cand.source,
+            path: resolvedRaw,
+          });
+          continue;
+        }
+      }
       if (seenRealRoots.has(realDir)) {
         continue;
       }
@@ -668,7 +720,17 @@ export async function collectExternalLibraryFilesAsync(
       includeOsDefaults: options.includeOsDefaults,
       logger: options.logger,
     }));
-  const roots = rawRoots.filter((r) => !wdepsIsForbiddenLibraryRoot(r.path));
+  const roots: DiscoveredLibraryRoot[] = [];
+  for (const r of rawRoots) {
+    try {
+      const realRoot = await realpath(resolve(r.path));
+      if (!wdepsIsForbiddenLibraryRoot(realRoot)) {
+        roots.push({ path: realRoot, source: r.source });
+      }
+    } catch {
+      // Unresolvable caller-supplied root; skip safely
+    }
+  }
 
   if (roots.length === 0) {
     return { libraryFiles: [], libraryRootsUsed: [], warnings: [], totalBytes: 0 };
