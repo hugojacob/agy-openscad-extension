@@ -95,16 +95,18 @@ async function handleDeferredMeshLookup(
   if (iterMatch) {
     const [, iterModelKey, iterId] = iterMatch;
     if (VALID_MODEL_KEY_RE.test(iterModelKey) && isValidIterationId(iterId)) {
+      const resolvedAbsEntry = await sctx.resolveAuthorizedEntryPathAsync(iterModelKey, undefined);
       const storeHandle = await sctx.resolveIterationStoreForModelAsync({
+        absEntry: resolvedAbsEntry,
         modelKey: iterModelKey,
         ensureGit: false,
       });
-      const resolvedAbsEntry = sctx.resolveAuthorizedEntryPath(iterModelKey, undefined);
       const resolved = await serverResolvePersistedIterationMesh(iterModelKey, iterId, {
         store: storeHandle.store,
         loadIterationAsync: storeHandle.loadIterationAsync,
         absEntry: resolvedAbsEntry,
         workspaceRoot: storeHandle.workspaceRoot,
+        logger: sctx.logger,
         timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
         rpcRequestId: id,
       });

@@ -136,6 +136,7 @@ export async function serverExecuteDiffComputation(params: {
   supersedeKey?: string;
   requestKey?: string;
   rpcRequestId?: string | number;
+  serverContext?: ServerContext;
 }): Promise<DiffComputationOutcome> {
   if (params.mode === '3d') {
     await new Promise<void>((resolveTick) => setImmediate(resolveTick));
@@ -160,7 +161,7 @@ export async function serverExecuteDiffComputation(params: {
       };
     }
 
-    const pool = getWasmPool();
+    const pool = params.serverContext ? params.serverContext.getWasmPool() : getWasmPool();
     let csgRes = await computeThreeWayMeshDiff(pool, params.beforeText, params.afterText, {
       backend: params.backend,
       timeoutMs: params.timeoutMs,
@@ -348,7 +349,8 @@ export async function serverExecuteDiffComputation(params: {
     };
   }
 
-  const svgRes = await computeTwoWaySvgDiff(getWasmPool(), params.beforeText, params.afterText, {
+  const svgPool = params.serverContext ? params.serverContext.getWasmPool() : getWasmPool();
+  const svgRes = await computeTwoWaySvgDiff(svgPool, params.beforeText, params.afterText, {
     backend: params.backend,
     timeoutMs: params.timeoutMs,
     supersedeKey: params.supersedeKey,
@@ -526,7 +528,7 @@ export async function evaluateScadDiff(params: {
       };
     }
 
-    const pool = getWasmPool();
+    const pool = ctx.getWasmPool();
     const renderGroupId = pool.createSupersedeGroupId();
     if (params.supersedeKey) {
       pool.supersede(params.supersedeKey, renderGroupId);
@@ -674,6 +676,7 @@ export async function evaluateScadDiff(params: {
       supersedeKey: params.supersedeKey,
       requestKey: params.requestKey,
       rpcRequestId: params.rpcRequestId,
+      serverContext: ctx,
     });
 
     const durationMs = Math.round(performance.now() - start);
@@ -723,6 +726,9 @@ export async function evaluateScadDiff(params: {
     const modelIdentity = computeModelKey({ filePath: absEntry, displayName });
     let readOnlyTimeline: TimelineMetadata | undefined;
     let readOnlyStore: ReturnType<ServerContext['getIterationStore']> | undefined;
+    let readOnlyLoadIterationAsync:
+      | Awaited<ReturnType<ServerContext['resolveIterationStoreForModelAsync']>>['loadIterationAsync']
+      | undefined;
     let toDescription: string | undefined;
     let matchingCurrentIterId: string | undefined;
     try {
@@ -733,6 +739,7 @@ export async function evaluateScadDiff(params: {
         ensureGit: false,
       });
       readOnlyStore = storeHandle.store;
+      readOnlyLoadIterationAsync = storeHandle.loadIterationAsync;
       const existingIters = await storeHandle.store.listIterationsAsync(modelIdentity.modelKey);
       if (existingIters.length > 0) {
         const latestRecorded = existingIters[existingIters.length - 1];
@@ -886,6 +893,7 @@ export async function evaluateScadDiff(params: {
             inlineMeshes: { git_head: headText },
             inlineSources: { git_head: headSource },
             store: readOnlyStore,
+            loadIterationAsync: readOnlyLoadIterationAsync,
           });
           htmlTimeline = {
             ...readOnlyTimeline,
@@ -1151,18 +1159,27 @@ export async function serverLoadIterationOperand(params: {
     };
   }
 
+  const effectiveFiles =
+    loaded.files.length > 0
+      ? loaded.files
+      : loaded.sourceCode
+        ? [{ path: loaded.entryFile || 'main.scad', content: loaded.sourceCode, encoding: 'utf8' as const }]
+        : [];
+
   const iterWsRoot = params.absEntry
-    ? await resolveWorkspaceRootAsync(params.absEntry).catch(() => dirname(params.absEntry!))
-    : process.env.OPENSCAD_WORKSPACE_ROOT;
+    ? await resolveWorkspaceRootAsync(params.absEntry).catch(
+        () => storeHandle.workspaceRoot ?? dirname(params.absEntry!)
+      )
+    : (storeHandle.workspaceRoot ?? process.env.OPENSCAD_WORKSPACE_ROOT);
   const [iterExtLibs, iterProjectFonts] = await Promise.all([
-    collectExternalLibraryFilesAsync(loaded.files, iterWsRoot),
+    collectExternalLibraryFilesAsync(effectiveFiles, iterWsRoot, { logger: sctx.logger }),
     iterWsRoot
       ? collectProjectFontsAsync(iterWsRoot, params.absEntry ? dirname(params.absEntry) : undefined)
       : Promise.resolve([]),
   ]);
 
   const rendered = await serverRenderOffWith2dFallback({
-    files: loaded.files,
+    files: effectiveFiles,
     entryFile: loaded.entryFile,
     backend: loaded.backend,
     overrides: loaded.overrides,
@@ -1246,7 +1263,7 @@ export async function serverLoadIterationOperand(params: {
     logs: rendered.result.logs,
     depsSha256: loaded.summary.depsSha256,
     dataText,
-    files: loaded.files,
+    files: effectiveFiles,
     entryFile: loaded.entryFile,
     libraryFiles: iterExtLibs.libraryFiles,
     projectFonts: iterProjectFonts,

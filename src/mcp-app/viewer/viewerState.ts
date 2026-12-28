@@ -123,8 +123,13 @@ export const vstate: ViewerState = {
   viewerIterationPayloadCache: new Map(),
   viewerDiffPayloadCache: new Map(),
   isExportingStl: false,
+  canMutateHistory: false,
   migratingHistoryModelKeys: new Set(),
+  failedMigrationModelKeys: new Set(),
+  pinPersistNoticeModelKeys: new Set(),
   activeMigrationModelKey: null,
+  lastRenderedFileMesh: null,
+  fileOpenHydrateToken: 0,
   pendingExternalPinTransition: false,
 };
 
@@ -305,6 +310,19 @@ export function renderConsoleLogs(logs: LogEntry[], extraError?: string): void {
   }
   vdom.consoleBadge.textContent = String(issues);
   vdom.consoleBadge.classList.toggle('hidden', issues === 0);
+}
+
+export function appendConsoleLog(entry: LogEntry): void {
+  const row = document.createElement('div');
+  row.className = `log-row log-${entry.severity}`;
+  row.textContent = entry.message;
+  vdom.consoleBody.appendChild(row);
+  if (entry.severity === 'error' || entry.severity === 'warning') {
+    const prev = Number.parseInt(vdom.consoleBadge.textContent || '0', 10) || 0;
+    const next = prev + 1;
+    vdom.consoleBadge.textContent = String(next);
+    vdom.consoleBadge.classList.remove('hidden');
+  }
 }
 
 export function syncDrawerWorkspaceLayout(): void {

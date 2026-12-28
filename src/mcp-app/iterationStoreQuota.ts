@@ -253,7 +253,7 @@ export function enforceIterationStoreDiskQuotaSync(
       evictedMeshes++;
     }
 
-    // Phase 2: Fallback whole-iteration eviction if bundles alone still exceed maxTotalBytes
+    // Phase 2: Fallback eviction if bundles/snapshots still exceed maxTotalBytes
     if (totalBytes > cfg.maxTotalBytes) {
       const iterCandidates: Array<{ state: QuotaLoadedModelState; meta: StoredIterationMeta }> = [];
       for (const state of models.values()) {
@@ -280,6 +280,15 @@ export function enforceIterationStoreDiskQuotaSync(
           state.modelDir,
           meta.meshFileName
         );
+        if (cfg.meshSubdir === 'cache') {
+          // Git-backed .openscad_history: only evict untracked local per-iter snapshots;
+          // never delete committed items/*.bundle.json or manifest entries.
+          if (isValidIterationId(meta.id)) {
+            freed += iterStoreSafeRemoveDir(cfg.realRoot, join(state.itemsDir, meta.id));
+          }
+          totalBytes = Math.max(0, totalBytes - freed);
+          continue;
+        }
         if (meta.bundleFileName && ITERATION_SAFE_FILENAME_RE.test(meta.bundleFileName)) {
           freed += iterStoreSafeUnlink(cfg.realRoot, join(state.itemsDir, meta.bundleFileName));
         }
@@ -508,6 +517,15 @@ export async function enforceIterationStoreDiskQuotaAsync(
           state.modelDir,
           meta.meshFileName
         );
+        if (cfg.meshSubdir === 'cache') {
+          // Git-backed .openscad_history: only evict untracked local per-iter snapshots;
+          // never delete committed items/*.bundle.json or manifest entries.
+          if (isValidIterationId(meta.id)) {
+            freed += await iterStoreSafeRemoveDirAsync(cfg.realRoot, join(state.itemsDir, meta.id));
+          }
+          totalBytes = Math.max(0, totalBytes - freed);
+          continue;
+        }
         if (meta.bundleFileName && ITERATION_SAFE_FILENAME_RE.test(meta.bundleFileName)) {
           freed += await iterStoreSafeUnlinkAsync(
             cfg.realRoot,

@@ -71,6 +71,7 @@ import {
   loadIterationById,
   loadIterationDiff,
   setCheckoutProgressBanner,
+  setHistoryMigrationBanner,
   syncTimelineFromPayload,
   updateCheckoutRestoreButtonState,
 } from './viewer/viewerTimelineActions.ts';
@@ -157,6 +158,7 @@ registerViewerHooks({
   renderTimelineBar,
   requestServerRender,
   setCheckoutProgressBanner,
+  setHistoryMigrationBanner,
   setCustomizerDrawerOpen,
   setMeasureModeEnabled,
   setPinModeEnabled,
@@ -218,6 +220,9 @@ function disposeViewer(): void {
   if (vstate.pinsSaveTimer) clearTimeout(vstate.pinsSaveTimer);
   if (vstate.customizerDebounce) clearTimeout(vstate.customizerDebounce);
   if (vstate.vcToastTimer) clearTimeout(vstate.vcToastTimer);
+  vstate.lastRenderedFileMesh = null;
+  vstate.failedMigrationModelKeys.clear();
+  vstate.pinPersistNoticeModelKeys.clear();
   viewerEventsAbort.abort();
   viewerRpc.dispose();
   resizeObserver.disconnect();

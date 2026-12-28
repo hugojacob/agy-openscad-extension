@@ -150,6 +150,20 @@ export function clearViewerRevisionCaches(): void {
   vstate.viewerDiffPayloadCache.clear();
 }
 
+export function evictViewerPayloadCachesForModel(modelKey: string): void {
+  const prefix = `${modelKey}:`;
+  for (const key of Array.from(vstate.viewerIterationPayloadCache.keys())) {
+    if (key.startsWith(prefix)) {
+      vstate.viewerIterationPayloadCache.delete(key);
+    }
+  }
+  for (const key of Array.from(vstate.viewerDiffPayloadCache.keys())) {
+    if (key.startsWith(prefix)) {
+      vstate.viewerDiffPayloadCache.delete(key);
+    }
+  }
+}
+
 export function getNormalizedSelectionIndices(sel: TimelineSelection | null): { fromIdx: number; toIdx: number } {
   if (!sel || vstate.timelineIterations.length === 0) {
     const last = Math.max(0, vstate.timelineIterations.length - 1);

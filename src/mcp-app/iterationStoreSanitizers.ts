@@ -441,25 +441,38 @@ export function iterStoreSanitizeMetaEntry(raw: unknown): StoredIterationMeta | 
 
 export function iterStoreParseManifestRecord(
   modelKey: string,
-  parsed: unknown
+  parsed: unknown,
+  options?: { allowMismatchedModelKey?: boolean }
 ): StoredModelManifest | null {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     return null;
   }
   const rec = parsed as Record<string, unknown>;
-  if (rec.schemaVersion !== 1 || rec.modelKey !== modelKey) {
+  if (rec.schemaVersion !== 1) {
     return null;
   }
+  if (!options?.allowMismatchedModelKey && rec.modelKey !== modelKey) {
+    return null;
+  }
+  const effectiveModelKey =
+    typeof rec.modelKey === 'string' && /^[0-9a-f]{64}$/.test(rec.modelKey)
+      ? rec.modelKey
+      : modelKey;
   const rawIters = Array.isArray(rec.iterations) ? rec.iterations : [];
-  const iterations: StoredIterationMeta[] = [];
-  let maxIdx = 0;
+  const byId = new Map<string, StoredIterationMeta>();
   for (const item of rawIters) {
     const sanitized = iterStoreSanitizeMetaEntry(item);
     if (sanitized) {
-      iterations.push(sanitized);
-      if (sanitized.index > maxIdx) {
-        maxIdx = sanitized.index;
-      }
+      byId.set(sanitized.id, sanitized);
+    }
+  }
+  const iterations = [...byId.values()].sort(
+    (a, b) => a.index - b.index || a.timestamp - b.timestamp || a.id.localeCompare(b.id)
+  );
+  let maxIdx = 0;
+  for (const it of iterations) {
+    if (it.index > maxIdx) {
+      maxIdx = it.index;
     }
   }
   const rawNextIndex =
@@ -467,28 +480,56 @@ export function iterStoreParseManifestRecord(
       ? Math.floor(rec.nextIndex)
       : 1;
   const nextIndex = Math.max(1, rawNextIndex, maxIdx + 1);
-  const canonicalId =
-    typeof rec.canonicalId === 'string' && rec.canonicalId.length > 0
-      ? rec.canonicalId
-      : `inline:${modelKey}`;
-  const displayName =
-    typeof rec.displayName === 'string' && rec.displayName.trim().length > 0
-      ? rec.displayName.trim()
-      : 'model.scad';
   const filePath =
     typeof rec.filePath === 'string' && rec.filePath.trim().length > 0
       ? rec.filePath.trim()
       : undefined;
+  const canonicalId =
+    typeof rec.canonicalId === 'string' && rec.canonicalId.length > 0
+      ? rec.canonicalId
+      : filePath
+        ? `file:${filePath}`
+        : `inline:${effectiveModelKey}`;
+  const displayName =
+    typeof rec.displayName === 'string' && rec.displayName.trim().length > 0
+      ? rec.displayName.trim()
+      : 'model.scad';
+  const workspaceRelPath =
+    typeof rec.workspaceRelPath === 'string'
+      ? (iterStoreNormalizeExternalRelPath(rec.workspaceRelPath) ?? undefined)
+      : undefined;
+  let migratedFromModelKeys: string[] | undefined;
+  if (Array.isArray(rec.migratedFromModelKeys)) {
+    const seenKeys = new Set<string>();
+    const cleanKeys: string[] = [];
+    for (const rawKey of rec.migratedFromModelKeys) {
+      if (
+        typeof rawKey === 'string' &&
+        /^[0-9a-f]{64}$/.test(rawKey) &&
+        rawKey !== effectiveModelKey &&
+        !seenKeys.has(rawKey)
+      ) {
+        seenKeys.add(rawKey);
+        cleanKeys.push(rawKey);
+        if (cleanKeys.length >= 16) break;
+      }
+    }
+    if (cleanKeys.length > 0) {
+      migratedFromModelKeys = cleanKeys;
+    }
+  }
   const isInline = typeof rec.isInline === 'boolean' ? rec.isInline : !filePath;
   const updatedAt =
     typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0;
 
   return {
     schemaVersion: 1,
-    modelKey,
+    modelKey: effectiveModelKey,
     canonicalId,
     displayName,
     ...(filePath ? { filePath } : {}),
+    ...(workspaceRelPath ? { workspaceRelPath } : {}),
+    ...(migratedFromModelKeys ? { migratedFromModelKeys } : {}),
     isInline,
     nextIndex,
     updatedAt,
@@ -506,4 +547,71 @@ export function iterStorePinContentSignature(pin: SpatialPin): string {
     pin.iterationId ?? '',
     pin.diffRole ?? '',
   ]);
+}
+
+export function iterStoreExtractSignificantLines(normalizedSource: string | null): Set<string> {
+  if (!normalizedSource) return new Set();
+  return new Set(
+    normalizedSource
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.length > 2)
+  );
+}
+
+export function iterStoreScoreSourceMatch(
+  normalizedSource: string,
+  targetLines: ReadonlySet<string>,
+  candidateRaw: string,
+  isLatest: boolean
+): { bonus: number; matched: boolean } {
+  const cand = candidateRaw.replace(/\r\n/g, '\n');
+  if (cand === normalizedSource) {
+    return { bonus: isLatest ? 100 : 60, matched: true };
+  }
+  if (cand.replace(/\s+/g, ' ').trim() === normalizedSource.replace(/\s+/g, ' ').trim()) {
+    return { bonus: isLatest ? 85 : 55, matched: true };
+  }
+  if (targetLines.size >= 3) {
+    const candLines = new Set(
+      cand
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l.length > 2)
+    );
+    if (candLines.size >= 3) {
+      let inter = 0;
+      for (const l of targetLines) {
+        if (candLines.has(l)) inter++;
+      }
+      const union = targetLines.size + candLines.size - inter;
+      if (union > 0 && inter / union >= 0.45) {
+        return { bonus: isLatest ? 45 : 35, matched: true };
+      }
+    }
+  }
+  return { bonus: 0, matched: false };
+}
+
+/**
+ * Shared `clearedAt` tombstone check: returns true only when a migration marker records
+ * a clear for the target workspace (or globally when no workspace is specified) AND the
+ * source manifest has not been updated after `clearedAt`.
+ */
+export function iterStoreIsMarkerClearedFor(
+  marker: { clearedAt?: number; migratedToWorkspaceRoot?: string } | null | undefined,
+  sourceUpdatedAt: number,
+  targetWorkspaceRoot?: string
+): boolean {
+  if (!marker || marker.clearedAt === undefined) {
+    return false;
+  }
+  if (
+    targetWorkspaceRoot &&
+    marker.migratedToWorkspaceRoot &&
+    marker.migratedToWorkspaceRoot !== targetWorkspaceRoot
+  ) {
+    return false;
+  }
+  return sourceUpdatedAt <= marker.clearedAt;
 }

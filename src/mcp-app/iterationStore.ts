@@ -38,12 +38,15 @@ import {
   iterStoreAssertWithinRealRootAsync,
   iterStoreEnsureSafeRootDir,
   iterStoreGunzipAsync,
-  iterStoreIsRegularFile,
   iterStoreMeasureDirBytes,
   iterStoreMetaToSummaryAsync,
   iterStoreMetaToSummarySync,
+  iterStoreReadBundleSourceCodeAsync,
+  iterStoreReadBundleSourceCodeSync,
   iterStoreReadManifestAsync,
   iterStoreReadManifestSync,
+  iterStoreReadMigrationMarkerAsync,
+  iterStoreReadMigrationMarkerSync,
   iterStoreReadPinsAsync,
   iterStoreReadPinsSync,
   iterStoreReadTextOrGzipAsync,
@@ -57,14 +60,27 @@ import {
   iterStoreWriteExternalFilesAsync,
   iterStoreWriteFileAtomic,
   iterStoreWriteFileAtomicAsync,
+  iterStoreWriteMigrationMarkerAsync,
   iterStoreWritePinsAsync,
   iterStoreWritePinsSync,
   resolveIterationStoreDir,
 } from './iterationStoreFs.ts';
 import {
+  findRelocatedModelCandidatesImpl,
+  mergeModelFromSourceStoreImpl,
+  migrateLegacyParameterMetadataImpl,
+  migrateModelFromLegacyStoreImpl,
+  rekeyModelDirectoryImpl,
+  upgradeModelStoreInPlaceImpl,
+  type IterMigGitHydrateFn,
+  type IterMigRelocatedCandidate,
+} from './iterationStoreMigrate.ts';
+import {
+  iterStoreExtractSignificantLines,
   iterStoreParseEnvInt,
   iterStoreSanitizeLogs,
   iterStoreSanitizeOverrides,
+  iterStoreScoreSourceMatch,
   sanitizePersistedPins,
 } from './iterationStoreSanitizers.ts';
 import {
@@ -77,23 +93,24 @@ import {
   isValidIterationId,
   isValidModelKey,
   type ExternalIterationFileRef,
+  type HistoryStoreConversionResult,
   type IterationDiffContextItem,
   type IterationStoreConfig,
   type IterationStoreOptions,
   type LegacyParameterMigrationResult,
   type LoadedIterationRecord,
+  type MigratedIterationSnapshot,
   type RecordIterationInput,
   type RecordIterationResult,
   type ResolvedModelIdentity,
   type StoredIterationMeta,
   type StoredModelInfo,
   type StoredModelManifest,
+  type StoredModelMigrationMarker,
 } from './iterationStoreTypes.ts';
 import {
   cacheIterationMeshAsyncImpl,
   cacheIterationMeshSyncImpl,
-  migrateLegacyParameterMetadataImpl,
-  migrateModelFromLegacyStoreImpl,
   recordIterationAsyncImpl,
   recordIterationSyncImpl,
 } from './iterationStoreWrite.ts';
@@ -112,15 +129,27 @@ export {
 
 export type {
   ExternalIterationFileRef,
+  HistoryStoreConversionResult,
   IterationDiffContextItem,
   IterationStoreOptions,
+  IterMigGitHydrateFn,
+  IterMigRelocatedCandidate,
   LegacyParameterMigrationResult,
   LoadedIterationRecord,
+  MigratedIterationSnapshot,
   RecordIterationInput,
   RecordIterationResult,
   ResolvedModelIdentity,
   StoredModelInfo,
+  StoredModelMigrationMarker,
 };
+
+export interface DisplayNameMatchResult {
+  model: StoredModelInfo;
+  score: number;
+  matchedBySource: boolean;
+  updatedAt: number;
+}
 
 export class IterationStore {
   private readonly storageRoot: string;
@@ -241,38 +270,19 @@ export class IterationStore {
     return next;
   }
 
-  private readBundleSourceCodeSync(itemsDir: string, meta: StoredIterationMeta): string | undefined {
-    if (!meta.bundleFileName || !ITERATION_SAFE_FILENAME_RE.test(meta.bundleFileName)) {
-      return undefined;
-    }
-    const bundlePath = join(itemsDir, meta.bundleFileName);
-    if (!iterStoreIsRegularFile(this.realRoot, bundlePath)) {
-      return undefined;
-    }
-    try {
-      const parsed = JSON.parse(iterStoreReadTextOrGzipSync(bundlePath)) as Record<string, unknown>;
-      if (typeof parsed?.sourceCode === 'string') {
-        return parsed.sourceCode;
-      }
-      const entryFile =
-        typeof parsed?.entryFile === 'string' && parsed.entryFile.trim().length > 0
-          ? parsed.entryFile
-          : meta.entryFile;
-      const hydrated = iterStoreResolveExternalFilesSync({
-        realRoot: this.realRoot,
-        modelDir: join(itemsDir, '..'),
-        itemsDir,
-        iterationId: meta.id,
-        entryFile,
-        parsed,
-        allowSourceFallback: true,
-      });
-      return hydrated.missingExternalFiles.length === 0 || hydrated.sourceCode.length > 0
-        ? hydrated.sourceCode
-        : undefined;
-    } catch {
-      return undefined;
-    }
+  private readBundleSourceCodeSync(
+    modelDir: string,
+    itemsDir: string,
+    meta: StoredIterationMeta,
+    allowSourceFallback: boolean
+  ): string | undefined {
+    return iterStoreReadBundleSourceCodeSync(
+      this.realRoot,
+      modelDir,
+      itemsDir,
+      meta,
+      allowSourceFallback
+    );
   }
 
   recordIteration(input: RecordIterationInput): RecordIterationResult {
@@ -342,9 +352,12 @@ export class IterationStore {
     return count;
   }
 
-  async migrateLegacyParameterMetadata(modelKey: string): Promise<LegacyParameterMigrationResult> {
+  async migrateLegacyParameterMetadata(
+    modelKey: string,
+    options?: { hydrateFromGitAsync?: IterMigGitHydrateFn }
+  ): Promise<LegacyParameterMigrationResult> {
     this.assertModelKey(modelKey);
-    return await migrateLegacyParameterMetadataImpl(this.getConfig(), modelKey);
+    return await migrateLegacyParameterMetadataImpl(this.getConfig(), modelKey, options);
   }
 
   getModelInfo(modelKey: string): StoredModelInfo | null {
@@ -385,104 +398,6 @@ export class IterationStore {
     options?: { requireSourceMatch?: boolean }
   ): StoredModelInfo | null {
     const trimmed = typeof displayName === 'string' ? displayName.trim() : '';
-    if (!trimmed) {
-      return null;
-    }
-    const targetBase = basename(trimmed);
-    if (!targetBase || targetBase === '.' || targetBase === '..') {
-      return null;
-    }
-    const targetLower = targetBase.toLowerCase();
-    const normalizedSource =
-      typeof sourceCode === 'string' && sourceCode.length > 0
-        ? sourceCode.replace(/\r\n/g, '\n')
-        : null;
-    if (options?.requireSourceMatch && normalizedSource === null) {
-      return null;
-    }
-
-    let entries: Dirent[];
-    try {
-      entries = readdirSync(this.realRoot, { withFileTypes: true });
-    } catch {
-      return null;
-    }
-
-    let best: { score: number; updatedAt: number; manifest: StoredModelManifest } | null = null;
-
-    for (const entry of entries) {
-      if (entry.isSymbolicLink() || !entry.isDirectory() || !isValidModelKey(entry.name)) {
-        continue;
-      }
-      const manifest = iterStoreReadManifestSync(this.realRoot, entry.name);
-      if (!manifest || manifest.iterations.length === 0) {
-        continue;
-      }
-      const candidateBase = basename(manifest.displayName || '');
-      if (!candidateBase) {
-        continue;
-      }
-      const exactName = candidateBase === targetBase;
-      const ciName = !exactName && candidateBase.toLowerCase() === targetLower;
-      if (!exactName && !ciName) {
-        continue;
-      }
-
-      let score = exactName ? 20 : 10;
-      if (!manifest.isInline) {
-        score += 5;
-      }
-
-      let matchedSource = false;
-      if (normalizedSource !== null) {
-        const itemsDir = this.getItemsDir(this.getModelDir(manifest.modelKey));
-        const checkStart = Math.max(0, manifest.iterations.length - 5);
-        for (let i = manifest.iterations.length - 1; i >= checkStart; i--) {
-          const meta = manifest.iterations[i];
-          const bundleSource = this.readBundleSourceCodeSync(itemsDir, meta);
-          if (
-            typeof bundleSource === 'string' &&
-            bundleSource.replace(/\r\n/g, '\n') === normalizedSource
-          ) {
-            score += i === manifest.iterations.length - 1 ? 100 : 60;
-            matchedSource = true;
-            break;
-          }
-        }
-      }
-      if (options?.requireSourceMatch && !matchedSource) {
-        continue;
-      }
-
-      if (
-        !best ||
-        score > best.score ||
-        (score === best.score && manifest.updatedAt > best.updatedAt)
-      ) {
-        best = { score, updatedAt: manifest.updatedAt, manifest };
-      }
-    }
-
-    if (!best) {
-      return null;
-    }
-    const m = best.manifest;
-    return {
-      modelKey: m.modelKey,
-      canonicalId: m.canonicalId,
-      displayName: m.displayName,
-      ...(m.filePath ? { filePath: m.filePath } : {}),
-      isInline: m.isInline,
-      nextIndex: m.nextIndex,
-    };
-  }
-
-  async findModelByDisplayNameAsync(
-    displayName: string,
-    sourceCode?: string,
-    options?: { requireSourceMatch?: boolean }
-  ): Promise<StoredModelInfo | null> {
-    const trimmed = typeof displayName === 'string' ? displayName.trim() : '';
     if (!trimmed) return null;
     const targetBase = basename(trimmed);
     if (!targetBase || targetBase === '.' || targetBase === '..') return null;
@@ -492,10 +407,11 @@ export class IterationStore {
         ? sourceCode.replace(/\r\n/g, '\n')
         : null;
     if (options?.requireSourceMatch && normalizedSource === null) return null;
+    const targetLines = iterStoreExtractSignificantLines(normalizedSource);
 
     let entries: Dirent[];
     try {
-      entries = await readdir(this.realRoot, { withFileTypes: true });
+      entries = readdirSync(this.realRoot, { withFileTypes: true });
     } catch {
       return null;
     }
@@ -505,8 +421,11 @@ export class IterationStore {
       if (entry.isSymbolicLink() || !entry.isDirectory() || !isValidModelKey(entry.name)) {
         continue;
       }
-      const manifest = await iterStoreReadManifestAsync(this.realRoot, entry.name);
+      const manifest = iterStoreReadManifestSync(this.realRoot, entry.name);
       if (!manifest || manifest.iterations.length === 0) continue;
+      const marker = iterStoreReadMigrationMarkerSync(this.realRoot, entry.name);
+      if (marker?.clearedAt !== undefined && manifest.updatedAt <= marker.clearedAt) continue;
+
       const candidateBase = basename(manifest.displayName || '');
       if (!candidateBase) continue;
       const exactName = candidateBase === targetBase;
@@ -518,15 +437,39 @@ export class IterationStore {
 
       let matchedSource = false;
       if (normalizedSource !== null) {
-        const checkStart = Math.max(0, manifest.iterations.length - 5);
-        for (let i = manifest.iterations.length - 1; i >= checkStart; i--) {
-          const loaded = await this.getIterationAsync(manifest.modelKey, manifest.iterations[i].id);
-          if (loaded && loaded.sourceCode.replace(/\r\n/g, '\n') === normalizedSource) {
-            score += i === manifest.iterations.length - 1 ? 100 : 60;
-            matchedSource = true;
+        const modelDir = this.getModelDir(manifest.modelKey);
+        const itemsDir = this.getItemsDir(modelDir);
+        let latestOkIdx = -1;
+        for (let k = manifest.iterations.length - 1; k >= 0; k--) {
+          if (manifest.iterations[k].status === 'ok') {
+            latestOkIdx = k;
             break;
           }
         }
+        let bestBonus = 0;
+        for (let i = manifest.iterations.length - 1; i >= 0; i--) {
+          const meta = manifest.iterations[i];
+          const bundleSource = this.readBundleSourceCodeSync(
+            modelDir,
+            itemsDir,
+            meta,
+            i === latestOkIdx
+          );
+          if (typeof bundleSource === 'string' && bundleSource.length > 0) {
+            const scored = iterStoreScoreSourceMatch(
+              normalizedSource,
+              targetLines,
+              bundleSource,
+              i === manifest.iterations.length - 1
+            );
+            if (scored.matched && scored.bonus > bestBonus) {
+              bestBonus = scored.bonus;
+              matchedSource = true;
+              if (bestBonus >= 100) break;
+            }
+          }
+        }
+        score += bestBonus;
       }
       if (options?.requireSourceMatch && !matchedSource) continue;
 
@@ -549,6 +492,134 @@ export class IterationStore {
       isInline: m.isInline,
       nextIndex: m.nextIndex,
     };
+  }
+
+  async findModelMatchByDisplayNameAsync(
+    displayName: string,
+    sourceCode?: string,
+    options?: { requireSourceMatch?: boolean }
+  ): Promise<DisplayNameMatchResult | null> {
+    const trimmed = typeof displayName === 'string' ? displayName.trim() : '';
+    if (!trimmed) return null;
+    const targetBase = basename(trimmed);
+    if (!targetBase || targetBase === '.' || targetBase === '..') return null;
+    const targetLower = targetBase.toLowerCase();
+    const normalizedSource =
+      typeof sourceCode === 'string' && sourceCode.length > 0
+        ? sourceCode.replace(/\r\n/g, '\n')
+        : null;
+    if (options?.requireSourceMatch && normalizedSource === null) return null;
+    const targetLines = iterStoreExtractSignificantLines(normalizedSource);
+
+    let entries: Dirent[];
+    try {
+      entries = await readdir(this.realRoot, { withFileTypes: true });
+    } catch {
+      return null;
+    }
+
+    let best: {
+      score: number;
+      matchedBySource: boolean;
+      updatedAt: number;
+      manifest: StoredModelManifest;
+    } | null = null;
+
+    for (const entry of entries) {
+      if (entry.isSymbolicLink() || !entry.isDirectory() || !isValidModelKey(entry.name)) {
+        continue;
+      }
+      const manifest = await iterStoreReadManifestAsync(this.realRoot, entry.name);
+      if (!manifest || manifest.iterations.length === 0) continue;
+      const marker = await iterStoreReadMigrationMarkerAsync(this.realRoot, entry.name);
+      if (marker?.clearedAt !== undefined && manifest.updatedAt <= marker.clearedAt) continue;
+
+      const candidateBase = basename(manifest.displayName || '');
+      if (!candidateBase) continue;
+      const exactName = candidateBase === targetBase;
+      const ciName = !exactName && candidateBase.toLowerCase() === targetLower;
+      if (!exactName && !ciName) continue;
+
+      let score = exactName ? 20 : 10;
+      if (!manifest.isInline) score += 5;
+
+      let matchedBySource = false;
+      if (normalizedSource !== null) {
+        const modelDir = await iterStoreAssertWithinRealRootAsync(
+          this.realRoot,
+          join(this.realRoot, manifest.modelKey)
+        );
+        const itemsDir = await iterStoreAssertWithinRealRootAsync(
+          this.realRoot,
+          join(modelDir, 'items')
+        );
+        let latestOkIdx = -1;
+        for (let k = manifest.iterations.length - 1; k >= 0; k--) {
+          if (manifest.iterations[k].status === 'ok') {
+            latestOkIdx = k;
+            break;
+          }
+        }
+        let bestBonus = 0;
+        for (let i = manifest.iterations.length - 1; i >= 0; i--) {
+          const bundleSource = await iterStoreReadBundleSourceCodeAsync(
+            this.realRoot,
+            modelDir,
+            itemsDir,
+            manifest.iterations[i],
+            i === latestOkIdx
+          );
+          if (typeof bundleSource === 'string' && bundleSource.length > 0) {
+            const scored = iterStoreScoreSourceMatch(
+              normalizedSource,
+              targetLines,
+              bundleSource,
+              i === manifest.iterations.length - 1
+            );
+            if (scored.matched && scored.bonus > bestBonus) {
+              bestBonus = scored.bonus;
+              matchedBySource = true;
+              if (bestBonus >= 100) break;
+            }
+          }
+        }
+        score += bestBonus;
+      }
+      if (options?.requireSourceMatch && !matchedBySource) continue;
+
+      if (
+        !best ||
+        score > best.score ||
+        (score === best.score && manifest.updatedAt > best.updatedAt)
+      ) {
+        best = { score, matchedBySource, updatedAt: manifest.updatedAt, manifest };
+      }
+    }
+
+    if (!best) return null;
+    const m = best.manifest;
+    return {
+      model: {
+        modelKey: m.modelKey,
+        canonicalId: m.canonicalId,
+        displayName: m.displayName,
+        ...(m.filePath ? { filePath: m.filePath } : {}),
+        isInline: m.isInline,
+        nextIndex: m.nextIndex,
+      },
+      score: best.score,
+      matchedBySource: best.matchedBySource,
+      updatedAt: best.updatedAt,
+    };
+  }
+
+  async findModelByDisplayNameAsync(
+    displayName: string,
+    sourceCode?: string,
+    options?: { requireSourceMatch?: boolean }
+  ): Promise<StoredModelInfo | null> {
+    const match = await this.findModelMatchByDisplayNameAsync(displayName, sourceCode, options);
+    return match ? match.model : null;
   }
 
   getIteration(modelKey: string, iterationId: string): LoadedIterationRecord | null {
@@ -1172,10 +1243,12 @@ export class IterationStore {
       externalSources?: Record<string, { label: string; sourceCode: string }>;
       contextLines?: number;
       maxCharsPerDiff?: number;
+      loadIterationAsync?: (mKey: string, iterId: string) => Promise<LoadedIterationRecord | null>;
     }
   ): Promise<IterationDiffContextItem[]> {
     this.assertModelKey(modelKey);
     const manifest = await iterStoreReadManifestAsync(this.realRoot, modelKey);
+    const loadIter = options?.loadIterationAsync ?? ((m, id) => this.getIterationAsync(m, id));
 
     let resolvedTargetId = options?.targetIterationId?.trim() || '';
     let targetSource =
@@ -1192,7 +1265,7 @@ export class IterationStore {
           targetSource = externalTarget.sourceCode;
           targetLabel = targetLabel || externalTarget.label;
         } else if (isValidIterationId(resolvedTargetId)) {
-          const loadedTarget = await this.getIterationAsync(modelKey, resolvedTargetId);
+          const loadedTarget = await loadIter(modelKey, resolvedTargetId);
           if (loadedTarget) {
             targetSource = loadedTarget.sourceCode;
             targetLabel = targetLabel || loadedTarget.summary.label;
@@ -1200,7 +1273,7 @@ export class IterationStore {
         }
       } else if (manifest && manifest.iterations.length > 0) {
         const latestMeta = manifest.iterations[manifest.iterations.length - 1];
-        const loadedLatest = await this.getIterationAsync(modelKey, latestMeta.id);
+        const loadedLatest = await loadIter(modelKey, latestMeta.id);
         if (loadedLatest) {
           resolvedTargetId = loadedLatest.summary.id;
           targetSource = loadedLatest.sourceCode;
@@ -1230,7 +1303,7 @@ export class IterationStore {
         fromSource = ext.sourceCode;
         fromLabel = ext.label;
       } else if (isValidIterationId(iterId)) {
-        const loaded = await this.getIterationAsync(modelKey, iterId);
+        const loaded = await loadIter(modelKey, iterId);
         if (loaded) {
           fromSource = loaded.sourceCode;
           fromLabel = loaded.summary.label;
@@ -1341,10 +1414,84 @@ export class IterationStore {
     modelKey: string
   ): Promise<boolean> {
     this.assertModelKey(modelKey);
-    return await migrateModelFromLegacyStoreImpl(
-      this.getConfig(),
-      legacyStore.getConfig(),
-      modelKey
-    );
+    return await migrateModelFromLegacyStoreImpl(this.getConfig(), legacyStore.getConfig(), modelKey);
+  }
+
+  async upgradeModelInPlaceAsync(
+    modelKey: string,
+    options?: { workspaceRoot?: string; filePath?: string; hydrateFromGitAsync?: IterMigGitHydrateFn; backfillMissingParameters?: boolean }
+  ): Promise<HistoryStoreConversionResult> {
+    this.assertModelKey(modelKey);
+    return await upgradeModelStoreInPlaceImpl(this.getConfig(), modelKey, options);
+  }
+
+  async mergeModelFromStoreAsync(
+    sourceStore: IterationStore,
+    params: {
+      sourceModelKey: string;
+      targetModelKey: string;
+      targetIdentity?: ResolvedModelIdentity;
+      workspaceRoot?: string;
+      allowMergeIntoExisting?: boolean;
+    }
+  ): Promise<HistoryStoreConversionResult> {
+    this.assertModelKey(params.sourceModelKey);
+    this.assertModelKey(params.targetModelKey);
+    return await mergeModelFromSourceStoreImpl(this.getConfig(), sourceStore.getConfig(), params);
+  }
+
+  async findRelocatedModelCandidatesAsync(
+    identity: ResolvedModelIdentity,
+    workspaceRoot?: string
+  ): Promise<IterMigRelocatedCandidate[]> {
+    return await findRelocatedModelCandidatesImpl(this.getConfig(), identity, workspaceRoot);
+  }
+
+  async rekeyModelDirectoryAsync(
+    oldModelKey: string,
+    newIdentity: ResolvedModelIdentity,
+    workspaceRoot?: string
+  ): Promise<HistoryStoreConversionResult> {
+    return await rekeyModelDirectoryImpl(this.getConfig(), oldModelKey, newIdentity, workspaceRoot);
+  }
+
+  async readMigrationMarkerAsync(modelKey: string): Promise<StoredModelMigrationMarker | null> {
+    this.assertModelKey(modelKey);
+    return await iterStoreReadMigrationMarkerAsync(this.realRoot, modelKey);
+  }
+
+  async writeMigrationMarkerAsync(
+    modelKey: string,
+    marker: StoredModelMigrationMarker
+  ): Promise<void> {
+    this.assertModelKey(modelKey);
+    const modelDir = await iterStoreAssertWithinRealRootAsync(this.realRoot, join(this.realRoot, modelKey));
+    const lockPath = await iterStoreAssertWithinRealRootAsync(this.realRoot, join(modelDir, '.manifest.lock'));
+    await withAdvisoryFileLockAsync(lockPath, async () => {
+      await iterStoreWriteMigrationMarkerAsync(this.realRoot, modelKey, marker);
+    });
+  }
+
+  async getManifestMetaAsync(modelKey: string): Promise<StoredModelManifest | null> {
+    this.assertModelKey(modelKey);
+    return await iterStoreReadManifestAsync(this.realRoot, modelKey);
+  }
+
+  async listModelFilePathsAsync(): Promise<string[]> {
+    let entries: Dirent[];
+    try {
+      entries = await readdir(this.realRoot, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    const paths: string[] = [];
+    for (const entry of entries) {
+      if (entry.isSymbolicLink() || !entry.isDirectory() || !isValidModelKey(entry.name)) continue;
+      const manifest = await iterStoreReadManifestAsync(this.realRoot, entry.name);
+      if (manifest && !manifest.isInline && manifest.filePath) {
+        paths.push(manifest.filePath);
+      }
+    }
+    return paths;
   }
 }

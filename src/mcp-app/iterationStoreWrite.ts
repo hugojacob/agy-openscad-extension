@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 // Licensed under the MIT License. See LICENSE for details.
 
-import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import {
@@ -14,11 +13,8 @@ import {
 import { parseCustomizerParameters } from '../shared/openscadParser.ts';
 import type {
   BoundingBox,
-  CustomizerParameter,
   IterationSummary,
-  ParameterValue,
   RenderBackend,
-  WorkspaceFilePayload,
 } from '../shared/protocol.ts';
 import type { SpatialPin } from '../shared/spatialPins.ts';
 import { withAdvisoryFileLockAsync } from './atomicFs.ts';
@@ -27,20 +23,16 @@ import {
   iterStoreAssertWithinRealRoot,
   iterStoreAssertWithinRealRootAsync,
   iterStoreGzipAsync,
-  iterStoreIsRegularFile,
-  iterStoreIsRegularFileAsync,
   iterStoreMetaToSummaryAsync,
   iterStoreMetaToSummarySync,
+  iterStoreReadBundleSourceCodeAsync,
+  iterStoreReadBundleSourceCodeSync,
   iterStoreReadManifestAsync,
   iterStoreReadManifestSync,
   iterStoreReadPinsAsync,
   iterStoreReadPinsSync,
-  iterStoreReadTextOrGzipAsync,
-  iterStoreReadTextOrGzipSync,
   iterStoreResolveExistingMeshPathAsync,
   iterStoreResolveExistingMeshPathSync,
-  iterStoreResolveExternalFilesAsync,
-  iterStoreResolveExternalFilesSync,
   iterStoreSafeRemoveDir,
   iterStoreSafeRemoveDirAsync,
   iterStoreSafeUnlink,
@@ -73,7 +65,6 @@ import {
   ITERATION_SAFE_FILENAME_RE,
   isValidIterationId,
   type IterationStoreConfig,
-  type LegacyParameterMigrationResult,
   type RecordIterationInput,
   type RecordIterationResult,
   type StoredIterationBundle,
@@ -84,80 +75,31 @@ import {
 function readBundleSourceCodeSync(
   realRoot: string,
   itemsDir: string,
-  meta: StoredIterationMeta
+  meta: StoredIterationMeta,
+  allowSourceFallback: boolean
 ): string | undefined {
-  if (!meta.bundleFileName || !ITERATION_SAFE_FILENAME_RE.test(meta.bundleFileName)) {
-    return undefined;
-  }
-  const bundlePath = join(itemsDir, meta.bundleFileName);
-  if (!iterStoreIsRegularFile(realRoot, bundlePath)) {
-    return undefined;
-  }
-  try {
-    const parsed = JSON.parse(iterStoreReadTextOrGzipSync(bundlePath)) as Record<string, unknown>;
-    if (typeof parsed?.sourceCode === 'string') {
-      return parsed.sourceCode;
-    }
-    const entryFile =
-      typeof parsed?.entryFile === 'string' && parsed.entryFile.trim().length > 0
-        ? parsed.entryFile
-        : meta.entryFile;
-    const hydrated = iterStoreResolveExternalFilesSync({
-      realRoot,
-      modelDir: dirname(itemsDir),
-      itemsDir,
-      iterationId: meta.id,
-      entryFile,
-      parsed,
-      allowSourceFallback: true,
-    });
-    return hydrated.missingExternalFiles.length === 0 || hydrated.sourceCode.length > 0
-      ? hydrated.sourceCode
-      : undefined;
-  } catch {
-    return undefined;
-  }
+  return iterStoreReadBundleSourceCodeSync(
+    realRoot,
+    dirname(itemsDir),
+    itemsDir,
+    meta,
+    allowSourceFallback
+  );
 }
 
 async function readBundleSourceCodeAsync(
   realRoot: string,
   itemsDir: string,
-  meta: StoredIterationMeta
+  meta: StoredIterationMeta,
+  allowSourceFallback: boolean
 ): Promise<string | undefined> {
-  if (!meta.bundleFileName || !ITERATION_SAFE_FILENAME_RE.test(meta.bundleFileName)) {
-    return undefined;
-  }
-  const bundlePath = join(itemsDir, meta.bundleFileName);
-  if (!(await iterStoreIsRegularFileAsync(realRoot, bundlePath))) {
-    return undefined;
-  }
-  try {
-    const parsed = JSON.parse(await iterStoreReadTextOrGzipAsync(bundlePath)) as Record<
-      string,
-      unknown
-    >;
-    if (typeof parsed?.sourceCode === 'string') {
-      return parsed.sourceCode;
-    }
-    const entryFile =
-      typeof parsed?.entryFile === 'string' && parsed.entryFile.trim().length > 0
-        ? parsed.entryFile
-        : meta.entryFile;
-    const hydrated = await iterStoreResolveExternalFilesAsync({
-      realRoot,
-      modelDir: dirname(itemsDir),
-      itemsDir,
-      iterationId: meta.id,
-      entryFile,
-      parsed,
-      allowSourceFallback: true,
-    });
-    return hydrated.missingExternalFiles.length === 0 || hydrated.sourceCode.length > 0
-      ? hydrated.sourceCode
-      : undefined;
-  } catch {
-    return undefined;
-  }
+  return await iterStoreReadBundleSourceCodeAsync(
+    realRoot,
+    dirname(itemsDir),
+    itemsDir,
+    meta,
+    allowSourceFallback
+  );
 }
 
 function peekTriggeringPinsSync(
@@ -400,14 +342,26 @@ export function recordIterationSyncImpl(
   let resolvedDescription = explicitDescription;
   if (!resolvedDescription) {
     let prevSourceCode: string | undefined;
+    let latestOkIdx = -1;
     for (let i = manifest.iterations.length - 1; i >= 0; i--) {
       if (manifest.iterations[i].status === 'ok') {
-        prevSourceCode = readBundleSourceCodeSync(cfg.realRoot, itemsDir, manifest.iterations[i]);
+        if (latestOkIdx === -1) latestOkIdx = i;
+        prevSourceCode = readBundleSourceCodeSync(
+          cfg.realRoot,
+          itemsDir,
+          manifest.iterations[i],
+          i === latestOkIdx
+        );
         if (prevSourceCode !== undefined) break;
       }
     }
     if (prevSourceCode === undefined && latest) {
-      prevSourceCode = readBundleSourceCodeSync(cfg.realRoot, itemsDir, latest);
+      prevSourceCode = readBundleSourceCodeSync(
+        cfg.realRoot,
+        itemsDir,
+        latest,
+        latest.status === 'ok'
+      );
     }
     resolvedDescription = generateFallbackIterationDescription({
       trigger: cleanTrigger,
@@ -737,18 +691,26 @@ export async function recordIterationAsyncImpl(
     let resolvedDescription = explicitDescription;
     if (!resolvedDescription) {
       let prevSourceCode: string | undefined;
+      let latestOkIdx = -1;
       for (let i = manifest.iterations.length - 1; i >= 0; i--) {
         if (manifest.iterations[i].status === 'ok') {
+          if (latestOkIdx === -1) latestOkIdx = i;
           prevSourceCode = await readBundleSourceCodeAsync(
             cfg.realRoot,
             itemsDir,
-            manifest.iterations[i]
+            manifest.iterations[i],
+            i === latestOkIdx
           );
           if (prevSourceCode !== undefined) break;
         }
       }
       if (prevSourceCode === undefined && latest) {
-        prevSourceCode = await readBundleSourceCodeAsync(cfg.realRoot, itemsDir, latest);
+        prevSourceCode = await readBundleSourceCodeAsync(
+          cfg.realRoot,
+          itemsDir,
+          latest,
+          latest.status === 'ok'
+        );
       }
       resolvedDescription = generateFallbackIterationDescription({
         trigger: cleanTrigger,
@@ -1090,352 +1052,6 @@ export async function cacheIterationMeshAsyncImpl(
       protectModelKey: modelKey,
       protectIterationId: iterationId,
     });
-    return true;
-  });
-}
-
-export async function migrateLegacyParameterMetadataImpl(
-  cfg: IterationStoreConfig,
-  modelKey: string
-): Promise<LegacyParameterMigrationResult> {
-  const modelDir = await iterStoreAssertWithinRealRootAsync(
-    cfg.realRoot,
-    join(cfg.realRoot, modelKey)
-  );
-  const initialManifest = await iterStoreReadManifestAsync(cfg.realRoot, modelKey);
-  if (!initialManifest) {
-    return { migratedCount: 0, missingCount: 0, totalCount: 0, iterations: [] };
-  }
-
-  const itemsDir = join(modelDir, 'items');
-  const updates = new Map<
-    string,
-    | { recovered: true; parameterState: Record<string, ParameterValue>; parameterCount: number }
-    | { recovered: false }
-  >();
-
-  for (const meta of initialManifest.iterations) {
-    if (meta.parameterState !== undefined || meta.parameterMetadataMissing) {
-      continue;
-    }
-
-    await new Promise<void>((r) => setImmediate(r));
-
-    let recovered = false;
-    if (meta.bundleFileName && ITERATION_SAFE_FILENAME_RE.test(meta.bundleFileName)) {
-      const bundlePath = join(itemsDir, meta.bundleFileName);
-      if (await iterStoreIsRegularFileAsync(cfg.realRoot, bundlePath)) {
-        try {
-          const rawJson = await iterStoreReadTextOrGzipAsync(bundlePath);
-          const parsed = JSON.parse(rawJson) as Record<string, unknown>;
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            const entryFile =
-              typeof parsed.entryFile === 'string' && parsed.entryFile.trim().length > 0
-                ? parsed.entryFile
-                : meta.entryFile;
-            const sourceCode =
-              typeof parsed.sourceCode === 'string'
-                ? parsed.sourceCode
-                : (
-                    await iterStoreResolveExternalFilesAsync({
-                      realRoot: cfg.realRoot,
-                      modelDir,
-                      itemsDir,
-                      iterationId: meta.id,
-                      entryFile,
-                      parsed,
-                      allowSourceFallback: true,
-                    })
-                  ).sourceCode;
-            const rawOverrides = iterStoreSanitizeOverrides(parsed.overrides);
-            const rawParams = Array.isArray(parsed.parameters)
-              ? (parsed.parameters as CustomizerParameter[])
-              : undefined;
-            const rawParamState =
-              parsed.parameterState &&
-              typeof parsed.parameterState === 'object' &&
-              !Array.isArray(parsed.parameterState)
-                ? iterStoreSanitizeOverrides(parsed.parameterState)
-                : undefined;
-
-            const hasRecoverableContent = Boolean(
-              rawParamState ||
-                rawParams !== undefined ||
-                sourceCode.trim().length > 0 ||
-                Object.keys(rawOverrides).length > 0
-            );
-
-            if (hasRecoverableContent) {
-              const resolvedParams =
-                rawParams && rawParams.length > 0
-                  ? rawParams
-                  : sourceCode.trim().length > 0
-                    ? parseCustomizerParameters(sourceCode)
-                    : (rawParams ?? []);
-              const parameterState =
-                rawParamState ??
-                buildIterationParameterSnapshot(resolvedParams, rawOverrides).parameterState;
-              updates.set(meta.id, {
-                recovered: true,
-                parameterState,
-                parameterCount: Object.keys(parameterState).length,
-              });
-              recovered = true;
-            }
-          }
-        } catch {
-          // Corrupt/unreadable bundle -> mark metadata missing below
-        }
-      }
-    }
-
-    if (!recovered) {
-      updates.set(meta.id, { recovered: false });
-    }
-  }
-
-  if (updates.size === 0) {
-    const latest = (await iterStoreReadManifestAsync(cfg.realRoot, modelKey)) ?? initialManifest;
-    return {
-      migratedCount: 0,
-      missingCount: 0,
-      totalCount: latest.iterations.length,
-      iterations: await buildSummariesAsync(cfg, modelDir, latest),
-    };
-  }
-
-  const lockPath = join(modelDir, '.manifest.lock');
-  await iterStoreAssertWithinRealRootAsync(cfg.realRoot, lockPath);
-
-  return await withAdvisoryFileLockAsync(lockPath, async () => {
-    const manifest = await iterStoreReadManifestAsync(cfg.realRoot, modelKey);
-    if (!manifest) {
-      return { migratedCount: 0, missingCount: 0, totalCount: 0, iterations: [] };
-    }
-    let migratedCount = 0;
-    let missingCount = 0;
-    let dirty = false;
-
-    for (const meta of manifest.iterations) {
-      if (meta.parameterState !== undefined || meta.parameterMetadataMissing) {
-        continue;
-      }
-      const upd = updates.get(meta.id);
-      if (!upd) continue;
-      if (upd.recovered) {
-        meta.parameterState = upd.parameterState;
-        meta.parameterCount = upd.parameterCount;
-        delete meta.parameterMetadataMissing;
-        migratedCount++;
-        dirty = true;
-      } else {
-        meta.parameterMetadataMissing = true;
-        missingCount++;
-        dirty = true;
-      }
-    }
-
-    if (dirty) {
-      try {
-        await iterStoreWriteFileAtomicAsync(
-          cfg.realRoot,
-          join(modelDir, 'manifest.json'),
-          JSON.stringify(manifest, null, 2)
-        );
-      } catch {
-        // Non-fatal if storage directory is read-only
-      }
-    }
-
-    return {
-      migratedCount,
-      missingCount,
-      totalCount: manifest.iterations.length,
-      iterations: await buildSummariesAsync(cfg, modelDir, manifest),
-    };
-  });
-}
-
-export async function migrateModelFromLegacyStoreImpl(
-  targetCfg: IterationStoreConfig,
-  legacyCfg: IterationStoreConfig,
-  modelKey: string
-): Promise<boolean> {
-  if (legacyCfg.realRoot === targetCfg.realRoot) {
-    return false;
-  }
-  if (await iterStoreReadManifestAsync(targetCfg.realRoot, modelKey)) {
-    return false;
-  }
-
-  const targetModelDir = await iterStoreAssertWithinRealRootAsync(
-    targetCfg.realRoot,
-    join(targetCfg.realRoot, modelKey)
-  );
-  const lockPath = join(targetModelDir, '.manifest.lock');
-  await iterStoreAssertWithinRealRootAsync(targetCfg.realRoot, lockPath);
-
-  return await withAdvisoryFileLockAsync(lockPath, async () => {
-    if (await iterStoreReadManifestAsync(targetCfg.realRoot, modelKey)) {
-      return false;
-    }
-    const legacyManifest = await iterStoreReadManifestAsync(legacyCfg.realRoot, modelKey);
-    if (!legacyManifest) {
-      return false;
-    }
-
-    const targetItemsDir = await iterStoreAssertWithinRealRootAsync(
-      targetCfg.realRoot,
-      join(targetModelDir, 'items')
-    );
-    const targetMeshDir = await iterStoreAssertWithinRealRootAsync(
-      targetCfg.realRoot,
-      join(targetModelDir, targetCfg.meshSubdir)
-    );
-    const legacyModelDir = await iterStoreAssertWithinRealRootAsync(
-      legacyCfg.realRoot,
-      join(legacyCfg.realRoot, modelKey)
-    );
-    const legacyItemsDir = await iterStoreAssertWithinRealRootAsync(
-      legacyCfg.realRoot,
-      join(legacyModelDir, 'items')
-    );
-
-    const migratedIterations: StoredIterationMeta[] = [];
-    let latestOkFiles: WorkspaceFilePayload[] | null = null;
-
-    for (const meta of legacyManifest.iterations) {
-      await new Promise<void>((r) => setImmediate(r));
-      const cloned: StoredIterationMeta = { ...meta };
-
-      if (meta.bundleFileName && ITERATION_SAFE_FILENAME_RE.test(meta.bundleFileName)) {
-        const legacyBundlePath = join(legacyItemsDir, meta.bundleFileName);
-        if (await iterStoreIsRegularFileAsync(legacyCfg.realRoot, legacyBundlePath)) {
-          try {
-            const rawJson = await iterStoreReadTextOrGzipAsync(legacyBundlePath);
-            const parsed = JSON.parse(rawJson) as Record<string, unknown>;
-            const targetBundleName = targetCfg.compressBundles
-              ? `${meta.id}.bundle.json.gz`
-              : `${meta.id}.bundle.json`;
-
-            let outPayload: Record<string, unknown> = parsed;
-            let externalBytes = 0;
-
-            if (
-              targetCfg.externalizeFiles &&
-              parsed &&
-              typeof parsed === 'object' &&
-              !Array.isArray(parsed)
-            ) {
-              const entryFile =
-                typeof parsed.entryFile === 'string' && parsed.entryFile.trim().length > 0
-                  ? parsed.entryFile
-                  : meta.entryFile;
-              const legacySource = typeof parsed.sourceCode === 'string' ? parsed.sourceCode : '';
-              const legacyFiles = iterStoreSanitizeWorkspaceFiles(parsed.files);
-              const effectiveFiles = iterStoreEnsureEntryInFiles(
-                entryFile,
-                legacySource,
-                legacyFiles
-              );
-              externalBytes = await iterStoreWriteExternalFilesAsync(
-                targetCfg.realRoot,
-                join(targetItemsDir, meta.id),
-                effectiveFiles,
-                true
-              );
-              if (meta.status === 'ok') {
-                latestOkFiles = effectiveFiles;
-              }
-              const { sourceCode: _omittedSource, ...restMeta } = parsed;
-              outPayload = {
-                ...restMeta,
-                schemaVersion: 2,
-                entryFile,
-                externalFilesDir: meta.id,
-                files: effectiveFiles.map((f) => ({
-                  path: f.path,
-                  encoding: f.encoding === 'base64' ? 'base64' : 'utf8',
-                  external: true as const,
-                })),
-              };
-            }
-
-            const targetBytes = targetCfg.compressBundles
-              ? await iterStoreGzipAsync(Buffer.from(JSON.stringify(outPayload), 'utf8'))
-              : Buffer.from(JSON.stringify(outPayload, null, 2) + '\n', 'utf8');
-            await iterStoreWriteFileAtomicAsync(
-              targetCfg.realRoot,
-              join(targetItemsDir, targetBundleName),
-              targetBytes
-            );
-            cloned.bundleFileName = targetBundleName;
-            cloned.bundleBytesDisk = targetBytes.byteLength + externalBytes;
-          } catch {
-            // Skip unreadable legacy bundle cleanly
-          }
-        }
-      }
-
-      if (
-        meta.hasCachedMesh &&
-        meta.meshFileName &&
-        ITERATION_SAFE_FILENAME_RE.test(meta.meshFileName)
-      ) {
-        const legacyMeshPath = await iterStoreResolveExistingMeshPathAsync(
-          legacyCfg.realRoot,
-          legacyCfg.meshSubdir,
-          legacyModelDir,
-          meta.meshFileName
-        );
-        if (legacyMeshPath) {
-          try {
-            const meshBuf = await readFile(legacyMeshPath);
-            await iterStoreWriteFileAtomicAsync(
-              targetCfg.realRoot,
-              join(targetMeshDir, meta.meshFileName),
-              meshBuf
-            );
-            cloned.hasCachedMesh = true;
-            cloned.meshBytesDisk = meshBuf.byteLength;
-          } catch {
-            cloned.hasCachedMesh = false;
-            delete cloned.meshFileName;
-            cloned.meshBytesDisk = 0;
-          }
-        } else {
-          cloned.hasCachedMesh = false;
-          delete cloned.meshFileName;
-          cloned.meshBytesDisk = 0;
-        }
-      }
-
-      migratedIterations.push(cloned);
-    }
-
-    if (targetCfg.externalizeFiles && latestOkFiles) {
-      await iterStoreWriteExternalFilesAsync(
-        targetCfg.realRoot,
-        join(targetModelDir, 'source'),
-        latestOkFiles,
-        true
-      );
-    }
-
-    const nextManifest: StoredModelManifest = {
-      ...legacyManifest,
-      iterations: migratedIterations,
-    };
-    await iterStoreWriteFileAtomicAsync(
-      targetCfg.realRoot,
-      join(targetModelDir, 'manifest.json'),
-      JSON.stringify(nextManifest, null, 2)
-    );
-
-    const legacyPins = await iterStoreReadPinsAsync(legacyCfg.realRoot, modelKey);
-    if (legacyPins.ok && legacyPins.pins.length > 0) {
-      await iterStoreWritePinsAsync(targetCfg.realRoot, modelKey, legacyPins.pins);
-    }
     return true;
   });
 }

@@ -114,6 +114,7 @@ export interface CustomizerRenderOptions {
   baselineMissingMetadata?: boolean;
   versionLabel?: string;
   baselineLabel?: string;
+  parameterState?: Record<string, ParameterValue>;
 }
 
 export interface CapturedSnapshot {
@@ -423,8 +424,13 @@ export interface ViewerState {
   viewerIterationPayloadCache: Map<string, RenderPayload>;
   viewerDiffPayloadCache: Map<string, RenderPayload>;
   isExportingStl: boolean;
+  canMutateHistory: boolean;
   migratingHistoryModelKeys: Set<string>;
+  failedMigrationModelKeys: Set<string>;
+  pinPersistNoticeModelKeys: Set<string>;
   activeMigrationModelKey: string | null;
+  lastRenderedFileMesh: { uri: string; mode: '3d' | '2d'; dataText: string } | null;
+  fileOpenHydrateToken: number;
   pendingExternalPinTransition: boolean;
 }
 
@@ -464,6 +470,7 @@ export interface ViewerHooks {
   renderTimelineBar(scrollToActive?: boolean): void;
   requestServerRender(preserveCamera: boolean, recordTrigger?: 'manual' | 'customizer_save', changeDescription?: string, nonBlocking?: boolean): Promise<void>;
   setCheckoutProgressBanner(active: boolean, label?: string, message?: string, lockRestoreButton?: boolean): void;
+  setHistoryMigrationBanner(active: boolean, legacyCount?: number, readOnlyNotice?: boolean): void;
   setCustomizerDrawerOpen(open: boolean, source: 'user' | 'history_auto'): void;
   setMeasureModeEnabled(enabled: boolean): void;
   setPinModeEnabled(enabled: boolean): void;

@@ -43,6 +43,7 @@ import {
   type ResolvedModelIdentity,
   type StoredIterationMeta,
   type StoredModelManifest,
+  type StoredModelMigrationMarker,
   type StoredPinsFile,
 } from './iterationStoreTypes.ts';
 
@@ -748,12 +749,20 @@ export function iterStoreResolveExternalFilesSync(params: {
   }
 
   let sourceCode = typeof parsed.sourceCode === 'string' ? parsed.sourceCode : '';
-  if (typeof parsed.sourceCode !== 'string') {
-    const safeEntry = iterStoreNormalizeExternalRelPath(entryFile) ?? entryFile;
-    const matchedEntry = hydratedFiles.find(
+  const safeEntry = iterStoreNormalizeExternalRelPath(entryFile) ?? entryFile;
+  const safeEntryLower = safeEntry.toLowerCase();
+  const findEntryFile = (list: WorkspaceFilePayload[]): WorkspaceFilePayload | undefined =>
+    list.find(
       (f) => f.path === safeEntry || iterStoreNormalizeExternalRelPath(f.path) === safeEntry
-    );
-    if (matchedEntry && matchedEntry.encoding !== 'base64') {
+    ) ??
+    list.find((f) => {
+      const norm = iterStoreNormalizeExternalRelPath(f.path) ?? f.path;
+      return norm.toLowerCase() === safeEntryLower;
+    });
+
+  if (typeof parsed.sourceCode !== 'string') {
+    const matchedEntry = findEntryFile(hydratedFiles);
+    if (matchedEntry && matchedEntry.encoding !== 'base64' && matchedEntry.content.length > 0) {
       sourceCode = matchedEntry.content;
     } else {
       const safeRel = iterStoreNormalizeExternalRelPath(entryFile);
@@ -766,6 +775,15 @@ export function iterStoreResolveExternalFilesSync(params: {
         }
       }
     }
+  }
+
+  if (sourceCode.length > 0 && !findEntryFile(hydratedFiles)) {
+    const normalizedForFiles = iterStoreNormalizeExternalRelPath(entryFile) ?? 'main.scad';
+    hydratedFiles.unshift({
+      path: normalizedForFiles,
+      content: sourceCode,
+      encoding: 'utf8',
+    });
   }
 
   return { sourceCode, files: hydratedFiles, missingExternalFiles };
@@ -848,12 +866,20 @@ export async function iterStoreResolveExternalFilesAsync(params: {
   }
 
   let sourceCode = typeof parsed.sourceCode === 'string' ? parsed.sourceCode : '';
-  if (typeof parsed.sourceCode !== 'string') {
-    const safeEntry = iterStoreNormalizeExternalRelPath(entryFile) ?? entryFile;
-    const matchedEntry = hydratedFiles.find(
+  const safeEntry = iterStoreNormalizeExternalRelPath(entryFile) ?? entryFile;
+  const safeEntryLower = safeEntry.toLowerCase();
+  const findEntryFile = (list: WorkspaceFilePayload[]): WorkspaceFilePayload | undefined =>
+    list.find(
       (f) => f.path === safeEntry || iterStoreNormalizeExternalRelPath(f.path) === safeEntry
-    );
-    if (matchedEntry && matchedEntry.encoding !== 'base64') {
+    ) ??
+    list.find((f) => {
+      const norm = iterStoreNormalizeExternalRelPath(f.path) ?? f.path;
+      return norm.toLowerCase() === safeEntryLower;
+    });
+
+  if (typeof parsed.sourceCode !== 'string') {
+    const matchedEntry = findEntryFile(hydratedFiles);
+    if (matchedEntry && matchedEntry.encoding !== 'base64' && matchedEntry.content.length > 0) {
       sourceCode = matchedEntry.content;
     } else {
       const safeRel = iterStoreNormalizeExternalRelPath(entryFile);
@@ -866,6 +892,15 @@ export async function iterStoreResolveExternalFilesAsync(params: {
         }
       }
     }
+  }
+
+  if (sourceCode.length > 0 && !findEntryFile(hydratedFiles)) {
+    const normalizedForFiles = iterStoreNormalizeExternalRelPath(entryFile) ?? 'main.scad';
+    hydratedFiles.unshift({
+      path: normalizedForFiles,
+      content: sourceCode,
+      encoding: 'utf8',
+    });
   }
 
   return { sourceCode, files: hydratedFiles, missingExternalFiles };
@@ -1162,3 +1197,201 @@ function iterStoreAssembleSummary(
   }
   return summary;
 }
+
+export async function iterStoreReadManifestHeaderAsync(
+  realRoot: string,
+  dirModelKey: string,
+  options?: { allowMismatchedModelKey?: boolean }
+): Promise<StoredModelManifest | null> {
+  const modelDir = await iterStoreAssertWithinRealRootAsync(realRoot, join(realRoot, dirModelKey));
+  const manifestPath = await iterStoreAssertWithinRealRootAsync(
+    realRoot,
+    join(modelDir, 'manifest.json')
+  );
+  try {
+    const st = await lstat(manifestPath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return null;
+    }
+    const raw = await readFile(manifestPath, 'utf8');
+    return iterStoreParseManifestRecord(dirModelKey, JSON.parse(raw) as unknown, options);
+  } catch {
+    return null;
+  }
+}
+
+function iterStoreParseMigrationMarker(
+  expectedModelKey: string,
+  parsed: unknown
+): StoredModelMigrationMarker | null {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return null;
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.schemaVersion !== 1 || obj.modelKey !== expectedModelKey) {
+    return null;
+  }
+  const migratedAt =
+    typeof obj.migratedAt === 'number' && Number.isFinite(obj.migratedAt) ? obj.migratedAt : 0;
+  const clearedAt =
+    typeof obj.clearedAt === 'number' && Number.isFinite(obj.clearedAt)
+      ? obj.clearedAt
+      : undefined;
+  const migratedToWorkspaceRoot =
+    typeof obj.migratedToWorkspaceRoot === 'string' && obj.migratedToWorkspaceRoot.trim().length > 0
+      ? obj.migratedToWorkspaceRoot.trim()
+      : undefined;
+  const migratedToModelKey =
+    typeof obj.migratedToModelKey === 'string' && /^[0-9a-f]{64}$/.test(obj.migratedToModelKey)
+      ? obj.migratedToModelKey
+      : undefined;
+  return {
+    schemaVersion: 1,
+    modelKey: expectedModelKey,
+    ...(migratedToWorkspaceRoot ? { migratedToWorkspaceRoot } : {}),
+    ...(migratedToModelKey ? { migratedToModelKey } : {}),
+    migratedAt,
+    ...(clearedAt !== undefined ? { clearedAt } : {}),
+  };
+}
+
+export function iterStoreReadMigrationMarkerSync(
+  realRoot: string,
+  modelKey: string
+): StoredModelMigrationMarker | null {
+  try {
+    const modelDir = iterStoreAssertWithinRealRoot(realRoot, join(realRoot, modelKey));
+    const markerPath = iterStoreAssertWithinRealRoot(realRoot, join(modelDir, 'migration.json'));
+    if (!existsSync(markerPath)) return null;
+    const st = lstatSync(markerPath);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    return iterStoreParseMigrationMarker(
+      modelKey,
+      JSON.parse(readFileSync(markerPath, 'utf8')) as unknown
+    );
+  } catch {
+    return null;
+  }
+}
+
+export async function iterStoreReadMigrationMarkerAsync(
+  realRoot: string,
+  modelKey: string
+): Promise<StoredModelMigrationMarker | null> {
+  try {
+    const modelDir = await iterStoreAssertWithinRealRootAsync(realRoot, join(realRoot, modelKey));
+    const markerPath = await iterStoreAssertWithinRealRootAsync(
+      realRoot,
+      join(modelDir, 'migration.json')
+    );
+    const st = await lstat(markerPath);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    const raw = await readFile(markerPath, 'utf8');
+    return iterStoreParseMigrationMarker(modelKey, JSON.parse(raw) as unknown);
+  } catch {
+    return null;
+  }
+}
+
+export async function iterStoreWriteMigrationMarkerAsync(
+  realRoot: string,
+  modelKey: string,
+  marker: StoredModelMigrationMarker
+): Promise<void> {
+  const modelDir = await iterStoreAssertWithinRealRootAsync(realRoot, join(realRoot, modelKey));
+  const markerPath = await iterStoreAssertWithinRealRootAsync(
+    realRoot,
+    join(modelDir, 'migration.json')
+  );
+  await iterStoreWriteFileAtomicAsync(
+    realRoot,
+    markerPath,
+    JSON.stringify(marker, null, 2) + '\n'
+  );
+}
+
+export function iterStoreReadBundleSourceCodeSync(
+  realRoot: string,
+  modelDir: string,
+  itemsDir: string,
+  meta: StoredIterationMeta,
+  allowSourceFallback: boolean
+): string | undefined {
+  if (!meta.bundleFileName || !ITERATION_SAFE_FILENAME_RE.test(meta.bundleFileName)) {
+    return undefined;
+  }
+  const bundlePath = join(itemsDir, meta.bundleFileName);
+  if (!iterStoreIsRegularFile(realRoot, bundlePath)) {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(iterStoreReadTextOrGzipSync(bundlePath)) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    if (typeof parsed.sourceCode === 'string' && parsed.sourceCode.length > 0) {
+      return parsed.sourceCode;
+    }
+    const entryFile =
+      typeof parsed.entryFile === 'string' && parsed.entryFile.trim().length > 0
+        ? parsed.entryFile
+        : meta.entryFile;
+    const hydrated = iterStoreResolveExternalFilesSync({
+      realRoot,
+      modelDir,
+      itemsDir,
+      iterationId: meta.id,
+      entryFile,
+      parsed,
+      allowSourceFallback,
+    });
+    return hydrated.sourceCode.length > 0 || hydrated.missingExternalFiles.length === 0
+      ? hydrated.sourceCode
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function iterStoreReadBundleSourceCodeAsync(
+  realRoot: string,
+  modelDir: string,
+  itemsDir: string,
+  meta: StoredIterationMeta,
+  allowSourceFallback: boolean
+): Promise<string | undefined> {
+  if (!meta.bundleFileName || !ITERATION_SAFE_FILENAME_RE.test(meta.bundleFileName)) {
+    return undefined;
+  }
+  const bundlePath = join(itemsDir, meta.bundleFileName);
+  if (!(await iterStoreIsRegularFileAsync(realRoot, bundlePath))) {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(await iterStoreReadTextOrGzipAsync(bundlePath)) as Record<
+      string,
+      unknown
+    >;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    if (typeof parsed.sourceCode === 'string' && parsed.sourceCode.length > 0) {
+      return parsed.sourceCode;
+    }
+    const entryFile =
+      typeof parsed.entryFile === 'string' && parsed.entryFile.trim().length > 0
+        ? parsed.entryFile
+        : meta.entryFile;
+    const hydrated = await iterStoreResolveExternalFilesAsync({
+      realRoot,
+      modelDir,
+      itemsDir,
+      iterationId: meta.id,
+      entryFile,
+      parsed,
+      allowSourceFallback,
+    });
+    return hydrated.sourceCode.length > 0 || hydrated.missingExternalFiles.length === 0
+      ? hydrated.sourceCode
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+

@@ -177,10 +177,43 @@ export interface StoredModelManifest {
   canonicalId: string;
   displayName: string;
   filePath?: string;
+  /** Workspace-relative entry path (POSIX `/`-separated) for relocation/clone resilience */
+  workspaceRelPath?: string;
+  /** Historical 64-hex modelKeys migrated/adopted into this model directory */
+  migratedFromModelKeys?: string[];
   isInline: boolean;
   nextIndex: number;
   updatedAt: number;
   iterations: StoredIterationMeta[];
+}
+
+export interface StoredModelMigrationMarker {
+  schemaVersion: 1;
+  modelKey: string;
+  migratedToWorkspaceRoot?: string;
+  migratedToModelKey?: string;
+  migratedAt: number;
+  clearedAt?: number;
+}
+
+export interface MigratedIterationSnapshot {
+  id: string;
+  label: string;
+  status: IterationStatus;
+  entryFile: string;
+  files: WorkspaceFilePayload[];
+  bundleFileName: string;
+}
+
+export interface HistoryStoreConversionResult {
+  changed: boolean;
+  upgradedBundles: number;
+  movedMeshes: number;
+  mergedIterations: number;
+  migratedParamCount: number;
+  missingParamCount: number;
+  rekeyedFromModelKey?: string;
+  snapshotsForGit: MigratedIterationSnapshot[];
 }
 
 export interface StoredIterationBundle {

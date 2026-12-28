@@ -603,6 +603,10 @@ export async function loadAntigravityFile(name: string, resourceUri: string): Pr
   vstate.currentProjectId = null;
   vstate.currentModelKey = null;
   vstate.currentDisplayName = name;
+  vstate.canMutateHistory = false;
+  vstate.lastRenderedFileMesh = null;
+  vstate.activeMigrationModelKey = null;
+  vstate.fileOpenHydrateToken++;
   vstate.timelineIterations = [];
   vstate.timelineSelection = null;
   vstate.pendingNewIterationId = null;
@@ -614,6 +618,7 @@ export async function loadAntigravityFile(name: string, resourceUri: string): Pr
   vstate.restoreDriftPendingIterId = null;
   vstate.historyLoadedViaFileOpen = false;
   vstate.historyDrawerUserToggled = false;
+  vhooks.setHistoryMigrationBanner(false);
   vhooks.clearViewerRevisionCaches();
   vhooks.clearAllPins(false);
   vhooks.clearAllKeptMeasurements();

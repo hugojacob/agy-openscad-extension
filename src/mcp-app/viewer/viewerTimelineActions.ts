@@ -18,6 +18,7 @@ import type {
 import type { SpatialPin } from '../../shared/spatialPins.ts';
 import { vdom } from './viewerDom.ts';
 import {
+  appendConsoleLog,
   getActiveIterationSummary,
   getLatestTimelineIteration,
   getSupersedeKey,
@@ -35,6 +36,7 @@ import {
   cacheViewerIterationPayload,
   cacheViewerMesh,
   clearViewerRevisionCaches,
+  evictViewerPayloadCachesForModel,
   getCachedViewerDiffPayload,
   getCachedViewerIterationPayload,
   getCachedViewerMesh,
@@ -45,6 +47,31 @@ import {
 } from './viewerTimelineCache.ts';
 import { previewInstantDragOverlay, renderTimelineBar } from './viewerTimelineRender.ts';
 import type { CustomizerRenderDiffContext, RenderPayload } from './viewerTypes.ts';
+
+function extractToolErrorMessage(
+  res: Record<string, unknown>,
+  sc?: { error?: unknown; message?: unknown }
+): string {
+  if (sc && typeof sc.error === 'string' && sc.error.trim()) {
+    return sc.error.trim();
+  }
+  if (sc && typeof sc.message === 'string' && sc.message.trim()) {
+    return sc.message.trim();
+  }
+  if (Array.isArray(res.content)) {
+    for (const item of res.content) {
+      if (
+        item &&
+        typeof item === 'object' &&
+        typeof (item as { text?: unknown }).text === 'string' &&
+        (item as { text: string }).text.trim()
+      ) {
+        return (item as { text: string }).text.trim();
+      }
+    }
+  }
+  return 'Request failed.';
+}
 
 export function commitTimelineSelection(sel: TimelineSelection): void {
   const { fromIdx, toIdx } = getNormalizedSelectionIndices(sel);
@@ -183,11 +210,9 @@ export async function loadIterationById(iterId: string, preserveCamera: boolean)
   } catch (err) {
     if (gen !== vstate.renderGeneration) return;
     setCheckoutProgressBanner(false, undefined, undefined, false);
-    vstate.activeIterationId = iterId;
-    vstate.activeDiffRangeLabel = null;
-    vstate.customizerSchemaKey = '';
-    vhooks.renderCustomizerUI([], {}, undefined, { missingMetadata: true, versionLabel: iter.label });
-    showEmptyState('Iteration Load Error', err instanceof Error ? err.message : String(err));
+    const errMsg = err instanceof Error ? err.message : String(err);
+    renderConsoleLogs([], `Failed to load ${iter.label}: ${errMsg}`);
+    showEmptyState('Iteration Load Error', errMsg);
   }
 }
 
@@ -376,6 +401,7 @@ export async function handleRestoreSelectedIteration(): Promise<void> {
   // Runs completely non-blocking without covering the 3D viewport with #spinner.
   if (!vstate.currentProjectId && vstate.currentFileUri && vstate.canWriteFile) {
     const gen = ++vstate.renderGeneration;
+    let expectedGen = gen;
     setCheckoutProgressBanner(true, iter.label, `Checking out ${iter.label} in background…`);
     try {
       const iterRes = await rpcRequest('tools/call', {
@@ -388,8 +414,10 @@ export async function handleRestoreSelectedIteration(): Promise<void> {
       });
       if (gen !== vstate.renderGeneration) return;
       const iterSc = iterRes.structuredContent as RenderPayload | undefined;
-      if (!iterSc?.ok || typeof iterSc.sourceCode !== 'string') {
-        renderConsoleLogs([], `Checkout failed: could not load source for ${iter.label}.`);
+      if (iterRes.isError || !iterSc?.ok || typeof iterSc.sourceCode !== 'string') {
+        const msg = extractToolErrorMessage(iterRes, iterSc);
+        renderConsoleLogs([], `Checkout failed for ${iter.label}: ${msg}`);
+        showActionToast(`Checkout failed: ${msg}`);
         return;
       }
       await rpcRequest('com.google.antigravity/resources/write', {
@@ -401,22 +429,28 @@ export async function handleRestoreSelectedIteration(): Promise<void> {
       vstate.customizerOverrides = { ...(iterSc.overrides ?? {}) };
       vstate.liveCustomizerOverrides = { ...vstate.customizerOverrides };
       vstate.customizerSchemaKey = '';
-      renderConsoleLogs([
-        { severity: 'info', message: `Checked out ${vstate.currentDisplayName} to ${iter.label}.` },
-      ]);
+      const entryOnlyNote = `Checked out ${vstate.currentDisplayName} to ${iter.label} (entry file only; preview via agent for multi-file dependency checkout).`;
       setCheckoutProgressBanner(true, iter.label, `Re-rendering checked-out ${iter.label}…`);
-      await vhooks.requestServerRender(true, 'manual', restoreDesc, true);
+      const renderPromise = vhooks.requestServerRender(true, 'manual', restoreDesc, true);
+      expectedGen = vstate.renderGeneration;
+      await renderPromise;
+      if (expectedGen === vstate.renderGeneration) {
+        appendConsoleLog({ severity: 'info', message: entryOnlyNote });
+      }
     } catch (err) {
-      if (gen !== vstate.renderGeneration) return;
+      if (expectedGen !== vstate.renderGeneration) return;
       renderConsoleLogs([], `Checkout failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setCheckoutProgressBanner(false);
+      if (expectedGen === vstate.renderGeneration) {
+        setCheckoutProgressBanner(false);
+      }
     }
     return;
   }
 
   const force = vstate.restoreDriftPendingIterId === iterId;
   const gen = ++vstate.renderGeneration;
+  let expectedGen = gen;
   // Run completely non-blocking: keep the 3D viewport interactive while showing checkout progress
   setCheckoutProgressBanner(
     true,
@@ -448,8 +482,16 @@ export async function handleRestoreSelectedIteration(): Promise<void> {
           overrides?: Record<string, ParameterValue>;
           parameterState?: Record<string, ParameterValue>;
           message?: string;
+          error?: string;
         }
       | undefined;
+
+    if (res.isError || sc?.ok === false) {
+      const errMsg = extractToolErrorMessage(res, sc);
+      renderConsoleLogs([], `Checkout failed: ${errMsg}`);
+      showActionToast(`Checkout failed: ${errMsg}`);
+      return;
+    }
 
     if (sc?.driftDetected && !sc.restored) {
       vstate.restoreDriftPendingIterId = iterId;
@@ -491,22 +533,27 @@ export async function handleRestoreSelectedIteration(): Promise<void> {
         iter.label,
         `Re-rendering checked-out ${iter.label}${fileCount > 1 ? ` (${fileCount} files)` : ''}…`
       );
-      await vhooks.requestServerRender(true, 'manual', restoreDesc, true);
-    } else if (sc?.message) {
-      renderConsoleLogs([], sc.message);
+      const renderPromise = vhooks.requestServerRender(true, 'manual', restoreDesc, true);
+      expectedGen = vstate.renderGeneration;
+      await renderPromise;
+    } else {
+      const errMsg = extractToolErrorMessage(res, sc);
+      renderConsoleLogs([], errMsg);
     }
   } catch (err) {
-    if (gen !== vstate.renderGeneration) return;
+    if (expectedGen !== vstate.renderGeneration) return;
     renderConsoleLogs([], `Checkout failed: ${err instanceof Error ? err.message : String(err)}`);
   } finally {
-    setCheckoutProgressBanner(false);
+    if (expectedGen === vstate.renderGeneration) {
+      setCheckoutProgressBanner(false);
+    }
   }
 }
 
 export async function handleClearInlineTimeline(): Promise<void> {
   if (vstate.isStandaloneMode || !vstate.currentModelKey) return;
   try {
-    await rpcRequest('tools/call', {
+    const res = await rpcRequest('tools/call', {
       name: 'render_scad',
       arguments: {
         action: 'clear_iterations',
@@ -514,6 +561,15 @@ export async function handleClearInlineTimeline(): Promise<void> {
         projectId: vstate.currentProjectId ?? undefined,
       },
     });
+    const sc = res.structuredContent as
+      | { ok?: boolean; cleared?: boolean; error?: string }
+      | undefined;
+    if (res.isError || sc?.ok === false || sc?.cleared === false) {
+      const errMsg = extractToolErrorMessage(res, sc);
+      renderConsoleLogs([], `Clear timeline failed: ${errMsg}`);
+      showActionToast(`Clear timeline failed: ${errMsg}`);
+      return;
+    }
     vstate.timelineIterations = [];
     vstate.timelineSelection = null;
     vstate.pendingNewIterationId = null;
@@ -529,9 +585,16 @@ export async function handleClearInlineTimeline(): Promise<void> {
   }
 }
 
-export function setHistoryMigrationBanner(active: boolean, legacyCount?: number): void {
-  const msg =
-    legacyCount && legacyCount > 0
+export function setHistoryMigrationBanner(
+  active: boolean,
+  legacyCount?: number,
+  readOnlyNotice = false
+): void {
+  const msg = readOnlyNotice
+    ? legacyCount && legacyCount > 0
+      ? `Legacy history metadata detected (${legacyCount} version${legacyCount === 1 ? '' : 's'}) — preview via agent to convert.`
+      : 'Legacy history metadata detected — preview via agent to convert.'
+    : legacyCount && legacyCount > 0
       ? `Converting history metadata (${legacyCount} legacy version${legacyCount === 1 ? '' : 's'}) in background…`
       : 'Converting history metadata in background…';
   if (vdom.historyMigrationText) {
@@ -540,8 +603,16 @@ export function setHistoryMigrationBanner(active: boolean, legacyCount?: number)
   if (vdom.customizerMigrationText) {
     vdom.customizerMigrationText.textContent = msg;
   }
-  vdom.historyMigrationBanner?.classList.toggle('hidden', !active);
-  vdom.customizerMigrationBanner?.classList.toggle('hidden', !active);
+  const toggleBannerSpinner = (banner: HTMLDivElement | null): void => {
+    if (!banner) return;
+    banner.classList.toggle('hidden', !active);
+    const spin = banner.querySelector<HTMLElement>('.history-migration-spinner');
+    if (spin) {
+      spin.classList.toggle('hidden', readOnlyNotice);
+    }
+  };
+  toggleBannerSpinner(vdom.historyMigrationBanner);
+  toggleBannerSpinner(vdom.customizerMigrationBanner);
 }
 
 export function maybeStartBackgroundHistoryMigration(
@@ -557,16 +628,33 @@ export function maybeStartBackgroundHistoryMigration(
     }
     return;
   }
+
+  const canMigrate = Boolean(
+    vstate.canMutateHistory ||
+      vstate.currentProjectId ||
+      (vstate.timelineIsInline && !vstate.historyLoadedViaFileOpen)
+  );
+  if (!canMigrate) {
+    // Opened read-only (e.g. view_scad_file without authorized workspace session):
+    // show static non-spinning notice instead of firing doomed migrate_history_metadata RPCs.
+    setHistoryMigrationBanner(true, legacyCount, true);
+    return;
+  }
+
+  if (vstate.failedMigrationModelKeys.has(modelKey)) {
+    return;
+  }
+
   if (vstate.migratingHistoryModelKeys.has(modelKey)) {
     if (vstate.currentModelKey === modelKey) {
-      setHistoryMigrationBanner(true, legacyCount);
+      setHistoryMigrationBanner(true, legacyCount, false);
     }
     return;
   }
 
   vstate.migratingHistoryModelKeys.add(modelKey);
   vstate.activeMigrationModelKey = modelKey;
-  setHistoryMigrationBanner(true, legacyCount);
+  setHistoryMigrationBanner(true, legacyCount, false);
 
   void (async () => {
     try {
@@ -585,16 +673,29 @@ export function maybeStartBackgroundHistoryMigration(
             modelKey?: string;
             hasGitHead?: boolean;
             isInline?: boolean;
+            canMutateHistory?: boolean;
             migratedCount?: number;
             missingCount?: number;
             iterations?: IterationSummary[];
             persistedPins?: SpatialPin[];
+            error?: string;
           }
         | undefined;
+      if (res.isError || sc?.ok === false) {
+        vstate.failedMigrationModelKeys.add(modelKey);
+        if (vstate.currentModelKey === modelKey) {
+          const errMsg = extractToolErrorMessage(res, sc);
+          renderConsoleLogs([], `History metadata conversion failed: ${errMsg}`);
+          showActionToast(`History conversion failed: ${errMsg}`);
+        }
+        return;
+      }
       if (vstate.currentModelKey === modelKey && sc?.ok && Array.isArray(sc.iterations)) {
+        evictViewerPayloadCachesForModel(modelKey);
         vstate.timelineIterations = sc.iterations;
         vstate.timelineHasGitHead = Boolean(sc.hasGitHead);
         if (typeof sc.isInline === 'boolean') vstate.timelineIsInline = sc.isInline;
+        if (typeof sc.canMutateHistory === 'boolean') vstate.canMutateHistory = sc.canMutateHistory;
         renderTimelineBar(false);
         const migrated = sc.migratedCount ?? 0;
         const missing = sc.missingCount ?? 0;
@@ -614,9 +715,29 @@ export function maybeStartBackgroundHistoryMigration(
         // Refresh Params panel live if inspecting a historical version so newly converted diff badges appear
         if (isViewingHistoricalIteration() && vstate.lastCustomizerRenderArgs) {
           const activeSummary = getActiveIterationSummary();
-          const refreshedDiffCtx = vstate.activeDiffRangeLabel
-            ? vstate.lastCustomizerRenderArgs.diffCtx
-            : buildPreviousIterationDiffContext(vstate.activeIterationId);
+          let refreshedDiffCtx: CustomizerRenderDiffContext | undefined;
+          let refreshedBaselineMissing = false;
+          if (vstate.activeDiffRangeLabel && vstate.timelineSelection) {
+            const fromSummary = vstate.timelineIterations.find(
+              (it) => it.id === vstate.timelineSelection?.fromId
+            );
+            const toSummary = vstate.timelineIterations.find(
+              (it) => it.id === vstate.timelineSelection?.toId
+            );
+            refreshedBaselineMissing = Boolean(fromSummary?.parameterMetadataMissing);
+            const prevCtx = vstate.lastCustomizerRenderArgs.diffCtx;
+            if (!refreshedBaselineMissing && (fromSummary?.parameterState || prevCtx?.fromParameters?.length || prevCtx?.fromParameterState)) {
+              refreshedDiffCtx = {
+                fromLabel: prevCtx?.fromLabel ?? fromSummary?.label ?? vstate.activeDiffFromLabel,
+                toLabel: prevCtx?.toLabel ?? toSummary?.label ?? vstate.activeDiffToLabel,
+                fromParameters: prevCtx?.fromParameters,
+                fromOverrides: prevCtx?.fromOverrides,
+                fromParameterState: fromSummary?.parameterState ?? prevCtx?.fromParameterState,
+              };
+            }
+          } else {
+            refreshedDiffCtx = buildPreviousIterationDiffContext(vstate.activeIterationId);
+          }
           vstate.customizerSchemaKey = '';
           vhooks.renderCustomizerUI(
             vstate.lastCustomizerRenderArgs.parameters,
@@ -624,16 +745,20 @@ export function maybeStartBackgroundHistoryMigration(
             refreshedDiffCtx,
             {
               ...vstate.lastCustomizerRenderArgs.options,
-              missingMetadata: Boolean(
-                vstate.lastCustomizerRenderArgs.options?.missingMetadata ||
-                  activeSummary?.parameterMetadataMissing
-              ),
+              missingMetadata: Boolean(activeSummary?.parameterMetadataMissing),
+              baselineMissingMetadata: refreshedBaselineMissing,
+              parameterState: activeSummary?.parameterState,
             }
           );
         }
       }
-    } catch {
-      // Non-fatal: keep existing timeline intact
+    } catch (err) {
+      vstate.failedMigrationModelKeys.add(modelKey);
+      if (vstate.currentModelKey === modelKey) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        renderConsoleLogs([], `History metadata conversion failed: ${errMsg}`);
+        showActionToast(`History conversion failed: ${errMsg}`);
+      }
     } finally {
       vstate.migratingHistoryModelKeys.delete(modelKey);
       if (vstate.activeMigrationModelKey === modelKey) {
@@ -646,31 +771,35 @@ export function maybeStartBackgroundHistoryMigration(
 
 export async function refreshTimelineListFromServer(): Promise<void> {
   if (vstate.isStandaloneMode || !vstate.currentModelKey) return;
+  const expectedModelKey = vstate.currentModelKey;
   try {
     const res = await rpcRequest('tools/call', {
       name: 'render_scad',
       arguments: {
         action: 'list_iterations',
-        modelKey: vstate.currentModelKey,
+        modelKey: expectedModelKey,
         projectId: vstate.currentProjectId ?? undefined,
       },
     });
+    if (vstate.currentModelKey !== expectedModelKey) return;
     const sc = res.structuredContent as
       | {
           ok?: boolean;
           modelKey?: string;
           hasGitHead?: boolean;
           isInline?: boolean;
+          canMutateHistory?: boolean;
           needsParameterMigration?: boolean;
           legacyMigrationCount?: number;
           iterations?: IterationSummary[];
           persistedPins?: SpatialPin[];
         }
       | undefined;
-    if (sc?.ok && Array.isArray(sc.iterations)) {
+    if (!res.isError && sc?.ok && Array.isArray(sc.iterations)) {
       vstate.timelineIterations = sc.iterations;
       vstate.timelineHasGitHead = Boolean(sc.hasGitHead);
       if (typeof sc.isInline === 'boolean') vstate.timelineIsInline = sc.isInline;
+      if (typeof sc.canMutateHistory === 'boolean') vstate.canMutateHistory = sc.canMutateHistory;
       if (vstate.spatialPins.length === 0 && Array.isArray(sc.persistedPins) && sc.persistedPins.length > 0) {
         vhooks.hydratePersistedPins(sc.persistedPins);
       }
@@ -692,6 +821,7 @@ export async function hydrateHistoryForOpenedFile(
   expectedFileUri: string
 ): Promise<void> {
   if (vstate.isStandaloneMode) return;
+  const hydrateToken = ++vstate.fileOpenHydrateToken;
   try {
     const res = await rpcRequest('tools/call', {
       name: 'render_scad',
@@ -701,26 +831,34 @@ export async function hydrateHistoryForOpenedFile(
         code: sourceCode,
       },
     });
-    if (vstate.currentFileUri !== expectedFileUri || vstate.currentProjectId !== null) return;
+    if (
+      hydrateToken !== vstate.fileOpenHydrateToken ||
+      vstate.currentFileUri !== expectedFileUri ||
+      vstate.currentProjectId !== null
+    ) {
+      return;
+    }
     const sc = res.structuredContent as
       | {
           ok?: boolean;
           modelKey?: string;
           hasGitHead?: boolean;
           isInline?: boolean;
+          canMutateHistory?: boolean;
           needsParameterMigration?: boolean;
           legacyMigrationCount?: number;
           iterations?: IterationSummary[];
           persistedPins?: SpatialPin[];
         }
       | undefined;
-    if (sc?.ok && Array.isArray(sc.iterations) && sc.iterations.length > 0) {
+    if (!res.isError && sc?.ok && Array.isArray(sc.iterations) && sc.iterations.length > 0) {
       if (sc.modelKey) {
         vstate.currentModelKey = sc.modelKey;
       }
       vstate.timelineIterations = sc.iterations;
       vstate.timelineHasGitHead = Boolean(sc.hasGitHead);
       vstate.timelineIsInline = Boolean(sc.isInline);
+      vstate.canMutateHistory = Boolean(sc.canMutateHistory);
       vstate.historyLoadedViaFileOpen = true;
       const latest = getLatestTimelineIteration();
       if (latest) {
@@ -728,6 +866,22 @@ export async function hydrateHistoryForOpenedFile(
         vstate.activeIterationId = latest.id;
         if (latest.depsSha256) {
           vstate.latestRecordedDepsSha256 = latest.depsSha256;
+        }
+        // Reconcile render-before-hydrate race: attach already-rendered mesh & HUD metadata
+        if (vstate.lastRenderedFileMesh && vstate.lastRenderedFileMesh.uri === expectedFileUri) {
+          cacheViewerMesh(
+            vstate.currentModelKey,
+            latest.id,
+            vstate.lastRenderedFileMesh.mode,
+            vstate.lastRenderedFileMesh.dataText
+          );
+          vstate.lastRenderedFileMesh = null;
+          vstate.activeSingleDescription = latest.description ?? null;
+          vdom.hudFile.textContent = `${vstate.currentDisplayName} (${latest.label})`;
+          updateHudChangeDescription();
+          if (vstate.currentModelKey) {
+            vstate.lastModelIdentity = vstate.currentModelKey;
+          }
         }
       }
       if (vstate.spatialPins.length === 0 && Array.isArray(sc.persistedPins) && sc.persistedPins.length > 0) {
@@ -744,6 +898,7 @@ export async function hydrateHistoryForOpenedFile(
       );
     } else {
       vstate.historyLoadedViaFileOpen = false;
+      vstate.canMutateHistory = false;
       renderTimelineBar(false);
     }
   } catch {
@@ -775,6 +930,9 @@ export function syncTimelineFromPayload(
   const switchedModel = Boolean(vstate.currentModelKey && nextModelKey && nextModelKey !== vstate.currentModelKey);
   if (switchedModel) {
     clearViewerRevisionCaches();
+    vstate.lastRenderedFileMesh = null;
+    vstate.activeMigrationModelKey = null;
+    setHistoryMigrationBanner(false);
     vstate.timelineIterations = [];
     vstate.timelineSelection = null;
     vstate.pendingNewIterationId = null;
@@ -806,6 +964,14 @@ export function syncTimelineFromPayload(
   vstate.timelineIsInline = Boolean(tl.isInline);
   if (isExternalToolResult) {
     vstate.historyLoadedViaFileOpen = false;
+    vstate.lastRenderedFileMesh = null;
+    vstate.canMutateHistory = Boolean(
+      payload.projectId || (tl.isInline && !vstate.historyLoadedViaFileOpen)
+    );
+    if (vstate.canMutateHistory && vstate.currentModelKey) {
+      vstate.failedMigrationModelKeys.delete(vstate.currentModelKey);
+      vstate.pinPersistNoticeModelKeys.delete(vstate.currentModelKey);
+    }
   }
 
   if (tl.needsParameterMigration) {

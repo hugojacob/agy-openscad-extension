@@ -16,6 +16,7 @@ import {
 import type { SurfacePickResult } from '../../webview/renderer3d.ts';
 import { vdom } from './viewerDom.ts';
 import {
+  appendConsoleLog,
   getActiveIterationSummary,
   rpcRequest,
   updateDisplayPopoverUi,
@@ -235,10 +236,20 @@ export function getVisibleViewPins(): SpatialPin[] {
 
 export function schedulePersistPins(): void {
   if (vstate.isStandaloneMode || !vstate.currentModelKey) return;
+  const modelKeyToSave = vstate.currentModelKey;
+  if (vstate.historyLoadedViaFileOpen && !vstate.currentProjectId && !vstate.canMutateHistory) {
+    if (!vstate.pinPersistNoticeModelKeys.has(modelKeyToSave)) {
+      vstate.pinPersistNoticeModelKeys.add(modelKeyToSave);
+      appendConsoleLog({
+        severity: 'info',
+        message: 'Pins kept active in this view; preview via agent to save pins to workspace.',
+      });
+    }
+    return;
+  }
   if (vstate.pinsSaveTimer) {
     clearTimeout(vstate.pinsSaveTimer);
   }
-  const modelKeyToSave = vstate.currentModelKey;
   const projectIdToSave = vstate.currentProjectId;
   const snapshot = vstate.spatialPins.map((p) => ({ ...p }));
   vstate.pinsSaveTimer = setTimeout(() => {
@@ -251,9 +262,22 @@ export function schedulePersistPins(): void {
         projectId: projectIdToSave ?? undefined,
         pins: snapshot,
       },
-    }).catch(() => {
-      // Non-fatal if host/server cannot persist pins right now
-    });
+    })
+      .then((res) => {
+        const sc = res.structuredContent as { ok?: boolean } | undefined;
+        if ((res.isError || sc?.ok === false) && !vstate.pinPersistNoticeModelKeys.has(modelKeyToSave)) {
+          vstate.pinPersistNoticeModelKeys.add(modelKeyToSave);
+          const content = Array.isArray(res.content) ? res.content : [];
+          const firstText =
+            content[0] && typeof (content[0] as { text?: unknown }).text === 'string'
+              ? (content[0] as { text: string }).text
+              : 'Pins kept active in this view; preview via agent to save pins to workspace.';
+          appendConsoleLog({ severity: 'info', message: firstText });
+        }
+      })
+      .catch(() => {
+        // Non-fatal if host/server cannot persist pins right now
+      });
   }, 220);
 }
 

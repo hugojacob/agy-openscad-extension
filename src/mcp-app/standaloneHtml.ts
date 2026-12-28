@@ -17,7 +17,11 @@ import {
   ensureOwnedPrivateDirAsync,
   ensureOwnedPrivateDirSync,
 } from './atomicFs.ts';
-import { isValidIterationId, type IterationStore } from './iterationStore.ts';
+import {
+  isValidIterationId,
+  type IterationStore,
+  type LoadedIterationRecord,
+} from './iterationStore.ts';
 import {
   resolveContainedTargetPath,
   writeFileAtomicSafe,
@@ -419,8 +423,15 @@ export async function serverBuildStandaloneTimelineAsync(params: {
   inlineMeshes?: Record<string, string>;
   inlineSources?: Record<string, string>;
   store?: IterationStore;
+  loadIterationAsync?: (
+    modelKey: string,
+    iterationId: string
+  ) => Promise<LoadedIterationRecord | null>;
 }): Promise<StandaloneTimelineEntry[]> {
   const store = params.store ?? getIterationStore();
+  const loadIter =
+    params.loadIterationAsync ??
+    ((mKey: string, iterId: string) => store.getIterationAsync(mKey, iterId));
   const selected = selectStandaloneTimelineEntries(
     params.timeline.iterations,
     params.activeIds,
@@ -465,7 +476,7 @@ export async function serverBuildStandaloneTimelineAsync(params: {
     }
 
     if (isValidIterationId(summary.id)) {
-      const loaded = await store.getIterationAsync(params.modelKey, summary.id);
+      const loaded = await loadIter(params.modelKey, summary.id);
       if (loaded) {
         const mesh = inlineMesh ?? loaded.dataText;
         slots.push({

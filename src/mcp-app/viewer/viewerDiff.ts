@@ -20,6 +20,7 @@ import type {
 } from '../../shared/protocol.ts';
 import { vdom } from './viewerDom.ts';
 import {
+  appendConsoleLog,
   getActiveIterationSummary,
   getSupersedeKey,
   hideEmptyState,
@@ -29,6 +30,7 @@ import {
   rpcRequest,
   setDiffViewStyle,
   setSpinner,
+  showActionToast,
   showEmptyState,
   syncSplitWipeUi,
   toggleSplitWipeRightMode,
@@ -63,6 +65,37 @@ export function applyRenderResult(
     vstate.pendingExternalPinTransition = true;
   }
 
+  // Update displayName & projectId BEFORE syncTimelineFromPayload so any background
+  // migrate_history_metadata or refreshTimelineListFromServer RPC sends the NEW model's credentials.
+  const incomingModelKey = payload.timeline?.modelKey ?? payload.modelKey ?? vstate.currentModelKey;
+  if (payload.displayName) {
+    vstate.currentDisplayName = payload.displayName;
+    vdom.hudFile.textContent = vstate.currentDisplayName;
+  }
+  if (isExternalToolResult) {
+    vstate.currentFileUri = null;
+    vstate.lastRenderedFileMesh = null;
+    vstate.currentProjectId = payload.projectId ?? null;
+    if (vstate.currentProjectId) {
+      vstate.canMutateHistory = true;
+      if (incomingModelKey) {
+        vstate.failedMigrationModelKeys.delete(incomingModelKey);
+        vstate.pinPersistNoticeModelKeys.delete(incomingModelKey);
+      }
+    } else {
+      vstate.canMutateHistory = false;
+    }
+  } else if (payload.projectId !== undefined) {
+    vstate.currentProjectId = payload.projectId;
+    if (payload.projectId) {
+      vstate.canMutateHistory = true;
+      if (incomingModelKey) {
+        vstate.failedMigrationModelKeys.delete(incomingModelKey);
+        vstate.pinPersistNoticeModelKeys.delete(incomingModelKey);
+      }
+    }
+  }
+
   const timelineSync = vhooks.syncTimelineFromPayload(payload, isExternalToolResult);
   if (timelineSync.slideDiffTo) {
     vstate.pendingExternalPinTransition = false;
@@ -83,10 +116,6 @@ export function applyRenderResult(
     preserveCamera ||
     (isExternalToolResult && !timelineSync.switchedModel && Boolean(vstate.lastModelIdentity));
 
-  if (payload.displayName) {
-    vstate.currentDisplayName = payload.displayName;
-    vdom.hudFile.textContent = vstate.currentDisplayName;
-  }
   if (typeof payload.sourceCode === 'string') {
     vstate.currentSourceCode = payload.sourceCode;
   }
@@ -96,8 +125,6 @@ export function applyRenderResult(
     vstate.customizerDebounce = undefined;
   }
   if (isExternalToolResult) {
-    vstate.currentFileUri = null;
-    vstate.currentProjectId = payload.projectId ?? null;
     if (vstate.customizerDebounce) {
       clearTimeout(vstate.customizerDebounce);
       vstate.customizerDebounce = undefined;
@@ -106,9 +133,6 @@ export function applyRenderResult(
     vstate.liveCustomizerOverrides = { ...vstate.customizerOverrides };
     vstate.customizerSchemaKey = '';
   } else {
-    if (payload.projectId !== undefined) {
-      vstate.currentProjectId = payload.projectId;
-    }
     if (!payload.isDiff && !viewingHistorical && vstate.customizerDebounce === undefined) {
       const nextLive =
         payload.overrides !== undefined ? { ...payload.overrides } : { ...vstate.liveCustomizerOverrides };
@@ -119,6 +143,7 @@ export function applyRenderResult(
 
   vdom.btnDiff.classList.toggle('hidden', vstate.isStandaloneMode || !vstate.currentProjectId);
 
+  const isFailedLoadPayload = payload.ok === false && payload.status !== 'error';
   const displayedOverrides: Record<string, ParameterValue> =
     viewingHistorical || payload.isDiff ? { ...(payload.overrides ?? {}) } : vstate.customizerOverrides;
   const resolvedParams: CustomizerParameter[] | undefined =
@@ -129,18 +154,20 @@ export function applyRenderResult(
         ? []
         : undefined);
   const activeSummaryForParams = getActiveIterationSummary();
+  const effectiveParamState = payload.parameterState ?? activeSummaryForParams?.parameterState;
   const isMissingMetadata = Boolean(
-    payload.parameterMetadataMissing ||
-      (viewingHistorical &&
-        !payload.isDiff &&
-        (activeSummaryForParams?.parameterMetadataMissing ||
-          (resolvedParams === undefined && !payload.parameterState)))
+    !isFailedLoadPayload &&
+      (payload.parameterMetadataMissing ||
+        (viewingHistorical &&
+          !payload.isDiff &&
+          (activeSummaryForParams?.parameterMetadataMissing ||
+            (resolvedParams === undefined && !effectiveParamState))))
   );
 
   let customizerDiffCtx: CustomizerRenderDiffContext | undefined;
   let baselineMissingMetadata = false;
   let baselineLabelForNote: string | undefined;
-  if (payload.isDiff) {
+  if (payload.isDiff && !isFailedLoadPayload) {
     const fromIterSummary = payload.fromIterationId
       ? vstate.timelineIterations.find((it) => it.id === payload.fromIterationId)
       : undefined;
@@ -171,15 +198,23 @@ export function applyRenderResult(
           payload.fromParameterState ?? fromEntry?.parameterState ?? fromIterSummary?.parameterState,
       };
     }
-  } else if (viewingHistorical && !isMissingMetadata) {
+  } else if (viewingHistorical && !isMissingMetadata && !isFailedLoadPayload) {
     customizerDiffCtx = vhooks.buildPreviousIterationDiffContext(vstate.activeIterationId);
   }
 
-  if (resolvedParams !== undefined || customizerDiffCtx || isMissingMetadata || baselineMissingMetadata) {
+  if (
+    !isFailedLoadPayload &&
+    (resolvedParams !== undefined ||
+      effectiveParamState !== undefined ||
+      customizerDiffCtx ||
+      isMissingMetadata ||
+      baselineMissingMetadata)
+  ) {
     const paramsForUi = resolvedParams ?? [];
     const customizerUiOptions: CustomizerRenderOptions = {
       ...(isMissingMetadata ? { missingMetadata: true } : {}),
       ...(baselineMissingMetadata ? { baselineMissingMetadata: true } : {}),
+      ...(effectiveParamState ? { parameterState: effectiveParamState } : {}),
       versionLabel: payload.toLabel || activeSummaryForParams?.label || undefined,
       baselineLabel: baselineLabelForNote,
     };
@@ -458,6 +493,12 @@ export function applyRenderResult(
         payload.dataText
       );
     }
+  } else if (vstate.currentFileUri && !vstate.currentProjectId && payload.dataText) {
+    vstate.lastRenderedFileMesh = {
+      uri: vstate.currentFileUri,
+      mode: payload.mode === '2d' ? '2d' : '3d',
+      dataText: payload.dataText,
+    };
   }
   updateHudChangeDescription();
   const cachedSuffix = payload.cacheHit ? ' (cached)' : '';
@@ -797,6 +838,13 @@ export async function requestServerRender(
   nonBlocking = false
 ): Promise<void> {
   if (!vstate.currentProjectId && !vstate.currentSourceCode) return;
+  const preventOrphanInlineFork = Boolean(
+    recordTrigger &&
+      vstate.historyLoadedViaFileOpen &&
+      !vstate.currentProjectId &&
+      !vstate.timelineIsInline
+  );
+  const effectiveRecordTrigger = preventOrphanInlineFork ? undefined : recordTrigger;
   const gen = ++vstate.renderGeneration;
   const reqKey = `req_${gen}`;
   vstate.activeRequestKey = reqKey;
@@ -807,7 +855,7 @@ export async function requestServerRender(
     const res = await rpcRequest('tools/call', {
       name: 'render_scad',
       arguments: {
-        ...buildRenderArgs(undefined, recordTrigger, changeDescription),
+        ...buildRenderArgs(undefined, effectiveRecordTrigger, changeDescription),
         requestKey: reqKey,
         supersedeKey: getSupersedeKey('render'),
       },
@@ -816,6 +864,12 @@ export async function requestServerRender(
     const sc = res.structuredContent as RenderPayload | undefined;
     if (sc) {
       applyRenderResult(sc, preserveCamera);
+      if (preventOrphanInlineFork && sc.ok) {
+        const note =
+          'Rendered locally without modifying workspace history; preview via agent to record a new workspace version.';
+        showActionToast('Rendered locally (preview via agent to save to workspace history)');
+        appendConsoleLog({ severity: 'info', message: note });
+      }
     } else if (!nonBlocking) {
       setSpinner(false);
     }

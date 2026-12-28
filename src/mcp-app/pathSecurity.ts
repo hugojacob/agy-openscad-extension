@@ -388,6 +388,10 @@ export class AuthorizedProjectRegistry {
     return undefined;
   }
 
+  listPaths(): string[] {
+    return [...this.projects.values()];
+  }
+
   clear(): void {
     this.projects.clear();
   }
@@ -400,7 +404,7 @@ export class AuthorizedProjectRegistry {
   resolveForModel(
     modelKey: string,
     projectId: string | undefined,
-    store: IterationStore,
+    store?: IterationStore,
     options: { requireProjectId?: boolean } = {}
   ): string | undefined {
     if (projectId) {
@@ -419,17 +423,21 @@ export class AuthorizedProjectRegistry {
       return undefined;
     }
 
-    if (modelKey && isValidModelKey(modelKey)) {
+    if (store && modelKey && isValidModelKey(modelKey)) {
       const info = store.getModelInfo(modelKey);
       if (info?.filePath && info.filePath.toLowerCase().endsWith('.scad')) {
         if (existsSync(info.filePath)) {
-          const real = realpathSync(info.filePath);
-          if (computeModelKey({ filePath: real }).modelKey === modelKey) {
-            return real;
+          try {
+            const real = realpathSync(info.filePath);
+            if (computeModelKey({ filePath: real }).modelKey === modelKey) {
+              return real;
+            }
+          } catch {
+            return undefined;
           }
           return undefined;
         }
-        return info.filePath;
+        return undefined;
       }
     }
 

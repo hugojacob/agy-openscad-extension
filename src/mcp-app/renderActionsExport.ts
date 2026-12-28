@@ -171,7 +171,13 @@ export async function handleRenderExportAction(
             `Iteration "${rawIterationId}" not found for model "${resolvedModelKey}".`
           );
         }
-        overrideFiles = { entryFile: loaded.entryFile, files: loaded.files };
+        const exportFiles =
+          loaded.files.length > 0
+            ? loaded.files
+            : loaded.sourceCode
+              ? [{ path: loaded.entryFile || 'main.scad', content: loaded.sourceCode, encoding: 'utf8' as const }]
+              : [];
+        overrideFiles = { entryFile: loaded.entryFile, files: exportFiles };
         exportVersionLabel = rawVersionLabel || loaded.summary.label;
         if (
           Object.keys(effectiveOverrides).length === 0 &&

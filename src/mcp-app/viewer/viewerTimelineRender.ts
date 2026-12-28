@@ -136,8 +136,10 @@ export function positionTimelineThumbsAndRange(): void {
 
 export function scrollTimelineToTick(iterId: string): void {
   if (!vdom.timelineTrackScroll || !vdom.timelineTicksEl) return;
+  const escapedId =
+    typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(iterId) : iterId;
   const target = vdom.timelineTicksEl.querySelector<HTMLButtonElement>(
-    `.timeline-tick[data-iteration-id="${CSS.escape ? CSS.escape(iterId) : iterId}"]`
+    `.timeline-tick[data-iteration-id="${escapedId}"]`
   );
   if (!target) return;
   const viewTop = vdom.timelineTrackScroll.scrollTop;
@@ -352,7 +354,11 @@ export function renderTimelineBar(scrollToActive = false): void {
   }
 
   if (vdom.btnTimelineClear) {
-    const showClear = vstate.timelineIsInline && !vstate.isStandaloneMode && totalCount > 0;
+    const showClear =
+      !vstate.isStandaloneMode &&
+      totalCount > 0 &&
+      vstate.timelineIsInline &&
+      vstate.canMutateHistory;
     vdom.btnTimelineClear.classList.toggle('hidden', !showClear);
   }
 

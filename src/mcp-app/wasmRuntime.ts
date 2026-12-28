@@ -22,7 +22,7 @@ import {
   isValidModelKey,
   type LoadedIterationRecord,
 } from './iterationStore.ts';
-import { defaultServerLogger } from './logger.ts';
+import { defaultServerLogger, type ServerLogger } from './logger.ts';
 import { PATH_SEC_VALID_DEFINE_KEY, type LocalFileBundle } from './pathSecurity.ts';
 import {
   WasmWorkerPool,
@@ -389,6 +389,7 @@ export async function serverResolvePersistedIterationMesh(
     ) => Promise<LoadedIterationRecord | null>;
     absEntry?: string;
     workspaceRoot?: string;
+    logger?: ServerLogger;
     timeoutMs?: number;
     supersedeKey?: string;
     supersedeGroupId?: string;
@@ -406,6 +407,7 @@ export async function serverResolvePersistedIterationMesh(
   if (!isValidModelKey(modelKey) || !isValidIterationId(iterationId)) {
     return null;
   }
+  const logger = options?.logger ?? defaultServerLogger;
   const store = options?.store ?? getIterationStore();
   const loaded = options?.loadIterationAsync
     ? await options.loadIterationAsync(modelKey, iterationId)
@@ -424,14 +426,24 @@ export async function serverResolvePersistedIterationMesh(
     };
   }
 
+  const effectiveFiles =
+    loaded.files.length > 0
+      ? loaded.files
+      : loaded.sourceCode
+        ? [{ path: loaded.entryFile || 'main.scad', content: loaded.sourceCode, encoding: 'utf8' as const }]
+        : [];
+  if (effectiveFiles.length === 0) {
+    return null;
+  }
+
   let wsRoot = options?.workspaceRoot;
   if (!wsRoot && options?.absEntry) {
     const absEntryPath = options.absEntry;
     wsRoot = await resolveWorkspaceRootAsync(absEntryPath).catch(() => dirname(absEntryPath));
   }
   const [extLibs, projectFonts] = await Promise.all([
-    collectExternalLibraryFilesAsync(loaded.files, wsRoot, {
-      logger: defaultServerLogger,
+    collectExternalLibraryFilesAsync(effectiveFiles, wsRoot, {
+      logger,
     }),
     wsRoot
       ? collectProjectFontsAsync(wsRoot, options?.absEntry ? dirname(options.absEntry) : undefined)
@@ -439,7 +451,7 @@ export async function serverResolvePersistedIterationMesh(
   ]);
 
   const rendered = await serverRenderOffWith2dFallback({
-    files: loaded.files,
+    files: effectiveFiles,
     entryFile: loaded.entryFile,
     libraryFiles: extLibs.libraryFiles,
     projectFonts,
@@ -466,7 +478,7 @@ export async function serverResolvePersistedIterationMesh(
       bounds = parsed.bounds;
       triangleCount = parsed.triangleCount;
     } catch (parseErr) {
-      defaultServerLogger.debug('Preserving prior iteration bounds after OFF parse failure', {
+      logger.debug('Preserving prior iteration bounds after OFF parse failure', {
         component: 'wasmRuntime',
         modelKey,
         iterationId,

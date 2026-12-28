@@ -95,17 +95,11 @@ export function updateHistoricalCustomizerGuard(): void {
   }
 }
 
-export function buildBaselineParametersForDiff(
-  diffCtx: CustomizerRenderDiffContext
-): { params: CustomizerParameter[]; overrides: Record<string, ParameterValue> } {
-  if (diffCtx.fromParameters && diffCtx.fromParameters.length > 0) {
-    return {
-      params: diffCtx.fromParameters,
-      overrides: diffCtx.fromOverrides ?? {},
-    };
-  }
-  const state = diffCtx.fromParameterState ?? diffCtx.fromOverrides ?? {};
-  const synth: CustomizerParameter[] = Object.keys(state).map((name) => {
+export function buildSyntheticParametersFromState(
+  state: Record<string, ParameterValue> | undefined
+): CustomizerParameter[] {
+  if (!state) return [];
+  return Object.keys(state).map((name) => {
     const val = state[name];
     const type: CustomizerParameter['type'] =
       typeof val === 'boolean'
@@ -117,7 +111,19 @@ export function buildBaselineParametersForDiff(
             : 'string';
     return { name, section: 'Parameters', description: '', type, value: val, line: 0 };
   });
-  return { params: synth, overrides: {} };
+}
+
+export function buildBaselineParametersForDiff(
+  diffCtx: CustomizerRenderDiffContext
+): { params: CustomizerParameter[]; overrides: Record<string, ParameterValue> } {
+  if (diffCtx.fromParameters && diffCtx.fromParameters.length > 0) {
+    return {
+      params: diffCtx.fromParameters,
+      overrides: diffCtx.fromOverrides ?? {},
+    };
+  }
+  const state = diffCtx.fromParameterState ?? diffCtx.fromOverrides ?? {};
+  return { params: buildSyntheticParametersFromState(state), overrides: {} };
 }
 
 export function createMissingMetadataNote(titleText: string, bodyText: string): HTMLDivElement {
@@ -174,7 +180,16 @@ export function renderCustomizerUI(
     );
   }
 
-  const snapshot = buildIterationParameterSnapshot(parameters, activeOverrides);
+  const effectiveParameters =
+    parameters.length > 0
+      ? parameters
+      : options?.parameterState && Object.keys(options.parameterState).length > 0
+        ? buildSyntheticParametersFromState(options.parameterState)
+        : parameters;
+  const effectiveOverrides =
+    parameters.length > 0 ? activeOverrides : {};
+
+  const snapshot = buildIterationParameterSnapshot(effectiveParameters, effectiveOverrides);
   const diffItems: ParameterDiffItem[] | null =
     diffCtx && !options?.baselineMissingMetadata
       ? (() => {
@@ -182,8 +197,8 @@ export function renderCustomizerUI(
           return diffIterationParameters(
             baseline.params,
             baseline.overrides,
-            parameters,
-            activeOverrides
+            effectiveParameters,
+            effectiveOverrides
           );
         })()
       : null;
