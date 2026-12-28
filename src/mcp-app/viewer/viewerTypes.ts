@@ -469,7 +469,10 @@ export interface ViewerHooks {
   setPinModeEnabled(enabled: boolean): void;
   syncMeasureModeForActiveViewport(mode: '2d' | '3d'): void;
   syncPinsAfterRender(wasExternal: boolean, mode: '3d' | '2d', switchedModelByTimeline?: boolean): void;
-  syncTimelineFromPayload(payload: RenderPayload, isExternalToolResult: boolean): void;
+  syncTimelineFromPayload(
+    payload: RenderPayload,
+    isExternalToolResult: boolean
+  ): { skipViewportOverwrite: boolean; slideDiffTo?: TimelineSelection; switchedModel: boolean };
   syncViewCubeModeUi(): void;
   syncViewCubeTransform(): void;
   toggleXRayDisplay(): void;
