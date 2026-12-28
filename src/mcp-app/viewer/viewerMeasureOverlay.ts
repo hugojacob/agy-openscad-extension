@@ -3,7 +3,7 @@
 // Licensed under the MIT License. See LICENSE for details.
 
 import { formatMeasureLength } from '../../shared/cadMeasure.ts';
-import type { MeasureHoverState } from '../../webview/renderer3d.ts';
+import type { MeasureHoverState, MeasureOverlayFrame } from '../../webview/renderer3d.ts';
 import { vdom } from './viewerDom.ts';
 import { vstate } from './viewerState.ts';
 

@@ -8,6 +8,7 @@ import {
   formatMeasureLength,
   nextKeptMeasurementId,
   type CircleSpacingMode,
+  type KeptMeasurement,
   type MeasureAxisLock,
   type MeasureSnapFilters,
   type MeasureSubMode,

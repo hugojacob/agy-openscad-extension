@@ -2,12 +2,25 @@
 // SPDX-License-Identifier: MIT
 // Licensed under the MIT License. See LICENSE for details.
 
-import { MAX_SPATIAL_PINS } from '../../shared/spatialPins.ts';
+import {
+  classifyCardinalFace,
+  computeBoundsOffsets,
+  computeCalloutLeaderGeometry,
+  computeIdlePinTagOffset,
+  formatPinProvenanceTag,
+  MAX_SPATIAL_PINS,
+  projectWorldToScreen,
+  type SpatialPin,
+  type VisiblePinCallout,
+} from '../../shared/spatialPins.ts';
+import type { SurfacePickResult } from '../../webview/renderer3d.ts';
 import { vdom } from './viewerDom.ts';
 import {
   getActiveIterationSummary,
+  rpcRequest,
   updateDisplayPopoverUi,
   updatePinCardSendButton,
+  vhooks,
   vruntime,
   vstate,
 } from './viewerState.ts';

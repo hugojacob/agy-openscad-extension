@@ -2,12 +2,25 @@
 // SPDX-License-Identifier: MIT
 // Licensed under the MIT License. See LICENSE for details.
 
-import type { CustomizerParameter, ParameterValue } from '../../shared/protocol.ts';
+import {
+  buildIterationParameterSnapshot,
+  diffIterationParameters,
+  formatParameterStateValue,
+  normalizeIterationDescription,
+} from '../../shared/iterationHistory.ts';
+import { applyCustomizerValuesToSource } from '../../shared/openscadParser.ts';
+import type {
+  CustomizerParameter,
+  IterationParameterEntry,
+  ParameterDiffItem,
+  ParameterValue,
+} from '../../shared/protocol.ts';
 import { vdom } from './viewerDom.ts';
 import {
   getActiveIterationSummary,
   isViewingHistoricalIteration,
   renderConsoleLogs,
+  rpcRequest,
   syncDrawerWorkspaceLayout,
   vhooks,
   vruntime,

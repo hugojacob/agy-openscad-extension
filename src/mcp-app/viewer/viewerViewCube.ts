@@ -2,9 +2,28 @@
 // SPDX-License-Identifier: MIT
 // Licensed under the MIT License. See LICENSE for details.
 
-import { cycleMeasureSubMode } from '../../shared/cadMeasure.ts';
-import { VIEWCUBE_REGIONS, type ViewCubeRegionId } from '../../shared/viewCube.ts';
-import { resolveViewportShortcut } from '../../shared/viewportShortcuts.ts';
+import { cycleAxisLock, cycleMeasureSubMode } from '../../shared/cadMeasure.ts';
+import type { CameraPreset } from '../../shared/protocol.ts';
+import {
+  vcComputeCameraBasis,
+  vcComputeCssMatrix3d,
+  vcComputeFaceShade,
+  vcComputePoleRollTarget,
+  vcComputeViewportTier,
+  vcIsPoleView,
+  vcProjectTriadAxes,
+  vcResolveEffectiveRegion,
+  VIEWCUBE_FACE_TOPOLOGY,
+  VIEWCUBE_PRESET_TO_REGION,
+  VIEWCUBE_REGIONS,
+  type ViewCubeFaceId,
+  type ViewCubeRegionId,
+} from '../../shared/viewCube.ts';
+import {
+  resolveViewportShortcut,
+  VIEWPORT_SHORTCUT_CATALOG,
+  type ViewportShortcutAction,
+} from '../../shared/viewportShortcuts.ts';
 import { vdom } from './viewerDom.ts';
 import {
   showActionToast,
