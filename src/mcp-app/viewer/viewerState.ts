@@ -421,7 +421,7 @@ export function showActionToast(message: string, durationMs = 1500): void {
   vdom.toastPill.classList.add('visible');
   if (vstate.vcToastTimer) clearTimeout(vstate.vcToastTimer);
   vstate.vcToastTimer = setTimeout(() => {
-    vdom.toastPill.classList.remove('visible');
+    vdom.toastPill?.classList.remove('visible');
     vstate.vcToastTimer = null;
   }, durationMs);
 }

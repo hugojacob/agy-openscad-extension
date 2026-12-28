@@ -321,7 +321,7 @@ export function keepActiveMeasurement(): void {
     ];
   }
 
-  const entry: KeptMeasurement = {
+  const baseEntry: KeptMeasurement = {
     id,
     mode,
     p1,
@@ -335,7 +335,10 @@ export function keepActiveMeasurement(): void {
     anchor,
     is2d: vstate.currentMode === '2d',
   };
-  entry.label = formatKeptMeasurementLabel(entry, vstate.measureUnit);
+  const entry: KeptMeasurement = {
+    ...baseEntry,
+    label: formatKeptMeasurementLabel(baseEntry, vstate.measureUnit),
+  };
 
   vstate.keptMeasurements.push(entry);
   syncKeptMeasurementsToRenderers();
@@ -711,19 +714,19 @@ export function bindMeasureEvents(): void {
     }
   });
   vdom.measOptLw?.addEventListener('input', () => {
-    const val = Number(vdom.measOptLw.value);
+    const val = Number(vdom.measOptLw?.value);
     if (Number.isFinite(val)) applyMeasureVisualSettingsUpdate({ lineWidth: val });
   });
   vdom.measOptZoom?.addEventListener('input', () => {
-    const val = Number(vdom.measOptZoom.value);
+    const val = Number(vdom.measOptZoom?.value);
     if (Number.isFinite(val)) applyMeasureVisualSettingsUpdate({ loupeZoom: val });
   });
   vdom.measOptProx?.addEventListener('input', () => {
-    const val = Number(vdom.measOptProx.value);
+    const val = Number(vdom.measOptProx?.value);
     if (Number.isFinite(val)) applyMeasureVisualSettingsUpdate({ proximityRadiusPx: val });
   });
   vdom.measOptDots?.addEventListener('input', () => {
-    const val = Number(vdom.measOptDots.value);
+    const val = Number(vdom.measOptDots?.value);
     if (Number.isFinite(val)) applyMeasureVisualSettingsUpdate({ baselineDotOpacity: val / 100 });
   });
   vdom.btnMeasFaceReveal?.addEventListener('click', () => {

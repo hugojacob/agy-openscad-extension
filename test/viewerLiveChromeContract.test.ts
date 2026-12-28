@@ -202,12 +202,18 @@ const log = {
   done: false,
 };
 window.__TEST_RESULT__ = log;
+function maybeFinish() {
+  if (log.teardownOk && log.opaqueInitReceived) {
+    log.done = true;
+  }
+}
 
 window.addEventListener('message', (ev) => {
   const msg = ev.data || {};
   if (ev.source === opaqueFrame.contentWindow) {
     if (msg.method === 'ui/initialize') {
       log.opaqueInitReceived = true;
+      maybeFinish();
     }
     return;
   }
@@ -305,7 +311,8 @@ window.addEventListener('message', (ev) => {
             // 5. Trigger real Chromium pagehide teardown by navigating iframe to about:blank
             frame.addEventListener('load', () => {
               log.teardownOk = true;
-              log.done = true;
+              maybeFinish();
+              setTimeout(() => { log.done = true; }, 4000);
             }, { once: true });
             frame.src = 'about:blank';
           } catch (e) {

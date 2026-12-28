@@ -852,21 +852,22 @@ export function bindDiffEvents(): void {
   vdom.btnDiffXRay?.addEventListener('click', () => vhooks.toggleXRayDisplay());
   vdom.btnSplitRightToggle?.addEventListener('click', () => toggleSplitWipeRightMode());
 
-  if (vdom.splitCurtain) {
-    vdom.splitCurtain.addEventListener('pointerdown', (e) => {
+  const splitCurtain = vdom.splitCurtain;
+  if (splitCurtain) {
+    splitCurtain.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       e.stopPropagation();
       vstate.splitCurtainDragging = true;
-      vdom.splitCurtain.classList.add('dragging');
+      splitCurtain.classList.add('dragging');
       try {
-        vdom.splitCurtain.setPointerCapture(e.pointerId);
+        splitCurtain.setPointerCapture(e.pointerId);
       } catch {
         // Non-fatal in minimal DOM shims
       }
       updateSplitWipeRatioFromClientX(e.clientX);
     });
 
-    vdom.splitCurtain.addEventListener('pointermove', (e) => {
+    splitCurtain.addEventListener('pointermove', (e) => {
       if (!vstate.splitCurtainDragging) return;
       e.preventDefault();
       e.stopPropagation();
@@ -876,20 +877,20 @@ export function bindDiffEvents(): void {
     const endSplitCurtainDrag = (e: PointerEvent): void => {
       if (!vstate.splitCurtainDragging) return;
       vstate.splitCurtainDragging = false;
-      vdom.splitCurtain.classList.remove('dragging');
+      splitCurtain.classList.remove('dragging');
       try {
-        if (vdom.splitCurtain.hasPointerCapture(e.pointerId)) {
-          vdom.splitCurtain.releasePointerCapture(e.pointerId);
+        if (splitCurtain.hasPointerCapture(e.pointerId)) {
+          splitCurtain.releasePointerCapture(e.pointerId);
         }
       } catch {
         // Non-fatal
       }
     };
 
-    vdom.splitCurtain.addEventListener('pointerup', endSplitCurtainDrag);
-    vdom.splitCurtain.addEventListener('pointercancel', endSplitCurtainDrag);
+    splitCurtain.addEventListener('pointerup', endSplitCurtainDrag);
+    splitCurtain.addEventListener('pointercancel', endSplitCurtainDrag);
 
-    vdom.splitCurtain.addEventListener('keydown', (e) => {
+    splitCurtain.addEventListener('keydown', (e) => {
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
         vstate.splitWipeRatio = Math.max(0.05, vstate.splitWipeRatio - 0.05);

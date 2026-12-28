@@ -570,8 +570,9 @@ let vcDragState: {
 } | null = null;
 
 export function bindViewCubeAndViewportEvents(signal?: AbortSignal): void {
-  if (vdom.vcStage) {
-    vdom.vcStage.addEventListener('pointermove', (e) => {
+  const vcStage = vdom.vcStage;
+  if (vcStage) {
+    vcStage.addEventListener('pointermove', (e) => {
       if (vcDragState) {
         if (vcDragState.pointerId !== e.pointerId) return;
         const dx = e.clientX - vcDragState.lastX;
@@ -583,7 +584,7 @@ export function bindViewCubeAndViewportEvents(signal?: AbortSignal): void {
           Math.hypot(e.clientX - vcDragState.startX, e.clientY - vcDragState.startY) > 3
         ) {
           vcDragState.moved = true;
-          vdom.vcStage.classList.add('dragging');
+          vcStage.classList.add('dragging');
           setVcHoverRegion(null);
         }
         if (vcDragState.moved) {
@@ -605,11 +606,11 @@ export function bindViewCubeAndViewportEvents(signal?: AbortSignal): void {
       setVcHoverRegion(effective);
     });
 
-    vdom.vcStage.addEventListener('pointerleave', () => {
+    vcStage.addEventListener('pointerleave', () => {
       if (!vcDragState) setVcHoverRegion(null);
     });
 
-    vdom.vcStage.addEventListener('pointerdown', (e) => {
+    vcStage.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
       const target = e.target as HTMLElement | null;
       if (target?.closest('.vc-home-btn, .vc-roll-btn')) return;
@@ -626,16 +627,16 @@ export function bindViewCubeAndViewportEvents(signal?: AbortSignal): void {
         regionId: (cell?.dataset.region as ViewCubeRegionId | undefined) ?? null,
         faceId: (cell?.dataset.face as ViewCubeFaceId | undefined) ?? null,
       };
-      vdom.vcStage.setPointerCapture(e.pointerId);
+      vcStage.setPointerCapture(e.pointerId);
     });
 
-    vdom.vcStage.addEventListener('pointerup', (e) => {
+    vcStage.addEventListener('pointerup', (e) => {
       if (!vcDragState || vcDragState.pointerId !== e.pointerId) return;
       const drag = vcDragState;
       vcDragState = null;
-      vdom.vcStage.classList.remove('dragging');
+      vcStage.classList.remove('dragging');
       try {
-        vdom.vcStage.releasePointerCapture(drag.pointerId);
+        vcStage.releasePointerCapture(drag.pointerId);
       } catch {
         // Ignore pointer capture release errors
       }
@@ -646,10 +647,10 @@ export function bindViewCubeAndViewportEvents(signal?: AbortSignal): void {
       }
     });
 
-    vdom.vcStage.addEventListener('pointercancel', (e) => {
+    vcStage.addEventListener('pointercancel', (e) => {
       if (!vcDragState || vcDragState.pointerId !== e.pointerId) return;
       vcDragState = null;
-      vdom.vcStage.classList.remove('dragging');
+      vcStage.classList.remove('dragging');
     });
   }
 
