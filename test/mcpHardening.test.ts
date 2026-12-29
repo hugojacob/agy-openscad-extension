@@ -20,7 +20,11 @@ import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { PassThrough, type Readable, type Writable } from 'node:stream';
 import test from 'node:test';
-import { withAdvisoryFileLockAsync } from '../src/mcp-app/atomicFs.ts';
+import {
+  withAdvisoryFileLockAsync,
+  writeFileAtomicSafe,
+  writeFileAtomicSafeAsync,
+} from '../src/mcp-app/atomicFs.ts';
 import { DeferredAssetStore } from '../src/mcp-app/deferredAssets.ts';
 import { evaluateScadDiff } from '../src/mcp-app/diffService.ts';
 import { evaluateScadExport } from '../src/mcp-app/exportService.ts';
@@ -46,6 +50,12 @@ import {
   pruneSnapshotDirFifoAsync,
   saveSnapshotPngAsync,
 } from '../src/mcp-app/snapshotStore.ts';
+import {
+  clearViewerHtmlCache,
+  getViewerHtml,
+  writeStandalonePreviewHtml,
+  writeStandalonePreviewHtmlAsync,
+} from '../src/mcp-app/standaloneHtml.ts';
 import { MCP_TOOLS, findToolDefinition } from '../src/mcp-app/toolsSchema.ts';
 import {
   JSONRPC_INVALID_PARAMS,
@@ -53,12 +63,14 @@ import {
   JSONRPC_SERVER_NOT_INITIALIZED,
   JsonRpcTransport,
   createBoundedLineReader,
+  parseJsonRpcLine,
 } from '../src/mcp-app/transport.ts';
 import {
   createViewerRpcClient,
   type ViewerRpcMessage,
   type ViewerRpcWindowLike,
 } from '../src/mcp-app/viewerRpc.ts';
+import { ensureWorkspaceGitRepoAsync } from '../src/mcp-app/workspaceHistoryGit.ts';
 
 const ROOT = resolve(import.meta.dirname, '..');
 const PLUGIN_DIR = join(ROOT, 'antigravity-plugin');
@@ -314,22 +326,30 @@ test('P1: snapshotStore symlink/atomic hardening, sanitizeOverrides bounds, boun
     assert.equal(closedCount, 1);
     reader.close();
 
-    // 4. JsonRpcTransport enforces maxQueuedWrites + signals inbound backpressure pause/resume
+    // 4. JsonRpcTransport enforces maxReservedResponseWrites + notification queue eviction + backpressure pause/resume
     const bpOut = new CaptureWritable();
     bpOut.returnFalseOnWrite = true;
     const bpStates: boolean[] = [];
     const bpTransport = new JsonRpcTransport({
       output: bpOut as unknown as Writable,
       maxQueuedWrites: 2,
+      maxReservedResponseWrites: 2,
       onBackpressureChange: (paused) => bpStates.push(paused),
     });
     bpTransport.send({ jsonrpc: '2.0', id: 1, result: {} }); // writes immediately, triggers waitingForDrain
-    bpTransport.send({ jsonrpc: '2.0', id: 2, result: {} }); // queued #1
-    bpTransport.send({ jsonrpc: '2.0', id: 3, result: {} }); // queued #2
-    bpTransport.send({ jsonrpc: '2.0', id: 4, result: {} }); // dropped (exceeds maxQueuedWrites=2)
+    bpTransport.send({ jsonrpc: '2.0', id: 2, result: {} }); // queued response #1
+    bpTransport.send({ jsonrpc: '2.0', id: 3, result: {} }); // queued response #2
+    bpTransport.send({ jsonrpc: '2.0', id: 4, result: {} }); // dropped response (exceeds maxReservedResponseWrites=2)
     assert.equal(bpTransport.queuedWriteCount, 2);
     assert.equal(bpTransport.droppedWriteCount, 1);
+    assert.equal(bpTransport.droppedResponseCount, 1);
     assert.equal(bpStates[0], true);
+
+    // Notifications evict oldest notification without dropping reserved responses
+    bpTransport.send({ jsonrpc: '2.0', method: 'notifications/progress', params: { seq: 1 } });
+    bpTransport.send({ jsonrpc: '2.0', method: 'notifications/progress', params: { seq: 2 } });
+    bpTransport.send({ jsonrpc: '2.0', method: 'notifications/progress', params: { seq: 3 } });
+    assert.equal(bpTransport.droppedResponseCount, 1, 'notifications must never evict reserved responses');
 
     bpOut.returnFalseOnWrite = false;
     bpOut.emit('drain');
@@ -838,5 +858,425 @@ test('snapshotStore saveSnapshotPngAsync serializes concurrent bursts in arrival
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
     rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('Tri-reviewer hardening: M1 export non-self-auth, M3 history symlink rejection, M7 atomic symlink guard, M12 lock owner token', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'openscad-m1-m3-m7-m12-'));
+  const outsideDir = mkdtempSync(join(tmpdir(), 'openscad-m-outside-'));
+  const prevPluginRoot = process.env.PLUGIN_ROOT;
+  try {
+    process.env.PLUGIN_ROOT = PLUGIN_DIR;
+    // M7: writeFileAtomic / writeFileAtomicAsync reject symlink target even without matchedRealRoot
+    const outsideTarget = join(outsideDir, 'precious.txt');
+    writeFileSync(outsideTarget, 'UNTOUCHED', 'utf8');
+    const symDest = join(tmpDir, 'sym-dest.txt');
+    symlinkSync(outsideTarget, symDest);
+    assert.throws(
+      () => writeFileAtomicSafe(symDest, 'PWNED-SYNC'),
+      /symlink|symbolic link/i
+    );
+    await assert.rejects(
+      () => writeFileAtomicSafeAsync(symDest, 'PWNED-ASYNC'),
+      /symlink|symbolic link/i
+    );
+    assert.equal(readFileSync(outsideTarget, 'utf8'), 'UNTOUCHED');
+
+    // M3: symlinked .openscad_history is rejected by IterationStore, ensureWorkspaceGitRepoAsync, and ServerContext
+    const wsDir = join(tmpDir, 'ws');
+    mkdirSync(wsDir, { recursive: true });
+    const symHistory = join(wsDir, '.openscad_history');
+    symlinkSync(outsideDir, symHistory);
+    assert.throws(() => new IterationStore({ rootDir: symHistory }), /symlink|symbolic link/i);
+    const gitRepoRes = await ensureWorkspaceGitRepoAsync(
+      wsDir,
+      new ServerLogger({ stderrMinLevel: null })
+    );
+    assert.equal(gitRepoRes.ok, false, 'ensureWorkspaceGitRepoAsync must refuse symlinked .openscad_history');
+    assert.equal(existsSync(join(outsideDir, 'README.md')), false, 'README.md must not be written through symlink');
+    const defaultStore = new IterationStore({ rootDir: join(tmpDir, 'default-store') });
+    const ctx = createServerContext({
+      logger: new ServerLogger({ stderrMinLevel: null }),
+      iterationStore: defaultStore,
+    });
+    const resolvedHandle = await ctx.resolveIterationStoreForModelAsync({ workspaceRoot: wsDir });
+    assert.equal(
+      resolvedHandle.isWorkspaceHistory,
+      false,
+      'resolveIterationStoreForModelAsync must not mount symlinked .openscad_history as workspace store'
+    );
+    assert.equal(resolvedHandle.store, defaultStore);
+
+    // M1: evaluateScadExport with registerAuthorizedProject: false does NOT authorize workspace for overwrite: true,
+    // and render_scad({ action: 'export', overwrite: false }) -> overwrite: true cannot self-authorize either.
+    const wsOk = join(tmpDir, 'ws-ok');
+    mkdirSync(wsOk, { recursive: true });
+    const scadFile = join(wsOk, 'part.scad');
+    writeFileSync(scadFile, 'cube(5);\n', 'utf8');
+    const realScad = realpathSync(scadFile);
+    const expDirect = await evaluateScadExport({
+      filePath: realScad,
+      format: 'off',
+      backend: 'manifold',
+      overrides: {},
+      registerAuthorizedProject: false,
+      serverContext: ctx,
+    });
+    assert.equal(expDirect.isError, false);
+    assert.equal(
+      ctx.authorizedProjects.hasPath(realScad),
+      false,
+      'export with registerAuthorizedProject: false must not self-authorize the workspace'
+    );
+
+    // Record part.scad in defaultStore ONLY (still NOT in ctx.authorizedProjects), then test two-step renderActions bypass
+    const existingPartOff = join(wsOk, 'part_v1.off');
+    writeFileSync(existingPartOff, 'EXISTING-OFF', 'utf8');
+    const { modelKey: partKey } = computeModelKey({ filePath: realScad });
+    await defaultStore.recordIterationAsync({
+      filePath: realScad,
+      displayName: 'part.scad',
+      trigger: 'llm',
+      status: 'ok',
+      mode: '3d',
+      format: 'off',
+      backend: 'manifold',
+      depsSha256: 'd'.repeat(64),
+      entryFile: 'part.scad',
+      sourceCode: 'cube(5);\n',
+      files: [{ path: 'part.scad', content: 'cube(5);\n', encoding: 'utf8' }],
+      overrides: {},
+      parameters: [],
+      logs: [],
+      dataText: 'OFF\n0 0 0\n',
+    });
+    const m1Out = new CaptureWritable();
+    const m1Transport = new JsonRpcTransport({ output: m1Out as unknown as Writable });
+    await dispatchRenderScadAction(
+      { transport: m1Transport, id: 201, serverContext: ctx },
+      { action: 'export', modelKey: partKey, exportFormat: 'off', overwrite: false }
+    );
+    assert.equal(
+      ctx.authorizedProjects.hasPath(realScad),
+      false,
+      'render_scad export(overwrite: false) must not self-authorize the workspace'
+    );
+    await dispatchRenderScadAction(
+      { transport: m1Transport, id: 202, serverContext: ctx },
+      { action: 'export', modelKey: partKey, exportFormat: 'off', overwrite: true }
+    );
+    const m1OverwriteResp = m1Out.messages().find((m) => m.id === 202)?.result as {
+      isError?: boolean;
+      structuredContent?: { error?: string };
+    };
+    assert.equal(m1OverwriteResp?.isError, true);
+    assert.match(m1OverwriteResp?.structuredContent?.error ?? '', /authorized workspace session/i);
+    assert.equal(readFileSync(existingPartOff, 'utf8'), 'EXISTING-OFF');
+    m1Transport.dispose();
+
+    // M12: advisory lock writes cryptographic token and never unlinks a reclaimed lock owned by another token
+    const lockPath = join(tmpDir, 'test.lock');
+    await withAdvisoryFileLockAsync(lockPath, async () => {
+      const content = JSON.parse(readFileSync(lockPath, 'utf8')) as {
+        pid?: number;
+        token?: string;
+      };
+      assert.equal(content.pid, process.pid);
+      assert.ok(typeof content.token === 'string' && content.token.length >= 16);
+      // Simulate another holder taking over the lock file
+      writeFileSync(
+        lockPath,
+        JSON.stringify({ pid: process.pid, ts: Date.now(), token: 'different-owner-token' }),
+        'utf8'
+      );
+    });
+    assert.equal(
+      existsSync(lockPath),
+      true,
+      'lock release must not unlink a lock file whose owner token changed'
+    );
+    rmSync(lockPath, { force: true });
+  } finally {
+    if (prevPluginRoot === undefined) delete process.env.PLUGIN_ROOT;
+    else process.env.PLUGIN_ROOT = prevPluginRoot;
+    rmSync(tmpDir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('Tri-reviewer hardening: M11/M5 standalone HTML strict marker & $-replacement safety, M8 null-origin post-pin rejection, M9 id:null & view_scad_file object', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'openscad-m5-m8-m9-'));
+  const prevPluginRoot = process.env.PLUGIN_ROOT;
+  try {
+    process.env.PLUGIN_ROOT = PLUGIN_DIR;
+    clearViewerHtmlCache();
+    const viewerHtmlPath = join(PLUGIN_DIR, 'scripts', 'viewer.html');
+    const loadBuiltViewerHtml = () => getViewerHtml(viewerHtmlPath);
+    // M11: Existing HTML containing only old weak marker "OpenSCAD 3D Preview" (not __OPENSCAD_PRELOADED_PAYLOAD__) must NOT be overwritten
+    const foreignHtml = join(tmpDir, 'foreign.preview.html');
+    writeFileSync(
+      foreignHtml,
+      '<!DOCTYPE html><html><head><title>OpenSCAD 3D Preview Notes</title></head><body>Keep me</body></html>',
+      'utf8'
+    );
+    assert.throws(
+      () =>
+        writeStandalonePreviewHtml(
+          { ok: true, mode: '3d', displayName: 'x.scad', sourceCode: 'cube(1);' },
+          'x.scad',
+          foreignHtml,
+          tmpDir,
+          loadBuiltViewerHtml
+        ),
+      /non-OpenSCAD preview|refusing to overwrite/i
+    );
+    await assert.rejects(
+      () =>
+        writeStandalonePreviewHtmlAsync(
+          { ok: true, mode: '3d', displayName: 'x.scad', sourceCode: 'cube(1);' },
+          'x.scad',
+          foreignHtml,
+          tmpDir,
+          loadBuiltViewerHtml
+        ),
+      /non-OpenSCAD preview|refusing to overwrite/i
+    );
+
+    // M5: Payload containing $', $$, $& must survive verbatim without String.prototype.replace expansion
+    const dollarCode = 'label = "price $100 $\' $$ $& $`"; cube(5);';
+    const outSync = join(tmpDir, 'dollar-sync.preview.html');
+    const outAsync = join(tmpDir, 'dollar-async.preview.html');
+    writeStandalonePreviewHtml(
+      { ok: true, mode: '3d', displayName: 'dollar.scad', sourceCode: dollarCode },
+      'dollar.scad',
+      outSync,
+      tmpDir,
+      loadBuiltViewerHtml
+    );
+    await writeStandalonePreviewHtmlAsync(
+      { ok: true, mode: '3d', displayName: 'dollar.scad', sourceCode: dollarCode },
+      'dollar.scad',
+      outAsync,
+      tmpDir,
+      loadBuiltViewerHtml
+    );
+    for (const f of [outSync, outAsync]) {
+      const html = readFileSync(f, 'utf8');
+      assert.ok(html.includes('price $100'), `expected literal dollar payload in ${f}`);
+      assert.ok(html.includes("price $100 $' $$ $\\u0026 $`"), `expected unexpanded $-sequences in ${f}`);
+      assert.equal((html.match(/<\/body>/g) ?? []).length, 1, `expected single </body> tag in ${f}`);
+    }
+
+    // M8: viewerRpc rejects 'null' and '' origins once pinnedOrigin is established
+    const listeners = new Set<(event: MessageEvent<ViewerRpcMessage>) => void>();
+    const posted: Array<{ message: ViewerRpcMessage; targetOrigin: string }> = [];
+    const fakeParent = {
+      postMessage(message: unknown, targetOrigin: string) {
+        posted.push({ message: message as ViewerRpcMessage, targetOrigin });
+      },
+    };
+    const fakeWindow: ViewerRpcWindowLike = {
+      parent: fakeParent,
+      addEventListener(_type, listener) {
+        listeners.add(listener);
+      },
+      removeEventListener(_type, listener) {
+        listeners.delete(listener);
+      },
+    };
+    const notifs: string[] = [];
+    const client = createViewerRpcClient({
+      hostWindow: fakeWindow,
+      onNotification: (method) => notifs.push(method),
+    });
+    const initP = client.request('ui/initialize', {});
+    for (const l of listeners) {
+      l({
+        source: fakeParent,
+        origin: 'https://antigravity.local',
+        data: { jsonrpc: '2.0', id: posted[0].message.id, result: {} },
+      } as unknown as MessageEvent<ViewerRpcMessage>);
+    }
+    await initP;
+    for (const spoofOrigin of ['null', '']) {
+      for (const l of listeners) {
+        l({
+          source: fakeParent,
+          origin: spoofOrigin,
+          data: { jsonrpc: '2.0', method: 'ui/notifications/host-context-changed', params: {} },
+        } as unknown as MessageEvent<ViewerRpcMessage>);
+      }
+    }
+    assert.equal(notifs.length, 0, 'post-pin null/empty origin notifications must be rejected');
+    client.dispose();
+
+    // M9: parseJsonRpcLine rejects id: null with -32600, and view_scad_file returns structuredContent: {}
+    const nullIdParsed = parseJsonRpcLine('{"jsonrpc":"2.0","id":null,"method":"ping"}');
+    assert.equal(nullIdParsed.kind, 'error');
+    if (nullIdParsed.kind === 'error') {
+      assert.equal(nullIdParsed.code, JSONRPC_INVALID_REQUEST);
+    }
+
+    const out = new CaptureWritable();
+    const transport = new JsonRpcTransport({ output: out as unknown as Writable });
+    const ctx = createServerContext({
+      logger: new ServerLogger({ stderrMinLevel: null }),
+      iterationStore: new IterationStore({ rootDir: join(tmpDir, 'store-m9') }),
+    });
+    const handler = createMcpServerHandler({ transport, serverContext: ctx });
+    await handler.handleRequest({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-06-18', capabilities: {} },
+    });
+    await handler.handleRequest({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    await handler.handleRequest({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'view_scad_file', arguments: {} },
+    });
+    const viewResp = out.messages().find((m) => m.id === 2)?.result as {
+      structuredContent?: unknown;
+    };
+    assert.deepEqual(viewResp?.structuredContent, {});
+    transport.dispose();
+  } finally {
+    clearViewerHtmlCache();
+    if (prevPluginRoot === undefined) delete process.env.PLUGIN_ROOT;
+    else process.env.PLUGIN_ROOT = prevPluginRoot;
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Tri-reviewer hardening: M10 pin.uid sanitization, M16 pin consumption safety, M17 chunk pause & notification eviction', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'openscad-m10-m16-m17-'));
+  try {
+    // M10 & M16: pin.uid sanitizes selector-injection characters, and pins stay active until an ok iteration commits
+    const store = new IterationStore({ rootDir: join(tmpDir, 'iter-store') });
+    const { modelKey } = computeModelKey({ displayName: 'pin_test.scad' });
+    const saved = store.savePins(modelKey, [
+      {
+        uid: 'pin"][onclick="alert(1)',
+        number: 1,
+        point: [1, 2, 3],
+        normal: [0, 0, 1],
+        faceLabel: 'Top',
+        note: 'bad uid',
+        priorTurn: false,
+      },
+      {
+        uid: 'pin_valid-123',
+        number: 2,
+        point: [4, 5, 6],
+        normal: [0, 0, 1],
+        faceLabel: 'Top',
+        note: 'good uid',
+        priorTurn: false,
+      },
+    ]);
+    assert.equal(saved.length, 2);
+    assert.equal(saved[0].uid, 'pin_1', 'unsafe pin.uid must be replaced with a safe fallback identifier');
+    assert.equal(saved[1].uid, 'pin_valid-123');
+
+    // Error iteration must NOT consume active pins
+    await store.recordIterationAsync({
+      displayName: 'pin_test.scad',
+      trigger: 'llm',
+      status: 'error',
+      mode: '3d',
+      format: 'off',
+      backend: 'manifold',
+      depsSha256: 'e'.repeat(64),
+      entryFile: 'pin_test.scad',
+      sourceCode: 'broken(',
+      files: [{ path: 'pin_test.scad', content: 'broken(', encoding: 'utf8' }],
+      overrides: {},
+      parameters: [],
+      logs: [],
+      errorSummary: 'syntax error',
+    });
+    assert.equal(
+      store.getPins(modelKey).filter((p) => !p.priorTurn).length,
+      2,
+      'failed iteration must not consume active pins'
+    );
+
+    // After recordIterationAsync succeeds with status: ok, active pins are attached and transitioned to priorTurn
+    const rec = await store.recordIterationAsync({
+      displayName: 'pin_test.scad',
+      trigger: 'llm',
+      status: 'ok',
+      mode: '3d',
+      format: 'off',
+      backend: 'manifold',
+      depsSha256: 'a'.repeat(64),
+      entryFile: 'pin_test.scad',
+      sourceCode: 'cube(10);\n',
+      files: [{ path: 'pin_test.scad', content: 'cube(10);\n', encoding: 'utf8' }],
+      overrides: {},
+      parameters: [],
+      logs: [],
+      dataText: 'OFF\n0 0 0\n',
+    });
+    assert.equal(rec.iteration.triggeringPinCount, 2);
+    assert.equal(
+      store.getPins(modelKey).filter((p) => !p.priorTurn).length,
+      0,
+      'successful iteration must mark consumed pins as priorTurn'
+    );
+
+    // M17a: createBoundedLineReader respects pause() mid-chunk and resumes remainder on resume()
+    const input = new PassThrough();
+    const received: string[] = [];
+    let readerRef: ReturnType<typeof createBoundedLineReader> | null = null;
+    readerRef = createBoundedLineReader(input as unknown as Readable, {
+      onLine: (line) => {
+        received.push(line);
+        if (received.length === 1) {
+          readerRef?.pause();
+        }
+      },
+      onOversizedLine: () => {},
+      onClose: () => {},
+    });
+    input.write('line-one\nline-two\nline-three\n');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(received, ['line-one'], 'pause() inside onLine must halt remainder of same chunk');
+    readerRef.resume();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(received, ['line-one', 'line-two', 'line-three']);
+    readerRef.close();
+
+    // M17b: JsonRpcTransport prioritizes RPC responses by evicting oldest queued notification first
+    const bpOut = new CaptureWritable();
+    bpOut.returnFalseOnWrite = true;
+    const transport = new JsonRpcTransport({
+      output: bpOut as unknown as Writable,
+      maxQueuedWrites: 2,
+    });
+    // First write triggers backpressure (consumes the direct write slot, sets waitingForDrain=true)
+    transport.sendNotification('notifications/message', { seq: 0 });
+    // Queue fills with 2 notifications
+    transport.sendNotification('notifications/message', { seq: 1 });
+    transport.sendNotification('notifications/message', { seq: 2 });
+    // Now send an RPC response — it MUST evict notification seq=1 instead of dropping the response!
+    transport.send({ jsonrpc: '2.0', id: 42, result: { ok: true } });
+    bpOut.returnFalseOnWrite = false;
+    bpOut.emit('drain');
+    const sent = bpOut.messages();
+    assert.ok(
+      sent.some((m) => m.id === 42),
+      'RPC response must be preserved by evicting oldest queued notification'
+    );
+    assert.equal(
+      sent.some((m) => (m.params as { seq?: number } | undefined)?.seq === 1),
+      false,
+      'oldest queued notification (seq=1) should have been evicted'
+    );
+    transport.dispose();
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
   }
 });

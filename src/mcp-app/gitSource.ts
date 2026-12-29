@@ -443,7 +443,7 @@ export async function loadGitRefBundleAsync(
   }
 
   gitBundleCacheMisses += 1;
-  const gitRes = await readFileAtGitRefAsync(absFilePath, safeRef);
+  const gitRes = await readFileAtGitRefAsync(absFilePath, commitSha ?? safeRef);
   if (!gitRes.ok) {
     return gitRes;
   }
@@ -551,7 +551,7 @@ export async function loadGitRefBundleAsync(
               if (!warnedUntracked.has(item.virtualPath)) {
                 warnedUntracked.add(item.virtualPath);
                 warnings.push(
-                  `Dependency "${item.virtualPath}" is untracked at Git ${gitRes.ref}; falling back to working-tree file.`
+                  `Dependency "${item.virtualPath}" is untracked at Git ${safeRef}; falling back to working-tree file.`
                 );
               }
             }
@@ -641,8 +641,11 @@ export async function loadGitRefBundleAsync(
 
   // Cache pure-Git bundles by immutable commit SHA (skip caching if mutable untracked fallbacks were used)
   const resolvedSha = gitRes.commitSha ?? commitSha ?? undefined;
-  if (resolvedSha && bundleCacheKey && warnedUntracked.size === 0 && warnings.length === 0) {
-    putCachedGitRefBundle(bundleCacheKey, {
+  const resolvedCacheKey = resolvedSha
+    ? `${gitRes.repoRoot}\0${resolvedSha}\0${workspaceRoot}\0${entryFile}`
+    : null;
+  if (resolvedSha && resolvedCacheKey && warnedUntracked.size === 0 && warnings.length === 0) {
+    putCachedGitRefBundle(resolvedCacheKey, {
       entryFile,
       content: gitRes.content,
       commitSubject: gitRes.commitSubject,
@@ -661,10 +664,10 @@ export async function loadGitRefBundleAsync(
 
   return {
     ok: true,
-    ref: gitRes.ref,
+    ref: safeRef,
     ...(resolvedSha ? { commitSha: resolvedSha } : {}),
     cacheHit: false,
-    label: gitRes.ref === 'HEAD' ? 'HEAD' : gitRes.ref,
+    label: safeRef === 'HEAD' ? 'HEAD' : safeRef,
     content: gitRes.content,
     ...(gitRes.commitSubject ? { commitSubject: gitRes.commitSubject } : {}),
     workspaceRoot,

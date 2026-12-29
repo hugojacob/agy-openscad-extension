@@ -466,10 +466,25 @@ class MockHTMLCanvasElement {
     return { left: 0, top: 0, width: 800, height: 600, right: 800, bottom: 600 };
   }
 
-  public addEventListener(type: string, cb: MockEventListener): void {
+  public addEventListener(
+    type: string,
+    cb: MockEventListener,
+    options?: { signal?: AbortSignal }
+  ): void {
+    if (options?.signal?.aborted) return;
     const list = this.listeners.get(type) ?? [];
     list.push(cb);
     this.listeners.set(type, list);
+    options?.signal?.addEventListener(
+      'abort',
+      () => {
+        const cur = this.listeners.get(type);
+        if (!cur) return;
+        const idx = cur.indexOf(cb);
+        if (idx >= 0) cur.splice(idx, 1);
+      },
+      { once: true }
+    );
   }
 
   public dispatch(type: string, event: Record<string, unknown>): void {
@@ -715,7 +730,16 @@ class MockSvgDomElement {
     return this.querySelectorAll(selectorList)[0] ?? null;
   }
 
-  public getBoundingClientRect(): { width: number; height: number } {
+  public removeChild(child: MockSvgDomElement): MockSvgDomElement {
+    const idx = this.children.indexOf(child);
+    if (idx >= 0) {
+      this.children.splice(idx, 1);
+      child.parentNode = null;
+    }
+    return child;
+  }
+
+  public getBoundingClientRect(): { left: number; top: number; width: number; height: number } {
     if (this.localName.toLowerCase() === 'svg') {
       const vb = parseSvgViewBox(
         this.getAttribute('viewBox'),
@@ -723,17 +747,32 @@ class MockSvgDomElement {
         this.getAttribute('height')
       );
       if (vb) {
-        return { width: vb.width * 3.7795, height: vb.height * 3.7795 };
+        return { left: 0, top: 0, width: vb.width * 3.7795, height: vb.height * 3.7795 };
       }
-      return { width: 100, height: 100 };
+      return { left: 0, top: 0, width: 100, height: 100 };
     }
-    return { width: 800, height: 600 };
+    return { left: 0, top: 0, width: 800, height: 600 };
   }
 
-  public addEventListener(type: string, cb: MockEventListener): void {
+  public addEventListener(
+    type: string,
+    cb: MockEventListener,
+    options?: { signal?: AbortSignal }
+  ): void {
+    if (options?.signal?.aborted) return;
     const list = this.listeners.get(type) ?? [];
     list.push(cb);
     this.listeners.set(type, list);
+    options?.signal?.addEventListener(
+      'abort',
+      () => {
+        const cur = this.listeners.get(type);
+        if (!cur) return;
+        const idx = cur.indexOf(cb);
+        if (idx >= 0) cur.splice(idx, 1);
+      },
+      { once: true }
+    );
   }
 
   public dispatch(type: string, event: Record<string, unknown>): void {
@@ -2371,6 +2410,126 @@ describe('src/webview/styles.css Layout, Theme & Ergonomic Scrollbar Contracts',
     ];
     for (const sel of requiredViewCubeSelectors) {
       assert.ok(css.includes(sel), `Expected ViewCube/layout hook "${sel}" in styles.css`);
+    }
+  });
+
+  it('Viewer2D updates measurement features in setDiffSvgs, supports Split Wipe after mode, and detaches listeners on dispose', () => {
+    const h = createViewer2dTestHarness();
+    try {
+      const before = '<svg viewBox="0 0 20 10" width="20mm" height="10mm"><rect x="0" y="0" width="20" height="10"/></svg>';
+      const after = '<svg viewBox="0 0 30 15" width="30mm" height="15mm"><rect x="0" y="0" width="30" height="15"/></svg>';
+      h.viewer.setDiffSvgs('', after, before, undefined, false, before, after);
+      h.viewer.setSplitWipeMode(true, 0.5, 'after');
+      h.viewer.setMeasureMode(true);
+
+      // Click two points while primaryPane is hidden ('after' mode) -> should measure using afterPane SVG
+      h.container.dispatch('pointerdown', { clientX: 100, clientY: 100, button: 0, pointerId: 1 });
+      h.container.dispatch('pointerup', { clientX: 100, clientY: 100, button: 0, pointerId: 1 });
+      h.container.dispatch('pointerdown', { clientX: 250, clientY: 100, button: 0, pointerId: 1 });
+      h.container.dispatch('pointerup', { clientX: 250, clientY: 100, button: 0, pointerId: 1 });
+      const state = h.viewer.getMeasurementState();
+      assert.ok(state.p1 && state.p2, 'expected 2D measurement points to register in Split Wipe after mode');
+      assert.ok(typeof state.distance === 'number' && state.distance > 0);
+
+      const primaryPane = h.container.querySelector('.viewer2d-pane-primary');
+      const afterPane = h.container.querySelector('.viewer2d-pane-split-after');
+      assert.ok(primaryPane && afterPane);
+      assert.ok(
+        afterPane.querySelector('g[data-measure-overlay="true"]'),
+        'measure overlay should live inside splitAfterPane in Split Wipe after mode'
+      );
+      assert.equal(primaryPane.querySelector('g[data-measure-overlay="true"]'), null);
+
+      // Switching Split Wipe right mode to 'csg' migrates overlay back to primaryPane
+      h.viewer.setSplitWipeRightMode('csg');
+      assert.ok(
+        primaryPane.querySelector('g[data-measure-overlay="true"]'),
+        'measure overlay must migrate to primaryPane on switch to csg mode'
+      );
+      assert.equal(afterPane.querySelector('g[data-measure-overlay="true"]'), null);
+
+      // Switching back to 'after' and then disabling Split Wipe migrates cleanly both ways
+      h.viewer.setSplitWipeRightMode('after');
+      assert.ok(afterPane.querySelector('g[data-measure-overlay="true"]'));
+      h.viewer.setSplitWipeMode(false);
+      assert.ok(primaryPane.querySelector('g[data-measure-overlay="true"]'));
+      assert.equal(afterPane.querySelector('g[data-measure-overlay="true"]'), null);
+
+      // dispose() detaches all container listeners so subsequent pan drags have zero effect
+      const stageBefore = h.container.querySelector('.viewer2d-stage');
+      assert.ok(stageBefore);
+      const transformBefore = stageBefore.style.transform;
+      h.viewer.dispose();
+      h.container.dispatch('pointerdown', { clientX: 50, clientY: 50, button: 0, pointerId: 2 });
+      h.container.dispatch('pointermove', { clientX: 140, clientY: 120, button: 0, pointerId: 2 });
+      h.container.dispatch('pointerup', { clientX: 140, clientY: 120, button: 0, pointerId: 2 });
+      assert.equal(stageBefore.style.transform, transformBefore, 'disposed Viewer2D must ignore pointer events');
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('Renderer3D respects measureUnit, clears stale axis-lock fields, pauses on webglcontextlost, and detaches listeners on dispose', () => {
+    const h = createRenderer3dTestHarness();
+    try {
+      const box = buildBoxMesh(0, 0, 0, 25.4, 10, 10);
+      h.renderer.setMesh(box, false);
+
+      // Measure unit toggle changes emitted overlay frame activeLine badgeText from mm to in
+      const frames: Array<{ badgeText: string | null }> = [];
+      h.renderer.setMeasureOverlayCallback((frame) => {
+        if (frame) frames.push({ badgeText: frame.activeLine?.badgeText ?? null });
+      });
+      h.renderer.setMeasureMode(true);
+      // Click two points on the box to form a measurement
+      h.canvas.dispatch('pointerdown', { clientX: 360, clientY: 300, button: 0, pointerId: 1 });
+      h.canvas.dispatch('pointerup', { clientX: 360, clientY: 300, button: 0, pointerId: 1 });
+      h.canvas.dispatch('pointerdown', { clientX: 440, clientY: 300, button: 0, pointerId: 1 });
+      h.canvas.dispatch('pointerup', { clientX: 440, clientY: 300, button: 0, pointerId: 1 });
+      const measBefore = h.renderer.getMeasurementState();
+      assert.ok(measBefore.p1 && measBefore.p2 && measBefore.distance !== null);
+
+      frames.length = 0;
+      h.renderer.setMeasureUnit('in');
+      assert.ok(
+        frames.some((f) => typeof f.badgeText === 'string' && f.badgeText.includes('in')),
+        'setMeasureUnit("in") must format emitted 3D overlay badge in inches'
+      );
+
+      // Switching axisLock clears stale radiusResult/circlePairSpacing/faceAngle
+      h.renderer.setMeasureAxisLock('x');
+      const measLocked = h.renderer.getMeasurementState();
+      assert.equal(measLocked.axisLock, 'x');
+      assert.equal(measLocked.radiusResult ?? null, null);
+      assert.equal(measLocked.circlePairSpacing ?? null, null);
+      assert.equal(measLocked.faceAngle ?? null, null);
+
+      // webglcontextlost prevents WebGL draws until webglcontextrestored
+      let prevented = false;
+      h.canvas.dispatch('webglcontextlost', {
+        preventDefault: () => {
+          prevented = true;
+        },
+      });
+      assert.equal(prevented, true, 'webglcontextlost must call preventDefault()');
+      const drawsBefore = h.gl.drawCalls.length;
+      h.renderer.render();
+      assert.equal(h.gl.drawCalls.length, drawsBefore, 'render() must be skipped while WebGL context is lost');
+      h.canvas.dispatch('webglcontextrestored', {});
+      h.renderer.render();
+      assert.ok(h.gl.drawCalls.length > drawsBefore, 'render() must resume after webglcontextrestored');
+
+      // dispose() aborts input listeners so pointer drags no longer orbit camera
+      const anglesBefore = h.renderer.getCameraAngles();
+      h.renderer.dispose();
+      h.canvas.dispatch('pointerdown', { clientX: 100, clientY: 100, button: 0, pointerId: 3 });
+      h.canvas.dispatch('pointermove', { clientX: 220, clientY: 180, button: 0, pointerId: 3 });
+      h.canvas.dispatch('pointerup', { clientX: 220, clientY: 180, button: 0, pointerId: 3 });
+      const anglesAfter = h.renderer.getCameraAngles();
+      assert.equal(anglesAfter.theta, anglesBefore.theta);
+      assert.equal(anglesAfter.phi, anglesBefore.phi);
+    } finally {
+      h.cleanup();
     }
   });
 });

@@ -96,7 +96,7 @@ export function createViewerRpcClient(options: ViewerRpcClientOptions = {}): Vie
       return;
     }
     if (event.source !== hostWin.parent) return;
-    if (pinnedOrigin && event.origin && event.origin !== 'null' && event.origin !== pinnedOrigin) {
+    if (pinnedOrigin && event.origin !== pinnedOrigin) {
       return;
     }
     const msg = event.data;
@@ -182,7 +182,11 @@ export function createViewerRpcClient(options: ViewerRpcClientOptions = {}): Vie
 
     notify(method: string, params: Record<string, unknown> = {}): void {
       if (disposed) return;
-      hostWin.parent.postMessage({ jsonrpc: '2.0', method, params }, currentTargetOrigin());
+      try {
+        hostWin.parent.postMessage({ jsonrpc: '2.0', method, params }, currentTargetOrigin());
+      } catch {
+        // Ignore postMessage failure if parent frame was detached or unloaded
+      }
     },
 
     getPendingCount(): number {

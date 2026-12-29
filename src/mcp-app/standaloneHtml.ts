@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT
 // Licensed under the MIT License. See LICENSE for details.
 
-import { lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { lstat, readFile, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, extname, isAbsolute, join, resolve } from 'node:path';
 import {
@@ -12,7 +13,15 @@ import {
 } from '../shared/iterationHistory.ts';
 import { parseCustomizerParameters } from '../shared/openscadParser.ts';
 import type { StandaloneTimelineEntry, TimelineMetadata } from '../shared/protocol.ts';
-import { isValidIterationId, type IterationStore } from './iterationStore.ts';
+import {
+  ensureOwnedPrivateDirAsync,
+  ensureOwnedPrivateDirSync,
+} from './atomicFs.ts';
+import {
+  isValidIterationId,
+  type IterationStore,
+  type LoadedIterationRecord,
+} from './iterationStore.ts';
 import {
   resolveContainedTargetPath,
   writeFileAtomicSafe,
@@ -23,7 +32,6 @@ import { getIterationStore, getServerDir } from './wasmRuntime.ts';
 export const SERVER_STANDALONE_TIMELINE_MAX_MESH_BYTES = Math.floor(3.5 * 1024 * 1024); // 3.5 MiB so dual keys stay well under 10 MiB HTML cap
 const SERVER_STANDALONE_HTML_MARKERS = [
   '__OPENSCAD_PRELOADED_PAYLOAD__',
-  'OpenSCAD 3D Preview',
 ] as const;
 const SERVER_STANDALONE_HTML_MAX_OVERWRITE_BYTES = 12 * 1024 * 1024;
 
@@ -59,44 +67,26 @@ export function escapeJsonForScriptTag(json: string): string {
     .replace(/\u2029/g, '\\u2029');
 }
 
-export function serverResolveSafeStandaloneHtmlPath(
+function injectStandalonePreloadScript(template: string, payload: Record<string, unknown>): string {
+  const safeJson = escapeJsonForScriptTag(JSON.stringify(payload));
+  const preloadTag = `<script>window.__OPENSCAD_PRELOADED_PAYLOAD__ = ${safeJson};</script>`;
+  if (template.includes('<!--OPENSCAD_PRELOAD-->')) {
+    return template.replace('<!--OPENSCAD_PRELOAD-->', () => preloadTag);
+  }
+  if (template.includes('</body>')) {
+    return template.replace('</body>', () => `${preloadTag}\n</body>`);
+  }
+  throw new Error(
+    'Viewer HTML template is missing both <!--OPENSCAD_PRELOAD--> and </body> injection markers.'
+  );
+}
+
+function resolveStandaloneCandidateRaw(
   displayName: string,
-  requestedPath?: string,
-  workspaceRoot?: string
-): { targetPath: string; matchedRealRoot: string } {
-  const previewTmpRaw = join(tmpdir(), 'openscad-preview');
-  try {
-    const tmpSt = lstatSync(previewTmpRaw);
-    if (tmpSt.isSymbolicLink()) {
-      throw new Error(
-        `Refusing to write standalone HTML preview: temporary preview directory is a symlink ("${previewTmpRaw}")`
-      );
-    }
-    if (!tmpSt.isDirectory()) {
-      throw new Error(
-        `Refusing to write standalone HTML preview: temporary preview path is not a directory ("${previewTmpRaw}")`
-      );
-    }
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code === 'ENOENT') {
-      mkdirSync(previewTmpRaw, { recursive: true });
-    } else {
-      throw err;
-    }
-  }
-  const realPreviewTmpRoot = realpathSync(previewTmpRaw);
-
-  const allowedRealRoots: string[] = [realPreviewTmpRoot];
-  let realWorkspaceRoot: string | undefined;
-  if (workspaceRoot && workspaceRoot.trim()) {
-    realWorkspaceRoot = realpathSync(resolve(workspaceRoot));
-    if (!allowedRealRoots.includes(realWorkspaceRoot)) {
-      allowedRealRoots.unshift(realWorkspaceRoot);
-    }
-  }
-
-  let candidateRaw: string;
+  requestedPath: string | undefined,
+  realPreviewTmpRoot: string,
+  realWorkspaceRoot: string | undefined
+): string {
   if (requestedPath !== undefined) {
     const trimmed = requestedPath.trim();
     if (!trimmed) {
@@ -108,7 +98,7 @@ export function serverResolveSafeStandaloneHtmlPath(
     if (/[\\/]$/.test(trimmed)) {
       throw new Error('outputHtmlPath must point to an .html or .htm file, not a directory.');
     }
-    candidateRaw = isAbsolute(trimmed)
+    const candidateRaw = isAbsolute(trimmed)
       ? resolve(trimmed)
       : resolve(realWorkspaceRoot ?? realPreviewTmpRoot, trimmed);
     const ext = extname(candidateRaw).toLowerCase();
@@ -117,14 +107,40 @@ export function serverResolveSafeStandaloneHtmlPath(
         `outputHtmlPath must use a .html or .htm extension (got "${ext || '(none)'}").`
       );
     }
-  } else {
-    const safeStem =
-      basename(displayName)
-        .replace(/\.scad$/i, '')
-        .replace(/[^A-Za-z0-9._-]+/g, '_')
-        .replace(/^\.+/, '') || 'model';
-    candidateRaw = join(realPreviewTmpRoot, `${safeStem}.preview.html`);
+    return candidateRaw;
   }
+  const safeStem =
+    basename(displayName)
+      .replace(/\.scad$/i, '')
+      .replace(/[^A-Za-z0-9._-]+/g, '_')
+      .replace(/^\.+/, '') || 'model';
+  return join(realPreviewTmpRoot, `${safeStem}.preview.html`);
+}
+
+export function serverResolveSafeStandaloneHtmlPath(
+  displayName: string,
+  requestedPath?: string,
+  workspaceRoot?: string
+): { targetPath: string; matchedRealRoot: string } {
+  const previewTmpRaw = join(tmpdir(), 'openscad-preview');
+  ensureOwnedPrivateDirSync(previewTmpRaw, 'standalone HTML preview temporary directory');
+  const realPreviewTmpRoot = realpathSync(previewTmpRaw);
+
+  const allowedRealRoots: string[] = [realPreviewTmpRoot];
+  let realWorkspaceRoot: string | undefined;
+  if (workspaceRoot && workspaceRoot.trim()) {
+    realWorkspaceRoot = realpathSync(resolve(workspaceRoot));
+    if (!allowedRealRoots.includes(realWorkspaceRoot)) {
+      allowedRealRoots.unshift(realWorkspaceRoot);
+    }
+  }
+
+  const candidateRaw = resolveStandaloneCandidateRaw(
+    displayName,
+    requestedPath,
+    realPreviewTmpRoot,
+    realWorkspaceRoot
+  );
 
   const outsideErrorMessage = realWorkspaceRoot
     ? `Refusing to write standalone HTML preview outside the active workspace or temporary preview directory: "${requestedPath ?? candidateRaw}"`
@@ -174,11 +190,84 @@ export function serverResolveSafeStandaloneHtmlPath(
   return { targetPath: canonicalTarget, matchedRealRoot };
 }
 
+export async function serverResolveSafeStandaloneHtmlPathAsync(
+  displayName: string,
+  requestedPath?: string,
+  workspaceRoot?: string
+): Promise<{ targetPath: string; matchedRealRoot: string }> {
+  const previewTmpRaw = join(tmpdir(), 'openscad-preview');
+  await ensureOwnedPrivateDirAsync(previewTmpRaw, 'standalone HTML preview temporary directory');
+  const realPreviewTmpRoot = await realpath(previewTmpRaw);
+
+  const allowedRealRoots: string[] = [realPreviewTmpRoot];
+  let realWorkspaceRoot: string | undefined;
+  if (workspaceRoot && workspaceRoot.trim()) {
+    realWorkspaceRoot = await realpath(resolve(workspaceRoot));
+    if (!allowedRealRoots.includes(realWorkspaceRoot)) {
+      allowedRealRoots.unshift(realWorkspaceRoot);
+    }
+  }
+
+  const candidateRaw = resolveStandaloneCandidateRaw(
+    displayName,
+    requestedPath,
+    realPreviewTmpRoot,
+    realWorkspaceRoot
+  );
+
+  const outsideErrorMessage = realWorkspaceRoot
+    ? `Refusing to write standalone HTML preview outside the active workspace or temporary preview directory: "${requestedPath ?? candidateRaw}"`
+    : `Refusing to write standalone HTML preview outside the temporary preview directory (${realPreviewTmpRoot}): "${requestedPath ?? candidateRaw}"`;
+
+  const { canonicalTarget, matchedRealRoot } = resolveContainedTargetPath({
+    candidateRaw,
+    allowedRealRoots,
+    label: 'standalone HTML preview',
+    outsideErrorMessage,
+  });
+
+  try {
+    const existingSt = await lstat(canonicalTarget);
+    if (existingSt.isSymbolicLink()) {
+      throw new Error(
+        `Refusing to overwrite symlink with standalone HTML preview: "${canonicalTarget}"`
+      );
+    }
+    if (!existingSt.isFile()) {
+      throw new Error(
+        `Refusing to overwrite non-file path with standalone HTML preview: "${canonicalTarget}"`
+      );
+    }
+    if (existingSt.size > SERVER_STANDALONE_HTML_MAX_OVERWRITE_BYTES) {
+      throw new Error(
+        `Refusing to overwrite existing file without OpenSCAD preview marker: "${canonicalTarget}"`
+      );
+    }
+    const existingText = await readFile(canonicalTarget, 'utf8');
+    const hasMarker = SERVER_STANDALONE_HTML_MARKERS.some((marker) =>
+      existingText.includes(marker)
+    );
+    if (!hasMarker) {
+      throw new Error(
+        `Refusing to overwrite existing file without OpenSCAD preview marker: "${canonicalTarget}"`
+      );
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'ENOENT') {
+      throw err;
+    }
+  }
+
+  return { targetPath: canonicalTarget, matchedRealRoot };
+}
+
 export function writeStandalonePreviewHtml(
   payload: Record<string, unknown>,
   displayName: string,
   requestedPath?: string,
-  workspaceRoot?: string
+  workspaceRoot?: string,
+  getViewerHtmlFn: () => string = () => getViewerHtml()
 ): string {
   const { targetPath, matchedRealRoot } = serverResolveSafeStandaloneHtmlPath(
     displayName,
@@ -186,12 +275,8 @@ export function writeStandalonePreviewHtml(
     workspaceRoot
   );
 
-  const template = getViewerHtml();
-  const safeJson = escapeJsonForScriptTag(JSON.stringify(payload));
-  const preloadTag = `<script>window.__OPENSCAD_PRELOADED_PAYLOAD__ = ${safeJson};</script>`;
-  const html = template.includes('<!--OPENSCAD_PRELOAD-->')
-    ? template.replace('<!--OPENSCAD_PRELOAD-->', preloadTag)
-    : template.replace('</body>', `${preloadTag}\n</body>`);
+  const template = getViewerHtmlFn();
+  const html = injectStandalonePreloadScript(template, payload);
 
   writeFileAtomicSafe(targetPath, html, {
     matchedRealRoot,
@@ -208,18 +293,14 @@ export async function writeStandalonePreviewHtmlAsync(
   workspaceRoot?: string,
   getViewerHtmlFn: () => string = () => getViewerHtml()
 ): Promise<string> {
-  const { targetPath, matchedRealRoot } = serverResolveSafeStandaloneHtmlPath(
+  const { targetPath, matchedRealRoot } = await serverResolveSafeStandaloneHtmlPathAsync(
     displayName,
     requestedPath,
     workspaceRoot
   );
 
   const template = getViewerHtmlFn();
-  const safeJson = escapeJsonForScriptTag(JSON.stringify(payload));
-  const preloadTag = `<script>window.__OPENSCAD_PRELOADED_PAYLOAD__ = ${safeJson};</script>`;
-  const html = template.includes('<!--OPENSCAD_PRELOAD-->')
-    ? template.replace('<!--OPENSCAD_PRELOAD-->', preloadTag)
-    : template.replace('</body>', `${preloadTag}\n</body>`);
+  const html = injectStandalonePreloadScript(template, payload);
 
   await writeFileAtomicSafeAsync(targetPath, html, {
     matchedRealRoot,
@@ -308,6 +389,122 @@ export function serverBuildStandaloneTimeline(params: {
       candidateMesh: inlineMesh,
     };
   });
+
+  const activeSet = new Set(params.activeIds);
+  const attachOrder: number[] = [];
+  for (let i = slots.length - 1; i >= 0; i--) {
+    if (activeSet.has(slots[i].entry.id)) attachOrder.push(i);
+  }
+  for (let i = slots.length - 1; i >= 0; i--) {
+    if (!activeSet.has(slots[i].entry.id)) attachOrder.push(i);
+  }
+
+  let usedMeshBytes = 0;
+  for (const idx of attachOrder) {
+    const slot = slots[idx];
+    if (!slot.candidateMesh) continue;
+    const bytes = Buffer.byteLength(slot.candidateMesh, 'utf8');
+    if (usedMeshBytes + bytes <= SERVER_STANDALONE_TIMELINE_MAX_MESH_BYTES) {
+      slot.entry.dataText = slot.candidateMesh;
+      slot.entry.hasCachedMesh = true;
+      usedMeshBytes += bytes;
+    } else {
+      slot.entry.hasCachedMesh = false;
+    }
+  }
+
+  return slots.map((s) => s.entry);
+}
+
+export async function serverBuildStandaloneTimelineAsync(params: {
+  modelKey: string;
+  timeline: TimelineMetadata;
+  activeIds: readonly string[];
+  inlineMeshes?: Record<string, string>;
+  inlineSources?: Record<string, string>;
+  store?: IterationStore;
+  loadIterationAsync?: (
+    modelKey: string,
+    iterationId: string
+  ) => Promise<LoadedIterationRecord | null>;
+}): Promise<StandaloneTimelineEntry[]> {
+  const store = params.store ?? getIterationStore();
+  const loadIter =
+    params.loadIterationAsync ??
+    ((mKey: string, iterId: string) => store.getIterationAsync(mKey, iterId));
+  const selected = selectStandaloneTimelineEntries(
+    params.timeline.iterations,
+    params.activeIds,
+    STANDALONE_MAX_ITERATIONS
+  );
+
+  interface HydratedSlot {
+    entry: StandaloneTimelineEntry;
+    candidateMesh?: string;
+  }
+
+  const slots: HydratedSlot[] = [];
+  for (const summary of selected) {
+    const inlineMesh =
+      params.inlineMeshes && Object.hasOwn(params.inlineMeshes, summary.id)
+        ? params.inlineMeshes[summary.id]
+        : undefined;
+    const inlineSource =
+      params.inlineSources && Object.hasOwn(params.inlineSources, summary.id)
+        ? params.inlineSources[summary.id]
+        : undefined;
+
+    if (summary.id === 'git_head') {
+      const headParams =
+        inlineSource !== undefined ? parseCustomizerParameters(inlineSource) : undefined;
+      const headState = headParams
+        ? buildIterationParameterSnapshot(headParams, {}).parameterState
+        : summary.parameterState;
+      slots.push({
+        entry: {
+          ...summary,
+          ...(inlineSource !== undefined ? { sourceCode: inlineSource } : {}),
+          ...(headParams ? { parameters: headParams, overrides: {} } : {}),
+          ...(headState
+            ? { parameterState: headState, parameterCount: Object.keys(headState).length }
+            : {}),
+          hasCachedMesh: Boolean(inlineMesh),
+        },
+        candidateMesh: inlineMesh,
+      });
+      continue;
+    }
+
+    if (isValidIterationId(summary.id)) {
+      const loaded = await loadIter(params.modelKey, summary.id);
+      if (loaded) {
+        const mesh = inlineMesh ?? loaded.dataText;
+        slots.push({
+          entry: {
+            ...loaded.summary,
+            sourceCode: loaded.sourceCode,
+            parameters: loaded.parameters,
+            overrides: loaded.overrides,
+            parameterState: loaded.parameterState,
+            parameterCount: Object.keys(loaded.parameterState).length,
+            logs: loaded.logs,
+            hasCachedMesh: false,
+          },
+          candidateMesh: mesh,
+        });
+        continue;
+      }
+    }
+
+    slots.push({
+      entry: {
+        ...summary,
+        ...(inlineSource !== undefined ? { sourceCode: inlineSource } : {}),
+        hasCachedMesh: false,
+      },
+      candidateMesh: inlineMesh,
+    });
+  }
 
   const activeSet = new Set(params.activeIds);
   const attachOrder: number[] = [];

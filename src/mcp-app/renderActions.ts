@@ -3,7 +3,7 @@
 // Licensed under the MIT License. See LICENSE for details.
 
 import { mkdir, realpath } from 'node:fs/promises';
-import { basename, dirname, resolve } from 'node:path';
+import { basename, dirname, relative, resolve } from 'node:path';
 import {
   buildIterationParameterSnapshot,
   isDiffableIteration,
@@ -25,21 +25,24 @@ import {
   serverMakeDiffDeferredKey,
 } from './deferredAssets.ts';
 import { serverExecuteDiffComputation, serverLoadIterationOperand } from './diffService.ts';
-import { evaluateScadExport } from './exportService.ts';
 import { loadGitRefBundleAsync, readFileAtGitRefAsync } from './gitSource.ts';
-import { computeModelKey, isValidIterationId, isValidModelKey } from './iterationStore.ts';
+import {
+  computeModelKey,
+  isValidModelKey,
+  type ExternalIterationFileRef,
+} from './iterationStore.ts';
 import {
   resolveContainedTargetPath,
-  sanitizeOverrides,
   writeFileAtomicSafeAsync,
 } from './pathSecurity.ts';
 import {
-  getDefaultServerContext,
-  type ProgressReporter,
-  type ServerContext,
-} from './serverContext.ts';
-import { saveSnapshotPngAsync } from './snapshotStore.ts';
-import type { JsonRpcTransport } from './transport.ts';
+  getActionServerContext,
+  handleRenderCancelAction,
+  handleRenderExportAction,
+  handleRenderSaveSnapshotAction,
+  type RenderActionContext,
+} from './renderActionsExport.ts';
+import type { ServerContext } from './serverContext.ts';
 import { computeDepsSha256 } from './wasmEngine.ts';
 import {
   serverBuildTimelineMetadata,
@@ -49,312 +52,41 @@ import {
   collectWorkspaceProjectBundleAsync,
   resolveWorkspaceRootAsync,
 } from './workspaceDeps.ts';
+import { hydrateExternalIterationFilesFromGitAsync } from './workspaceHistoryGit.ts';
+
+export type { RenderActionContext };
 
 const RENDER_ACTIONS_MAX_DIFF_CONTEXT_IDS = 16;
 
-export interface RenderActionContext {
-  transport: JsonRpcTransport;
-  id: string | number;
-  serverContext?: ServerContext;
-  onProgress?: ProgressReporter;
-}
-
-function getActionServerContext(ctx: RenderActionContext): ServerContext {
-  return ctx.serverContext ?? getDefaultServerContext();
-}
-
-async function handleRenderCancelAction(
-  ctx: RenderActionContext,
-  args: Record<string, unknown>
-): Promise<void> {
-  const sctx = getActionServerContext(ctx);
-  const reqKey = typeof args.requestKey === 'string' ? args.requestKey : undefined;
-  const pool = sctx.getWasmPoolIfInitialized();
-  const cancelledCount = pool ? pool.cancel(reqKey) : 0;
-  ctx.transport.send({
-    jsonrpc: '2.0',
-    id: ctx.id,
-    result: {
-      isError: false,
-      content: [
-        {
-          type: 'text',
-          text:
-            cancelledCount > 0
-              ? 'Cancelled active OpenSCAD render.'
-              : 'No active OpenSCAD render to cancel.',
-        },
-      ],
-      structuredContent: {
-        ok: true,
-        cancelled: cancelledCount > 0,
-        cancelledCount,
-      },
-    },
-  });
-}
-
-async function handleRenderExportAction(
-  ctx: RenderActionContext,
-  args: Record<string, unknown>
-): Promise<void> {
-  try {
-    if (args.outputPath !== undefined) {
-      ctx.transport.sendToolError(
-        ctx.id,
-        'Custom outputPath arguments are not allowed on render_scad export; output filename is derived from the authorized .scad file.'
-      );
-      return;
-    }
-
-    const sctx = getActionServerContext(ctx);
-    const projectId = typeof args.projectId === 'string' ? args.projectId : undefined;
-    const rawModelKey = typeof args.modelKey === 'string' ? args.modelKey.trim() : '';
-    const rawDisplayName = typeof args.displayName === 'string' ? args.displayName.trim() : '';
-    const rawCode = typeof args.code === 'string' ? args.code : undefined;
-    const rawIterationId = typeof args.iterationId === 'string' ? args.iterationId.trim() : '';
-    const rawVersionLabel =
-      typeof args.versionLabel === 'string' ? args.versionLabel.trim() : '';
-
-    let absEntry: string | undefined;
-    let resolvedModelKey = rawModelKey && isValidModelKey(rawModelKey) ? rawModelKey : '';
-    let matchedWorkspaceRoot: string | undefined;
-    if (projectId || rawModelKey) {
-      absEntry = sctx.resolveAuthorizedEntryPath(rawModelKey || undefined, projectId);
-      if (!resolvedModelKey && absEntry) {
-        resolvedModelKey = computeModelKey({ filePath: absEntry }).modelKey;
-      }
-    } else if (rawDisplayName) {
-      const matched = sctx.findModelAcrossStores(rawDisplayName, rawCode);
-      if (matched) {
-        resolvedModelKey = matched.model.modelKey;
-        matchedWorkspaceRoot = matched.workspaceRoot;
-        absEntry =
-          sctx.resolveAuthorizedEntryPath(matched.model.modelKey, undefined) ??
-          matched.model.filePath;
-      }
-    }
-
-    const storeHandle = await sctx.resolveIterationStoreForModelAsync({
-      absEntry,
-      workspaceRoot: matchedWorkspaceRoot,
-      modelKey: resolvedModelKey || undefined,
-      projectId,
-      ensureGit: false,
-    });
-    const store = storeHandle.store;
-
-    const requestedFormat = args.exportFormat ?? args.format ?? 'stl';
-    const backend: RenderBackend = args.backend === 'cgal' ? 'cgal' : 'manifold';
-    let effectiveOverrides = sanitizeOverrides(args.overrides);
-    const overwrite = args.overwrite === true;
-    const timeoutMs = typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined;
-
-    if (absEntry && overwrite && !sctx.authorizedProjects.hasPath(absEntry)) {
-      throw new Error(
-        'Overwriting an existing workspace export file requires an authorized workspace session; preview or open the file in this session first.'
-      );
-    }
-
-    let overrideFiles: { entryFile: string; files: WorkspaceFilePayload[] } | undefined;
-    let exportVersionLabel: string | undefined = rawVersionLabel || undefined;
-
-    if (rawIterationId) {
-      if (rawIterationId === 'git_head') {
-        if (!absEntry) {
-          throw new Error(
-            'Cannot export Git HEAD without an authorized workspace .scad file.'
-          );
-        }
-        const gitRef =
-          typeof args.ref === 'string' && args.ref.trim() ? args.ref.trim() : 'HEAD';
-        const gitBundle = await loadGitRefBundleAsync(absEntry, gitRef);
-        if (!gitBundle.ok) {
-          throw new Error(gitBundle.reason);
-        }
-        overrideFiles = { entryFile: gitBundle.entryFile, files: gitBundle.files };
-        exportVersionLabel = rawVersionLabel || gitBundle.label;
-      } else {
-        if (!isValidIterationId(rawIterationId)) {
-          throw new Error(`Invalid iterationId: "${rawIterationId}"`);
-        }
-        if (!resolvedModelKey) {
-          throw new Error(
-            `Cannot resolve iteration "${rawIterationId}" without a valid modelKey or authorized projectId.`
-          );
-        }
-        const loaded = await storeHandle.loadIterationAsync(resolvedModelKey, rawIterationId);
-        if (!loaded) {
-          throw new Error(
-            `Iteration "${rawIterationId}" not found for model "${resolvedModelKey}".`
-          );
-        }
-        overrideFiles = { entryFile: loaded.entryFile, files: loaded.files };
-        exportVersionLabel = rawVersionLabel || loaded.summary.label;
-        if (
-          Object.keys(effectiveOverrides).length === 0 &&
-          loaded.overrides &&
-          Object.keys(loaded.overrides).length > 0
-        ) {
-          effectiveOverrides = loaded.overrides;
-        }
-      }
-    }
-
-    if (absEntry) {
-      const exportResult = await evaluateScadExport({
-        filePath: absEntry,
-        format: requestedFormat,
-        versionLabel: exportVersionLabel,
-        overrideFiles,
-        overwrite,
-        backend,
-        overrides: effectiveOverrides,
-        timeoutMs,
-        rpcRequestId: ctx.id,
-        serverContext: sctx,
-        onProgress: ctx.onProgress,
-      });
-      ctx.transport.send({
-        jsonrpc: '2.0',
-        id: ctx.id,
-        result: {
-          ...exportResult,
-          structuredContent: {
-            ...exportResult.structuredContent,
-            savedToWorkspace: true,
-          },
-        },
-      });
-      return;
-    }
-
-    if (args.requireWorkspace === true) {
-      const name = rawDisplayName || 'model.scad';
-      ctx.transport.send({
-        jsonrpc: '2.0',
-        id: ctx.id,
-        result: {
-          isError: false,
-          content: [
-            {
-              type: 'text',
-              text: `Workspace path for ${name} is not yet authorized in this session; ask the agent to call export_openscad.`,
-            },
-          ],
-          structuredContent: {
-            ok: false,
-            needsWorkspacePath: true,
-            displayName: name,
-          },
-        },
-      });
-      return;
-    }
-
-    if (overrideFiles || (rawCode && rawCode.trim().length > 0)) {
-      const exportResult = await evaluateScadExport({
-        code: rawCode,
-        displayName: rawDisplayName || 'model.scad',
-        format: requestedFormat,
-        versionLabel: exportVersionLabel,
-        overrideFiles,
-        overwrite,
-        backend,
-        overrides: effectiveOverrides,
-        timeoutMs,
-        rpcRequestId: ctx.id,
-        serverContext: sctx,
-        onProgress: ctx.onProgress,
-      });
-      ctx.transport.send({
-        jsonrpc: '2.0',
-        id: ctx.id,
-        result: {
-          ...exportResult,
-          structuredContent: {
-            ...exportResult.structuredContent,
-            savedToWorkspace: false,
-          },
-        },
-      });
-      return;
-    }
-
-    ctx.transport.sendToolError(
-      ctx.id,
-      'No authorized .scad file or inline source code is available to export.'
-    );
-  } catch (exportErr) {
-    ctx.transport.sendToolError(
-      ctx.id,
-      exportErr instanceof Error ? exportErr.message : String(exportErr)
-    );
+function assertWorkspaceMutationAuthorized(params: {
+  sctx: ServerContext;
+  actionName: string;
+  modelKey: string;
+  projectId?: string;
+  absEntry?: string;
+  isWorkspaceBacked: boolean;
+}): void {
+  if (!params.isWorkspaceBacked) {
+    return;
   }
-}
-
-async function handleRenderSaveSnapshotAction(
-  ctx: RenderActionContext,
-  args: Record<string, unknown>
-): Promise<void> {
-  try {
-    if (typeof args.pngBase64 !== 'string') {
-      throw new Error('Missing required pngBase64 string for save_snapshot.');
+  const { sctx, projectId, absEntry } = params;
+  if (projectId) {
+    const projPath = sctx.authorizedProjects.get(projectId);
+    if (!projPath) {
+      throw new Error(`Unknown or expired projectId: "${projectId}"`);
     }
-    const sctx = getActionServerContext(ctx);
-    const projPath =
-      typeof args.projectId === 'string'
-        ? sctx.authorizedProjects.get(args.projectId)
-        : undefined;
-    const snapDisplayName =
-      typeof args.displayName === 'string' && args.displayName.trim()
-        ? args.displayName.trim()
-        : projPath
-          ? basename(projPath)
-          : 'model.scad';
-
-    const saved = await saveSnapshotPngAsync({
-      pngBase64: args.pngBase64,
-      displayName: snapDisplayName,
-      iterationLabel:
-        typeof args.iterationLabel === 'string' ? args.iterationLabel : undefined,
-    });
-    ctx.transport.send({
-      jsonrpc: '2.0',
-      id: ctx.id,
-      result: {
-        isError: false,
-        content: [
-          {
-            type: 'text',
-            text: `Saved annotated PNG snapshot (${saved.width}×${saved.height}, ${saved.bytes} bytes): ${saved.path}`,
-          },
-        ],
-        structuredContent: {
-          ok: true,
-          snapshotPath: saved.path,
-          width: saved.width,
-          height: saved.height,
-          bytes: saved.bytes,
-          prunedCount: saved.prunedCount,
-        },
-      },
-    });
-  } catch (snapErr) {
-    const errMsg = snapErr instanceof Error ? snapErr.message : String(snapErr);
-    ctx.transport.send({
-      jsonrpc: '2.0',
-      id: ctx.id,
-      result: {
-        isError: true,
-        content: [{ type: 'text', text: `Failed to save snapshot: ${errMsg}` }],
-        structuredContent: {
-          ok: false,
-          error: errMsg,
-        },
-      },
-    });
+    const expectedKey = computeModelKey({ filePath: projPath }).modelKey;
+    if (expectedKey !== params.modelKey) {
+      throw new Error(`projectId "${projectId}" does not match modelKey "${params.modelKey}".`);
+    }
+    return;
   }
+  if (absEntry && sctx.authorizedProjects.hasPath(absEntry)) {
+    return;
+  }
+  throw new Error(
+    `Action "${params.actionName}" on a workspace-backed model requires an authorized workspace session; preview or open the file in this session first.`
+  );
 }
 
 async function handleRenderListIterationsAction(
@@ -375,7 +107,7 @@ async function handleRenderListIterationsAction(
     let displayName = rawDisplayName?.trim() || 'model.scad';
 
     if (projectId) {
-      absEntry = sctx.resolveAuthorizedEntryPath(rawModelKey || undefined, projectId);
+      absEntry = await sctx.resolveAuthorizedEntryPathAsync(rawModelKey || undefined, projectId);
       const identity = computeModelKey({ filePath: absEntry, displayName: rawDisplayName });
       modelKey = identity.modelKey;
       isInline = false;
@@ -385,12 +117,13 @@ async function handleRenderListIterationsAction(
         throw new Error(`Invalid modelKey: "${rawModelKey}"`);
       }
       modelKey = rawModelKey;
-      absEntry = sctx.resolveAuthorizedEntryPath(modelKey, undefined);
+      absEntry = await sctx.resolveAuthorizedEntryPathAsync(modelKey, undefined);
     } else {
       const matched = rawDisplayName
-        ? sctx.findModelAcrossStores(
+        ? await sctx.findModelAcrossStoresAsync(
             rawDisplayName,
-            typeof args.code === 'string' ? args.code : undefined
+            typeof args.code === 'string' ? args.code : undefined,
+            { allowActiveWorkspaceNameFallback: true }
           )
         : null;
       if (matched) {
@@ -398,8 +131,7 @@ async function handleRenderListIterationsAction(
         matchedWorkspaceRoot = matched.workspaceRoot;
         isInline = matched.model.isInline;
         displayName = matched.model.displayName || rawDisplayName?.trim() || 'model.scad';
-        absEntry =
-          sctx.resolveAuthorizedEntryPath(modelKey, undefined) ?? matched.model.filePath;
+        absEntry = await sctx.resolveAuthorizedEntryPathAsync(modelKey, undefined);
       } else {
         const identity = computeModelKey({ displayName: rawDisplayName });
         modelKey = identity.modelKey;
@@ -417,17 +149,23 @@ async function handleRenderListIterationsAction(
     });
     const store = storeHandle.store;
     if (rawModelKey && !projectId) {
-      const info = store.getModelInfo(modelKey);
+      const info = await store.getModelInfoAsync(modelKey);
       isInline = info ? info.isInline : !absEntry;
       displayName = rawDisplayName?.trim() || info?.displayName || 'model.scad';
     }
+
+    const canMutateHistory = Boolean(
+      projectId ||
+        (!storeHandle.isWorkspaceHistory && isInline) ||
+        (absEntry && sctx.authorizedProjects.hasPath(absEntry))
+    );
 
     const { timeline } = await serverBuildTimelineMetadata({
       modelKey,
       isInline,
       absFilePath: absEntry,
       displayName,
-      recordedIterations: store.listIterations(modelKey),
+      recordedIterations: await store.listIterationsAsync(modelKey),
       ref,
       store,
     });
@@ -448,6 +186,7 @@ async function handleRenderListIterationsAction(
           modelKey: timeline.modelKey,
           hasGitHead: timeline.hasGitHead,
           isInline: Boolean(timeline.isInline),
+          canMutateHistory,
           iterations: timeline.iterations,
           persistedPins: timeline.persistedPins ?? [],
           ...(timeline.needsParameterMigration
@@ -479,28 +218,85 @@ async function handleRenderMigrateHistoryAction(
       throw new Error(`Invalid or missing modelKey for migrate_history_metadata: "${modelKey}"`);
     }
 
-    const absEntry = sctx.resolveAuthorizedEntryPath(modelKey, projectId);
-    const storeHandle = await sctx.resolveIterationStoreForModelAsync({
+    const absEntry = await sctx.resolveAuthorizedEntryPathAsync(modelKey, projectId);
+    const initialHandle = await sctx.resolveIterationStoreForModelAsync({
       absEntry,
       modelKey,
       projectId,
-      ensureGit: Boolean(absEntry),
+      ensureGit: false,
+      allowLegacyMigration: false,
     });
-    const store = storeHandle.store;
-    const info = store.getModelInfo(modelKey);
-    const isInline = info ? info.isInline : !absEntry;
+    const initialInfo = await initialHandle.store.getModelInfoAsync(modelKey);
+    const isInline = initialInfo ? initialInfo.isInline : !absEntry;
+
+    assertWorkspaceMutationAuthorized({
+      sctx,
+      actionName: 'migrate_history_metadata',
+      modelKey,
+      projectId,
+      absEntry,
+      isWorkspaceBacked: initialHandle.isWorkspaceHistory || !isInline,
+    });
+
+    // Authorized workspace model: run full conversion (legacy merge, rekey, v1->v2 upgrade) first
+    let activeHandle = initialHandle;
+    let convMigrated = 0;
+    let convMissing = 0;
+    if (initialHandle.isWorkspaceHistory || !isInline) {
+      const targetWorkspaceRoot = absEntry ? undefined : initialHandle.workspaceRoot;
+      const conv = await sctx.convertModelHistoryAsync({
+        absEntry,
+        workspaceRoot: targetWorkspaceRoot,
+        modelKey,
+        projectId,
+      });
+      if (conv) {
+        convMigrated = conv.migratedParamCount;
+        convMissing = conv.missingParamCount;
+      }
+      activeHandle = await sctx.resolveIterationStoreForModelAsync({
+        absEntry,
+        workspaceRoot: targetWorkspaceRoot,
+        modelKey,
+        projectId,
+        ensureGit: false,
+        allowLegacyMigration: false,
+      });
+    }
+
+    const store = activeHandle.store;
+    const info = (await store.getModelInfoAsync(modelKey)) ?? initialInfo;
     const displayName = rawDisplayName?.trim() || info?.displayName || 'model.scad';
 
-    const migration = await store.migrateLegacyParameterMetadata(modelKey);
+    const hydrateFromGitAsync =
+      activeHandle.isWorkspaceHistory && activeHandle.workspaceRoot
+        ? async (mKey: string, iterId: string, missingFiles: readonly ExternalIterationFileRef[]) => {
+            const manifest = await store.getManifestMetaAsync(mKey);
+            return hydrateExternalIterationFilesFromGitAsync({
+              workspaceRoot: activeHandle.workspaceRoot!,
+              modelKey: mKey,
+              candidateModelKeys: manifest?.migratedFromModelKeys,
+              iterationId: iterId,
+              missingFiles,
+              logger: sctx.logger,
+            });
+          }
+        : undefined;
+
+    const migration = await store.migrateLegacyParameterMetadata(modelKey, {
+      hydrateFromGitAsync,
+    });
     if (
-      storeHandle.isWorkspaceHistory &&
+      activeHandle.isWorkspaceHistory &&
       (migration.migratedCount > 0 || migration.missingCount > 0)
     ) {
-      await storeHandle.commitHistoryAsync(
+      await activeHandle.commitHistoryAsync(
         `openscad(${displayName}): migrate legacy parameter metadata`,
         modelKey
       );
     }
+    const totalMigrated = convMigrated + migration.migratedCount;
+    const totalMissing = convMissing + migration.missingCount;
     const { timeline } = await serverBuildTimelineMetadata({
       modelKey,
       isInline,
@@ -521,7 +317,7 @@ async function handleRenderMigrateHistoryAction(
             type: 'text',
             text:
               `Converted history metadata for ${displayName}: ` +
-              `${migration.migratedCount} migrated, ${migration.missingCount} without metadata.`,
+              `${totalMigrated} migrated, ${totalMissing} without metadata.`,
           },
         ],
         structuredContent: {
@@ -529,8 +325,9 @@ async function handleRenderMigrateHistoryAction(
           modelKey: timeline.modelKey,
           hasGitHead: timeline.hasGitHead,
           isInline: Boolean(timeline.isInline),
-          migratedCount: migration.migratedCount,
-          missingCount: migration.missingCount,
+          canMutateHistory: true,
+          migratedCount: totalMigrated,
+          missingCount: totalMissing,
           totalCount: migration.totalCount,
           needsParameterMigration: false,
           legacyMigrationCount: 0,
@@ -567,7 +364,7 @@ async function handleRenderGetIterationAction(
       throw new Error(`Invalid iterationId: "${iterationId}"`);
     }
 
-    const absEntry = sctx.resolveAuthorizedEntryPath(modelKey, projectId);
+    const absEntry = await sctx.resolveAuthorizedEntryPathAsync(modelKey, projectId);
     const resolvedProjectId = projectId;
 
     const loaded = await serverLoadIterationOperand({
@@ -738,7 +535,7 @@ async function handleRenderDiffIterationsAction(
       throw new Error('Cannot diff an iteration against itself.');
     }
 
-    const absEntry = sctx.resolveAuthorizedEntryPath(modelKey, projectId);
+    const absEntry = await sctx.resolveAuthorizedEntryPathAsync(modelKey, projectId);
     const resolvedProjectId = projectId;
 
     ctx.onProgress?.(0, 3, `Checking out ${fromIterationId} and ${toIterationId} for diff`);
@@ -832,6 +629,7 @@ async function handleRenderDiffIterationsAction(
               files: fromOp.files,
               entryFile: fromOp.entryFile,
               overrides: fromOp.overrides,
+              ...(fromOp.absEntry ? { absEntry: fromOp.absEntry } : {}),
               ...(fromOp.libraryFiles ? { libraryFiles: fromOp.libraryFiles } : {}),
               ...(fromOp.projectFonts ? { projectFonts: fromOp.projectFonts } : {}),
             },
@@ -843,6 +641,7 @@ async function handleRenderDiffIterationsAction(
               files: toOp.files,
               entryFile: toOp.entryFile,
               overrides: toOp.overrides,
+              ...(toOp.absEntry ? { absEntry: toOp.absEntry } : {}),
               ...(toOp.libraryFiles ? { libraryFiles: toOp.libraryFiles } : {}),
               ...(toOp.projectFonts ? { projectFonts: toOp.projectFonts } : {}),
             },
@@ -853,6 +652,7 @@ async function handleRenderDiffIterationsAction(
       supersedeKey,
       requestKey,
       rpcRequestId: ctx.id,
+      serverContext: sctx,
     });
 
     const durationMs = Math.round(performance.now() - start);
@@ -974,19 +774,46 @@ async function handleRenderClearIterationsAction(
     if (!isValidModelKey(modelKey)) {
       throw new Error(`Invalid modelKey: "${modelKey}"`);
     }
+    const absEntry = await sctx.resolveAuthorizedEntryPathAsync(modelKey, projectId);
     const storeHandle = await sctx.resolveIterationStoreForModelAsync({
+      absEntry,
       modelKey,
       projectId,
       ensureGit: false,
+      allowLegacyMigration: false,
     });
     const store = storeHandle.store;
-    if (projectId) {
-      sctx.authorizedProjects.resolveForModel(modelKey, projectId, store);
-    }
+    const preClearManifest = await store.getManifestMetaAsync(modelKey);
+    const modelInfo = preClearManifest
+      ? {
+          modelKey: preClearManifest.modelKey,
+          canonicalId: preClearManifest.canonicalId,
+          displayName: preClearManifest.displayName,
+          ...(preClearManifest.filePath ? { filePath: preClearManifest.filePath } : {}),
+          isInline: preClearManifest.isInline,
+        }
+      : await store.getModelInfoAsync(modelKey);
+    const isWorkspaceBacked = storeHandle.isWorkspaceHistory || Boolean(modelInfo && !modelInfo.isInline);
+    assertWorkspaceMutationAuthorized({
+      sctx,
+      actionName: 'clear_iterations',
+      modelKey,
+      projectId,
+      absEntry,
+      isWorkspaceBacked,
+    });
 
-    const cleared = store.clearModel(modelKey);
-    if (cleared && storeHandle.isWorkspaceHistory) {
-      await storeHandle.commitHistoryAsync(`openscad: clear design history (${modelKey.slice(0, 8)})`, modelKey);
+    const cleared = await store.clearModelAsync(modelKey);
+    if (storeHandle.isWorkspaceHistory) {
+      if (cleared) {
+        await storeHandle.commitHistoryAsync(`openscad: clear design history (${modelKey.slice(0, 8)})`, modelKey);
+      }
+      // Mark any pre-existing legacy defaultStore / OS-cache entries (including rekeyed migratedFromModelKeys)
+      // as cleared so future previews never resurrect them.
+      await sctx.tombstoneClearedLegacyHistoryAsync(
+        [modelKey, ...(preClearManifest?.migratedFromModelKeys ?? [])],
+        storeHandle.workspaceRoot
+      );
     }
     sctx.deferredAssets.evictModel(modelKey);
 
@@ -1031,19 +858,26 @@ async function handleRenderRestoreIterationAction(
       throw new Error(`Invalid iterationId: "${iterationId}"`);
     }
 
+    // Validate projectId upfront BEFORE touching any workspace history store
+    const sessionAbsEntry = projectId
+      ? sctx.authorizedProjects.resolveForModel(modelKey, projectId, undefined, {
+          requireProjectId: true,
+        })
+      : undefined;
+
     const storeHandle = await sctx.resolveIterationStoreForModelAsync({
+      absEntry: sessionAbsEntry,
       modelKey,
       projectId,
       ensureGit: false,
+      allowLegacyMigration: false,
     });
     const store = storeHandle.store;
 
     // Disk-mutating restores MUST resolve via an explicitly authorized session projectId.
     // Inline models have no file on disk and only return source text to the viewer.
-    const modelInfo = store.getModelInfo(modelKey);
-    const absEntry = sctx.authorizedProjects.resolveForModel(modelKey, projectId, store, {
-      requireProjectId: true,
-    });
+    const modelInfo = await store.getModelInfoAsync(modelKey);
+    const absEntry = sessionAbsEntry;
     if (!absEntry && modelInfo && !modelInfo.isInline) {
       throw new Error(
         'Restoring a workspace file iteration requires an authorized session projectId; preview or re-open the file in this session first.'
@@ -1140,36 +974,68 @@ async function handleRenderRestoreIterationAction(
       projectFonts: diskBundle.projectFonts,
       overrides: {},
     });
-    const currentDiskBaseSha256 = computeDepsSha256({
-      entryFile: diskBundle.entryFile,
-      files: diskBundle.files,
-      overrides: {},
-    });
 
-    const recorded = store.listIterations(modelKey);
+    const recorded = await store.listIterationsAsync(modelKey);
     const latestRecorded = recorded.length > 0 ? recorded[recorded.length - 1] : undefined;
     const expectedHash = expectedCurrentDepsSha256 || latestRecorded?.depsSha256 || '';
+    const legacyEntryName = basename(absEntry);
+    const wsRootForRel =
+      diskBundle.entryFile !== legacyEntryName || diskBundle.projectFonts.length > 0
+        ? await resolveWorkspaceRootAsync(absEntry).catch(() => dirname(absEntry))
+        : dirname(absEntry);
 
-    let matchesExpected =
-      Boolean(expectedHash) &&
-      (currentDiskDepsSha256 === expectedHash || currentDiskBaseSha256 === expectedHash);
-    if (!matchesExpected && latestRecorded && expectedHash) {
-      const latestLoaded = store.getIteration(modelKey, latestRecorded.id);
-      if (latestLoaded && Object.keys(latestLoaded.overrides).length > 0) {
-        const withOverridesHash = computeDepsSha256({
+    const computeMatchingHashes = (ov: Record<string, ParameterValue>): Set<string> => {
+      const hashes = new Set<string>([
+        computeDepsSha256({
           entryFile: diskBundle.entryFile,
           files: diskBundle.files,
           libraryFiles: diskBundle.libraryFiles,
           projectFonts: diskBundle.projectFonts,
-          overrides: latestLoaded.overrides,
-        });
-        const withOverridesBaseHash = computeDepsSha256({
+          overrides: ov,
+        }),
+        computeDepsSha256({
           entryFile: diskBundle.entryFile,
           files: diskBundle.files,
-          overrides: latestLoaded.overrides,
+          overrides: ov,
+        }),
+      ]);
+      // Compatibility with pre-1.11 / 1.10.0 bundles where entryFile was basename(absEntry)
+      // and projectFonts were not hashed into depsSha256.
+      if (diskBundle.entryFile !== legacyEntryName || diskBundle.projectFonts.length > 0) {
+        const entryDirAbs = dirname(absEntry);
+        const legacyFiles: WorkspaceFilePayload[] = diskBundle.files.map((f) => {
+          const absFile = resolve(wsRootForRel, f.path);
+          const relFromEntryDir = relative(entryDirAbs, absFile).replace(/\\/g, '/');
+          const mappedPath =
+            relFromEntryDir && !relFromEntryDir.startsWith('..') ? relFromEntryDir : f.path;
+          return { ...f, path: mappedPath };
         });
-        matchesExpected =
-          withOverridesHash === expectedHash || withOverridesBaseHash === expectedHash;
+        hashes.add(
+          computeDepsSha256({
+            entryFile: legacyEntryName,
+            files: legacyFiles,
+            libraryFiles: diskBundle.libraryFiles,
+            overrides: ov,
+          })
+        );
+        hashes.add(
+          computeDepsSha256({
+            entryFile: legacyEntryName,
+            files: legacyFiles,
+            overrides: ov,
+          })
+        );
+      }
+      return hashes;
+    };
+
+    const baseHashes = expectedHash ? computeMatchingHashes({}) : new Set<string>();
+    let matchesExpected = Boolean(expectedHash) && baseHashes.has(expectedHash);
+    if (!matchesExpected && latestRecorded && expectedHash) {
+      const latestLoaded = await storeHandle.loadIterationAsync(modelKey, latestRecorded.id);
+      if (latestLoaded && Object.keys(latestLoaded.overrides).length > 0) {
+        const overrideHashes = computeMatchingHashes(latestLoaded.overrides);
+        matchesExpected = overrideHashes.has(expectedHash);
       }
     }
 
@@ -1329,20 +1195,30 @@ async function handleRenderSavePinsAction(
     if (!isValidModelKey(modelKey)) {
       throw new Error(`Invalid modelKey: "${modelKey}"`);
     }
+    const absEntry = await sctx.resolveAuthorizedEntryPathAsync(modelKey, projectId);
     const storeHandle = await sctx.resolveIterationStoreForModelAsync({
+      absEntry,
       modelKey,
       projectId,
       ensureGit: false,
+      allowLegacyMigration: false,
     });
     const store = storeHandle.store;
-    if (projectId) {
-      sctx.authorizedProjects.resolveForModel(modelKey, projectId, store);
-    }
+    const modelInfo = await store.getModelInfoAsync(modelKey);
+    const isWorkspaceBacked = storeHandle.isWorkspaceHistory || Boolean(modelInfo && !modelInfo.isInline);
+    assertWorkspaceMutationAuthorized({
+      sctx,
+      actionName: 'save_pins',
+      modelKey,
+      projectId,
+      absEntry,
+      isWorkspaceBacked,
+    });
     if (!Array.isArray(args.pins)) {
       throw new Error('Missing required pins array for save_pins.');
     }
 
-    const saved = store.savePins(modelKey, args.pins);
+    const saved = await store.savePinsAsync(modelKey, args.pins);
     // Keep pins.json as an untracked local draft (excluded via .git/info/exclude);
     // active pins are snapshotted into the next model-changing iteration's bundle as triggeringPins.
     ctx.transport.send({
@@ -1389,12 +1265,13 @@ async function handleRenderDiffContextAction(
       throw new Error('Missing required iterationIds array for get_iteration_diff_context.');
     }
 
-    const absEntry = sctx.resolveAuthorizedEntryPath(modelKey, projectId);
+    const absEntry = await sctx.resolveAuthorizedEntryPathAsync(modelKey, projectId);
     const storeHandle = await sctx.resolveIterationStoreForModelAsync({
       absEntry,
       modelKey,
       projectId,
       ensureGit: false,
+      allowLegacyMigration: false,
     });
     const store = storeHandle.store;
     const uniqueIds: string[] = [];
@@ -1416,24 +1293,37 @@ async function handleRenderDiffContextAction(
           label: gitRes.ref === 'HEAD' ? 'HEAD' : gitRes.ref,
           sourceCode: gitRes.content,
         };
+      } else {
+        sctx.logger.debug('Skipped Git HEAD source for iteration diff context', {
+          component: 'renderActions',
+          absEntry,
+          ref,
+          reason: gitRes.reason,
+        });
       }
     }
 
-    const diffs = store.getDiffContext(modelKey, uniqueIds, {
+    const diffs = await store.getDiffContextAsync(modelKey, uniqueIds, {
       targetIterationId,
       externalSources,
       maxCharsPerDiff: maxChars,
+      loadIterationAsync: storeHandle.loadIterationAsync,
     });
 
-    const recorded = store.listIterations(modelKey);
-    const resolvedTargetId =
-      targetIterationId ??
-      (recorded.length > 0 ? recorded[recorded.length - 1].id : '');
-    const resolvedTargetLabel =
-      diffs[0]?.targetLabel ??
-      (resolvedTargetId === 'git_head'
-        ? externalSources.git_head?.label ?? 'HEAD'
-        : recorded.find((r) => r.id === resolvedTargetId)?.label ?? 'latest');
+    let resolvedTargetId = targetIterationId ?? '';
+    let resolvedTargetLabel = diffs[0]?.targetLabel ?? '';
+    if (!resolvedTargetId || !resolvedTargetLabel) {
+      const recorded = await store.listIterationsAsync(modelKey);
+      if (!resolvedTargetId) {
+        resolvedTargetId = recorded.length > 0 ? recorded[recorded.length - 1].id : '';
+      }
+      if (!resolvedTargetLabel) {
+        resolvedTargetLabel =
+          resolvedTargetId === 'git_head'
+            ? externalSources.git_head?.label ?? 'HEAD'
+            : recorded.find((r) => r.id === resolvedTargetId)?.label ?? 'latest';
+      }
+    }
 
     ctx.transport.send({
       jsonrpc: '2.0',

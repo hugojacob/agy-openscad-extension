@@ -241,8 +241,8 @@ test('OPENSCADPATH and .openscad-libs.json lazily mount transitive libraries in 
   clearWorkspaceDepsCaches();
   const tmpDir = mkdtempSync(join(tmpdir(), 'openscad-i40-libs-'));
   const libEnvRoot = join(tmpDir, 'env-libs');
-  const libCfgRoot = join(tmpDir, 'cfg-libs');
   const wsDir = join(tmpDir, 'project');
+  const libCfgRoot = join(wsDir, 'cfg-libs');
   const prevOpenScadPath = process.env.OPENSCADPATH;
   const prevPluginRoot = process.env.PLUGIN_ROOT;
   t.after(async () => {
@@ -280,7 +280,7 @@ test('OPENSCADPATH and .openscad-libs.json lazily mount transitive libraries in 
   );
   writeFileSync(
     join(wsDir, '.openscad-libs.json'),
-    JSON.stringify({ paths: [libCfgRoot] }),
+    JSON.stringify({ paths: ['./cfg-libs'] }),
     'utf8'
   );
 
@@ -334,6 +334,64 @@ test('OPENSCADPATH and .openscad-libs.json lazily mount transitive libraries in 
     const inlineSc = inlineRes.structuredContent as { bounds?: { size: number[] } };
     assert.deepEqual(inlineSc.bounds?.size.map((n) => Math.round(n)), [15, 11, 7]);
   }
+});
+
+test('.openscad-libs.json rejects workspace escapes, forbidden roots, disallowed extensions, and local-shadowed seedFiles', async (t) => {
+  clearWorkspaceDepsCaches();
+  const tmpDir = mkdtempSync(join(tmpdir(), 'openscad-m2-m20-'));
+  const outsideLib = join(tmpDir, 'outside-lib');
+  const envLib = join(tmpDir, 'env-lib');
+  const wsDir = join(tmpDir, 'project');
+  t.after(() => {
+    clearWorkspaceDepsCaches();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  mkdirSync(outsideLib, { recursive: true });
+  mkdirSync(envLib, { recursive: true });
+  mkdirSync(join(wsDir, 'in-ws-libs'), { recursive: true });
+  writeFileSync(join(outsideLib, 'secret.scad'), 'module leaked() { cube(1); }\n', 'utf8');
+  writeFileSync(join(envLib, 'utils.scad'), 'module from_env() { cube(99); }\n', 'utf8');
+  writeFileSync(join(envLib, 'secret.key'), 'TOP_SECRET_KEY_MATERIAL\n', 'utf8');
+  writeFileSync(join(wsDir, 'in-ws-libs', 'ok.scad'), 'module ok_part() { cube(5); }\n', 'utf8');
+  writeFileSync(
+    join(wsDir, '.openscad-libs.json'),
+    JSON.stringify({ paths: ['/', '/etc', '../outside-lib', outsideLib, './in-ws-libs'] }),
+    'utf8'
+  );
+
+  const roots = await discoverLibraryRootsAsync(wsDir, {
+    envOpenScadPath: `/:${'/etc'}:${envLib}`,
+    includeOsDefaults: false,
+  });
+  const rootPaths = roots.map((r) => r.path);
+  assert.ok(!rootPaths.includes('/'), 'filesystem root must never be accepted as library root');
+  assert.ok(!rootPaths.some((p) => p === '/etc' || p === '/private/etc'), '/etc must never be accepted');
+  assert.ok(!rootPaths.some((p) => p.endsWith('outside-lib')), '.openscad-libs.json must not escape workspace');
+  assert.ok(rootPaths.some((p) => p.endsWith('in-ws-libs')), 'in-workspace config lib must be accepted');
+  assert.ok(rootPaths.some((p) => p.endsWith('env-lib')), 'safe env lib must be accepted');
+
+  // Extension allowlist + two-pass seedFiles (local utils.scad listed AFTER main.scad must not mount env-lib/utils.scad)
+  const ext = await collectExternalLibraryFilesAsync(
+    [
+      {
+        path: 'main.scad',
+        content: 'include <utils.scad>\ninclude <secret.key>\ninclude <ok.scad>\n',
+        encoding: 'utf8',
+      },
+      {
+        path: 'utils.scad',
+        content: 'module local_util() { cube(2); }\n',
+        encoding: 'utf8',
+      },
+    ],
+    wsDir,
+    { envOpenScadPath: envLib, includeOsDefaults: false }
+  );
+  const mounted = ext.libraryFiles.map((f) => f.path);
+  assert.ok(!mounted.includes('utils.scad'), 'local seedFile must not be shadowed/mounted from external libs');
+  assert.ok(!mounted.includes('secret.key'), 'disallowed file extension must not be mounted from external libs');
+  assert.ok(mounted.includes('ok.scad'), 'allowed in-workspace config .scad lib must be mounted');
 });
 
 test('diff_openscad resolves transitive Git dependencies and binary STL assets without UTF-8 corruption', async (t) => {
@@ -986,12 +1044,15 @@ test('lazy revision checkout: checks out ONLY revisions being diffed (never all 
   transport.dispose();
 });
 
-test('viewer.ts revision checkout, diff, and restore flows stay non-blocking and cache checked-out revisions client-side', () => {
-  const viewerSrc = readFileSync(resolve(REPO_ROOT, 'src/mcp-app/viewer.ts'), 'utf8');
+test('viewer revision checkout, diff, and restore flows stay non-blocking and cache checked-out revisions client-side', () => {
+  const viewerSrc = [
+    readFileSync(resolve(REPO_ROOT, 'src/mcp-app/viewer/viewerTimelineActions.ts'), 'utf8'),
+    readFileSync(resolve(REPO_ROOT, 'src/mcp-app/viewer/viewerDiff.ts'), 'utf8'),
+  ].join('\n');
 
   const extractFn = (name: string): string => {
-    const m = viewerSrc.match(new RegExp(`async function ${name}\\b[\\s\\S]{0,7000}?\\n\\}`));
-    assert.ok(m, `src/mcp-app/viewer.ts must define ${name}`);
+    const m = viewerSrc.match(new RegExp(`(?:export\\s+)?async function ${name}\\b[\\s\\S]{0,7000}?\\n\\}`));
+    assert.ok(m, `src/mcp-app/viewer/{viewerTimelineActions,viewerDiff}.ts must define ${name}`);
     return m[0];
   };
 

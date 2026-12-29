@@ -3,9 +3,9 @@
 // Licensed under the MIT License. See LICENSE for details.
 
 import { execFile } from 'node:child_process';
-import { readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import {
   extractDependencies,
@@ -36,6 +36,35 @@ const WDEPS_LIB_CACHE_MAX_ENTRIES = 512;
 const WDEPS_LIB_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 const WDEPS_MAX_DISCOVERY_FILES_PER_LIB = 400;
 const WDEPS_MAX_DISCOVERY_SCAN_DEPTH = 4;
+const WDEPS_ALLOWED_LIB_EXTENSIONS = new Set([
+  '.scad',
+  '.stl',
+  '.off',
+  '.3mf',
+  '.obj',
+  '.svg',
+  '.dxf',
+  '.dat',
+  '.csv',
+  '.txt',
+  '.png',
+  '.csg',
+  '.amf',
+]);
+const WDEPS_FORBIDDEN_OS_ROOTS = [
+  '/etc',
+  '/private/etc',
+  '/proc',
+  '/sys',
+  '/dev',
+  '/usr',
+  '/bin',
+  '/sbin',
+  '/lib',
+  '/lib64',
+  '/system',
+  '/windows',
+];
 
 export type LibraryRootSource = 'env' | 'config' | 'plugin_data' | 'workspace' | 'os_default';
 
@@ -365,6 +394,67 @@ export async function collectProjectFontsAsync(
   return fonts;
 }
 
+const WDEPS_EXACT_FORBIDDEN_DIRS = new Set([
+  '/tmp',
+  '/private/tmp',
+  '/var',
+  '/private/var',
+  '/private/var/folders',
+  '/home',
+  '/users',
+]);
+const WDEPS_SENSITIVE_HOME_SUBDIRS = ['/.ssh', '/.aws', '/.gnupg', '/.config', '/.kube'];
+const WDEPS_MAX_LIBS_CONFIG_BYTES = 64 * 1024;
+
+function wdepsIsForbiddenLibraryRoot(realDir: string): boolean {
+  if (dirname(realDir) === realDir) {
+    return true;
+  }
+  const normalized = realDir.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  if (
+    normalized === '/usr/share/openscad' ||
+    normalized.startsWith('/usr/share/openscad/') ||
+    normalized === '/usr/local/share/openscad' ||
+    normalized.startsWith('/usr/local/share/openscad/')
+  ) {
+    return false;
+  }
+  if (WDEPS_EXACT_FORBIDDEN_DIRS.has(normalized) || /^[a-z]:\/users$/.test(normalized)) {
+    return true;
+  }
+  if (normalized === '/root' || normalized.startsWith('/root/')) {
+    return true;
+  }
+  for (const forbidden of WDEPS_FORBIDDEN_OS_ROOTS) {
+    if (normalized === forbidden || normalized.startsWith(`${forbidden}/`)) {
+      return true;
+    }
+  }
+  // Reject bare Windows drive system directories (e.g. C:/Windows, C:/ProgramData)
+  if (/^[a-z]:\/(?:windows|programdata)(?:\/|$)/.test(normalized)) {
+    return true;
+  }
+  const home = homedir();
+  if (home) {
+    const normHome = home.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    if (normalized === normHome) {
+      return true;
+    }
+    for (const sub of WDEPS_SENSITIVE_HOME_SUBDIRS) {
+      const sensitivePrefix = `${normHome}${sub}`;
+      if (normalized === sensitivePrefix || normalized.startsWith(`${sensitivePrefix}/`)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function wdepsIsAllowedLibraryFileExtension(filePath: string): boolean {
+  const ext = extname(filePath).toLowerCase();
+  return WDEPS_ALLOWED_LIB_EXTENSIONS.has(ext);
+}
+
 async function wdepsReadWorkspaceLibsConfig(
   workspaceRoot: string,
   logger: ServerLogger
@@ -372,6 +462,22 @@ async function wdepsReadWorkspaceLibsConfig(
   const cfgPath = join(workspaceRoot, '.openscad-libs.json');
   let rawText: string;
   try {
+    const st = await lstat(cfgPath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      logger.warn('Ignoring non-regular or symlinked .openscad-libs.json', {
+        component: 'workspaceDeps',
+        file: cfgPath,
+      });
+      return [];
+    }
+    if (st.size > WDEPS_MAX_LIBS_CONFIG_BYTES) {
+      logger.warn('Ignoring oversized .openscad-libs.json configuration', {
+        component: 'workspaceDeps',
+        file: cfgPath,
+        size: st.size,
+      });
+      return [];
+    }
     rawText = await readFile(cfgPath, 'utf8');
   } catch {
     return [];
@@ -392,7 +498,17 @@ async function wdepsReadWorkspaceLibsConfig(
     for (const item of rawList) {
       if (typeof item !== 'string' || !item.trim()) continue;
       const trimmed = item.trim();
-      resolved.push(isAbsolute(trimmed) ? trimmed : resolve(workspaceRoot, trimmed));
+      const candidate = isAbsolute(trimmed) ? resolve(trimmed) : resolve(workspaceRoot, trimmed);
+      const contained = await isWithinRealRootAsync(workspaceRoot, candidate);
+      if (!contained) {
+        logger.warn('Ignoring .openscad-libs.json path outside workspace root', {
+          component: 'workspaceDeps',
+          file: cfgPath,
+          entry: trimmed,
+        });
+        continue;
+      }
+      resolved.push(contained.realPath);
     }
     return resolved;
   } catch (err) {
@@ -408,9 +524,9 @@ async function wdepsReadWorkspaceLibsConfig(
 /**
  * Discovers existing, readable OpenSCAD library root directories with zero required config:
  *   1. `OPENSCADPATH` environment variable
- *   2. Workspace `.openscad-libs.json` (optional)
+ *   2. Workspace `.openscad-libs.json` (optional, confined within workspace root)
  *   3. `${PLUGIN_DATA}/libraries`
- *   4. Workspace `libraries/` and `vendor/`
+ *   4. Workspace `libraries/` and `vendor/` (strictly confined within workspace root)
  *   5. Standard OS OpenSCAD library paths
  */
 export async function discoverLibraryRootsAsync(
@@ -436,7 +552,7 @@ export async function discoverLibraryRootsAsync(
     }
   }
 
-  // 2. Optional workspace .openscad-libs.json
+  // 2. Optional workspace .openscad-libs.json (strictly confined inside canonicalWorkspace)
   let canonicalWorkspace: string | undefined;
   if (workspaceRoot) {
     try {
@@ -456,7 +572,7 @@ export async function discoverLibraryRootsAsync(
     candidates.push({ rawPath: join(pluginData, 'libraries'), source: 'plugin_data' });
   }
 
-  // 4. Workspace libraries/ and vendor/
+  // 4. Workspace libraries/ and vendor/ (strictly confined inside canonicalWorkspace)
   if (canonicalWorkspace) {
     candidates.push({ rawPath: join(canonicalWorkspace, 'libraries'), source: 'workspace' });
     candidates.push({ rawPath: join(canonicalWorkspace, 'vendor'), source: 'workspace' });
@@ -492,8 +608,28 @@ export async function discoverLibraryRootsAsync(
   const seenRealRoots = new Set<string>();
   for (const cand of candidates) {
     try {
-      const realDir = await realpath(resolve(cand.rawPath));
+      const resolvedRaw = resolve(cand.rawPath);
+      const realDir = await realpath(resolvedRaw);
+      if (cand.source === 'workspace' && canonicalWorkspace) {
+        const contained = await isWithinRealRootAsync(canonicalWorkspace, realDir);
+        if (!contained) {
+          logger.warn('Ignoring workspace library directory escaping workspace root', {
+            component: 'workspaceDeps',
+            source: cand.source,
+            path: resolvedRaw,
+          });
+          continue;
+        }
+      }
       if (seenRealRoots.has(realDir)) {
+        continue;
+      }
+      if (wdepsIsForbiddenLibraryRoot(realDir)) {
+        logger.warn('Ignoring forbidden filesystem or OS system library root', {
+          component: 'workspaceDeps',
+          source: cand.source,
+          path: realDir,
+        });
         continue;
       }
       const st = await stat(realDir);
@@ -538,16 +674,21 @@ export async function collectExternalLibraryFilesAsync(
     Math.floor(options.maxTotalBytes ?? MAX_EXTERNAL_LIB_TOTAL_BYTES)
   );
 
-  // Collect initial dependency references from all text .scad workspace files
+  // Pass 1: collect all local workspace virtual paths before checking external references
   const localPaths = new Set<string>();
-  const initialRefs: string[] = [];
-  const seenInitialRefs = new Set<string>();
-
   for (const file of seedFiles) {
     const normPath = normalizeVirtualPath(file.path);
     if (normPath) {
       localPaths.add(normPath);
     }
+  }
+
+  // Pass 2: collect initial external dependency references from all text .scad workspace files
+  const initialRefs: string[] = [];
+  const seenInitialRefs = new Set<string>();
+
+  for (const file of seedFiles) {
+    const normPath = normalizeVirtualPath(file.path);
     if (file.encoding === 'utf8' && file.path.toLowerCase().endsWith('.scad')) {
       for (const dep of extractDependencies(file.content)) {
         const cleanRef = dep.path.trim().replace(/\\/g, '/');
@@ -571,7 +712,7 @@ export async function collectExternalLibraryFilesAsync(
     return { libraryFiles: [], libraryRootsUsed: [], warnings: [], totalBytes: 0 };
   }
 
-  const roots =
+  const rawRoots =
     options.roots ??
     (await discoverLibraryRootsAsync(workspaceRoot, {
       envOpenScadPath: options.envOpenScadPath,
@@ -579,6 +720,17 @@ export async function collectExternalLibraryFilesAsync(
       includeOsDefaults: options.includeOsDefaults,
       logger: options.logger,
     }));
+  const roots: DiscoveredLibraryRoot[] = [];
+  for (const r of rawRoots) {
+    try {
+      const realRoot = await realpath(resolve(r.path));
+      if (!wdepsIsForbiddenLibraryRoot(realRoot)) {
+        roots.push({ path: realRoot, source: r.source });
+      }
+    } catch {
+      // Unresolvable caller-supplied root; skip safely
+    }
+  }
 
   if (roots.length === 0) {
     return { libraryFiles: [], libraryRootsUsed: [], warnings: [], totalBytes: 0 };
@@ -603,7 +755,7 @@ export async function collectExternalLibraryFilesAsync(
     preferRoot?: { rootPath: string; currFileDir: string }
   ): Promise<LibQueueItem | null> => {
     const cleanRef = rawRef.trim().replace(/\\/g, '/');
-    if (!cleanRef) return null;
+    if (!cleanRef || !wdepsIsAllowedLibraryFileExtension(cleanRef)) return null;
 
     // 1. Prefer relative to current library file inside its own root
     if (preferRoot) {
@@ -613,7 +765,7 @@ export async function collectExternalLibraryFilesAsync(
       ];
       for (const candidate of localCandidates) {
         const contained = await isWithinRealRootAsync(preferRoot.rootPath, candidate);
-        if (!contained) continue;
+        if (!contained || !wdepsIsAllowedLibraryFileExtension(contained.realPath)) continue;
         try {
           const st = await stat(contained.realPath);
           if (st.isFile()) {
@@ -632,7 +784,7 @@ export async function collectExternalLibraryFilesAsync(
     for (const root of roots) {
       const candidate = resolve(root.path, cleanRef);
       const contained = await isWithinRealRootAsync(root.path, candidate);
-      if (!contained) continue;
+      if (!contained || !wdepsIsAllowedLibraryFileExtension(contained.realPath)) continue;
       try {
         const st = await stat(contained.realPath);
         if (st.isFile()) {

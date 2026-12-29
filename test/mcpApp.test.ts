@@ -2666,11 +2666,11 @@ test('export_openscad exports directly via bundled OpenSCAD WASM (STL/ASCII/3MF/
         viewerHtml.includes('btn-inline-spinner'),
         'viewer.html must style non-blocking inline export spinner'
       );
-      const viewerSrc = readFileSync(join(ROOT, 'src', 'mcp-app', 'viewer.ts'), 'utf8');
+      const viewerSrc = readFileSync(join(ROOT, 'src', 'mcp-app', 'viewer', 'viewerExport.ts'), 'utf8');
       const exportFnMatch = viewerSrc.match(
         /async function exportStlToWorkspace[\s\S]*?async function triggerExport/
       );
-      assert.ok(exportFnMatch, 'exportStlToWorkspace must exist in src/mcp-app/viewer.ts');
+      assert.ok(exportFnMatch, 'exportStlToWorkspace must exist in src/mcp-app/viewer/viewerExport.ts');
       assert.equal(
         exportFnMatch[0].includes('setSpinner('),
         false,
@@ -2904,13 +2904,13 @@ test('Issue #75: Design History persists complete model parameter state across v
   assert.ok(viewerHtml.includes('.param-field-changed'), 'viewer.html CSS must style changed parameter rows');
   assert.ok(viewerHtml.includes('.param-field-removed'), 'viewer.html CSS must style removed parameter rows');
 
-  const viewerTs = readFileSync(join(ROOT, 'src', 'mcp-app', 'viewer.ts'), 'utf8');
+  const viewerTs = readFileSync(join(ROOT, 'src', 'mcp-app', 'viewer', 'viewerCustomizer.ts'), 'utf8');
   assert.ok(
     viewerTs.includes("setCustomizerDrawerOpen(true, 'history_auto')"),
-    'viewer.ts must auto-open read-only Params next to History when inspecting old versions'
+    'viewerCustomizer.ts must auto-open read-only Params next to History when inspecting old versions'
   );
   assert.ok(
-    !viewerTs.includes('if (!hidden && historyDrawerOpen) {\n    setHistoryDrawerOpen(false, true);'),
+    !viewerTs.includes('if (!hidden && vstate.historyDrawerOpen) {\n    setHistoryDrawerOpen(false, true);'),
     'btnCustomizer must not close History drawer when opening Params'
   );
 
@@ -3241,7 +3241,19 @@ test('Issue #75 legacy workspaces: detects missing history metadata, migrates in
       assert.equal(listBefore.structuredContent.needsParameterMigration, true);
       assert.equal(listBefore.structuredContent.legacyMigrationCount, 2);
 
-      // 2. Background migrate_history_metadata converts v2 and marks v1 as missing metadata
+      // 2a. Unauthorized workspace migrate_history_metadata must be rejected until model is authorized in session2
+      const unauthMigrate = await session2.callTool('render_scad', {
+        action: 'migrate_history_metadata',
+        modelKey,
+      });
+      assert.equal(unauthMigrate.isError, true);
+      assert.match(String(unauthMigrate.structuredContent.error ?? ''), /authorized workspace session/i);
+
+      // Authorize workspace in session2 via preview_openscad (deduped against v2 depsSha256)
+      const reAuthPreview = await session2.callTool('preview_openscad', { filePath: modelPath });
+      assert.equal(reAuthPreview.isError, false);
+
+      // 2b. Background migrate_history_metadata converts v2 and marks v1 as missing metadata
       const migrated = await session2.callTool('render_scad', {
         action: 'migrate_history_metadata',
         modelKey,
@@ -3460,6 +3472,9 @@ esac
     assert.equal(existsSync(join(nestedDir, 'scripts', 'mcp-server.mjs')), true);
     assert.equal(existsSync(join(nestedDir, artifactName)), false, 'must not double-nest artifact directory');
     assert.match(nestedOut, /1\.10\.0-pr\.97\.g0386b0b-dirty/);
+    assert.match(nestedOut, /agy plugin validate --strict /);
+    assert.match(nestedOut, /agy plugin install /);
+    assert.match(nestedOut, /agy plugin disable openscad-preview && agy plugin enable openscad-preview/);
 
     // 2. Legacy flat artifact layout fallback (plugin.json at zip root)
     execFileSync('bash', [scriptPath, '97', '--out', outLegacy, '--repo', 'hugojacob/agy-openscad-extension'], {

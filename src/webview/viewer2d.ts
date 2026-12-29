@@ -413,14 +413,14 @@ function parseAndSanitizeViewer2dSvg(
   return { svgEl, viewBox };
 }
 
-function styleViewer2dNeutralSvgShapes(root: Element): void {
+function styleViewer2dNeutralSvgShapes(root: Element, forceNeutralFill = false): void {
   const shapes = root.querySelectorAll(SVG_DIFF_SHAPE_SELECTOR);
   shapes.forEach((el) => {
     const tag = el.localName.toLowerCase();
     const fill = (el.getAttribute('fill') ?? '').trim().toLowerCase();
     if (tag === 'line' || tag === 'polyline') {
       el.setAttribute('fill', 'none');
-    } else if (!fill || fill === 'lightgray') {
+    } else if (forceNeutralFill || !fill || fill === 'lightgray') {
       el.setAttribute('fill', 'rgba(249, 215, 44, 0.85)');
     }
     el.setAttribute('stroke', '#38bdf8');
@@ -465,7 +465,7 @@ function buildUnifiedSplitSideSvg(
     }
   }
 
-  styleViewer2dNeutralSvgShapes(sideSvg);
+  styleViewer2dNeutralSvgShapes(sideSvg, !sourceEl);
   return sideSvg;
 }
 
@@ -476,6 +476,7 @@ function buildUnifiedSplitSideSvg(
  */
 export class Viewer2D {
   private readonly container: HTMLElement;
+  private readonly inputAbort = new AbortController();
   private primaryPane: HTMLDivElement;
   private svgHost: HTMLDivElement;
   private splitBeforePane: HTMLDivElement;
@@ -511,6 +512,8 @@ export class Viewer2D {
     circles: [],
     unitToMm: 1,
   };
+  private beforeMeasureFeatures: SvgMeasureFeatures | null = null;
+  private afterMeasureFeatures: SvgMeasureFeatures | null = null;
   private measureP1Svg: Vec2 | null = null;
   private measureP2SvgRaw: Vec2 | null = null;
   private measureP2SvgEff: Vec2 | null = null;
@@ -594,6 +597,7 @@ export class Viewer2D {
       this.splitWipeRightMode = rightMode;
     }
     this.applySplitWipeLayout();
+    this.renderMeasureSvgOverlay();
   }
 
   public setSplitWipeRatio(ratio: number): void {
@@ -607,6 +611,7 @@ export class Viewer2D {
   public setSplitWipeRightMode(rightMode: SplitWipeRightMode): void {
     this.splitWipeRightMode = rightMode === 'after' ? 'after' : 'csg';
     this.applySplitWipeLayout();
+    this.renderMeasureSvgOverlay();
   }
 
   public getSplitWipeState(): {
@@ -630,6 +635,7 @@ export class Viewer2D {
       this.splitBeforePane.style.clipPath = '';
       this.splitAfterPane.style.display = 'none';
       this.splitAfterPane.style.clipPath = '';
+      this.renderMeasureSvgOverlay();
       return;
     }
 
@@ -650,6 +656,7 @@ export class Viewer2D {
       this.primaryPane.style.display = 'flex';
       this.primaryPane.style.clipPath = `inset(0 0 0 ${leftPct}%)`;
     }
+    this.renderMeasureSvgOverlay();
   }
 
   public refreshThemeColors(isLightThemeOverride?: boolean): void {
@@ -700,12 +707,15 @@ export class Viewer2D {
     this.isDiffModeActive = false;
     this.hasSplitBeforeSvg = false;
     this.hasSplitAfterSvg = false;
+    this.beforeMeasureFeatures = null;
+    this.afterMeasureFeatures = null;
     this.diffLayerVisibility = { ...DEFAULT_DIFF_LAYER_VISIBILITY };
     this.svgHost.replaceChildren(imported);
     this.splitBeforeHost.replaceChildren();
     this.splitAfterHost.replaceChildren();
     this.updateMeasureFeaturesFromSvg(svgText);
     this.applySplitWipeLayout();
+    this.renderMeasureSvgOverlay();
 
     if (!preserveView) {
       this.fitToView();
@@ -834,8 +844,23 @@ export class Viewer2D {
     this.svgHost.replaceChildren(compositeSvg);
     this.splitBeforeHost.replaceChildren(splitBeforeSvg);
     this.splitAfterHost.replaceChildren(splitAfterSvg);
+    const beforeMeasureSourceSvg =
+      trimmedBefore || (removedSvg ?? '').trim() || (unchangedSvg ?? '').trim();
+    const afterMeasureSourceSvg =
+      trimmedAfter ||
+      (addedSvg ?? '').trim() ||
+      (unchangedSvg ?? '').trim() ||
+      beforeMeasureSourceSvg;
+    this.beforeMeasureFeatures = beforeMeasureSourceSvg
+      ? svgMeasExtractFeatures(beforeMeasureSourceSvg)
+      : null;
+    this.afterMeasureFeatures = afterMeasureSourceSvg
+      ? svgMeasExtractFeatures(afterMeasureSourceSvg)
+      : null;
+    this.updateMeasureFeaturesFromSvg(afterMeasureSourceSvg);
     this.applyDiffLayerVisibility();
     this.applySplitWipeLayout();
+    this.renderMeasureSvgOverlay();
 
     if (!preserveView) {
       this.fitToView();
@@ -1073,8 +1098,18 @@ export class Viewer2D {
     };
   }
 
+  private getActiveOverlaySvg(): SVGSVGElement | null {
+    if (this.primaryPane.style.display === 'none') {
+      return (
+        (this.splitAfterHost.querySelector('svg') as SVGSVGElement | null) ??
+        (this.splitBeforeHost.querySelector('svg') as SVGSVGElement | null)
+      );
+    }
+    return this.svgHost.querySelector('svg') as SVGSVGElement | null;
+  }
+
   private clientToSvgCoords(clientX: number, clientY: number): { svgX: number; svgY: number; unitsPerPx: number } | null {
-    const svg = this.svgHost.querySelector('svg');
+    const svg = this.getActiveOverlaySvg();
     if (!svg || typeof svg.getBoundingClientRect !== 'function') return null;
     const rect = svg.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
@@ -1090,14 +1125,31 @@ export class Viewer2D {
     return { svgX, svgY, unitsPerPx };
   }
 
+  private getMeasureFeaturesAtClientX(clientX: number): SvgMeasureFeatures {
+    if (this.splitWipeEnabled && this.isDiffModeActive && this.hasSplitBeforeSvg) {
+      const rect = this.container.getBoundingClientRect();
+      if (rect.width > 0) {
+        const normX = (clientX - rect.left) / rect.width;
+        if (normX < this.splitWipeRatio) {
+          return this.beforeMeasureFeatures ?? this.measureFeatures;
+        }
+        return this.afterMeasureFeatures ?? this.measureFeatures;
+      }
+    }
+    return this.measureFeatures;
+  }
+
   private renderMeasureSvgOverlay(): void {
-    const svg = this.svgHost.querySelector('svg');
+    for (const host of [this.svgHost, this.splitBeforeHost, this.splitAfterHost]) {
+      const hostSvg = host.querySelector('svg');
+      const existing = hostSvg?.querySelector('g[data-measure-overlay="true"]');
+      if (existing && existing.parentNode) {
+        existing.parentNode.removeChild(existing);
+      }
+    }
+    const svg = this.getActiveOverlaySvg();
     if (!svg || typeof document === 'undefined' || typeof document.createElementNS !== 'function') {
       return;
-    }
-    const existing = svg.querySelector('g[data-measure-overlay="true"]');
-    if (existing && existing.parentNode) {
-      existing.parentNode.removeChild(existing);
     }
     if (!this.measureP1Svg && this.keptMeasurements.length === 0) {
       return;
@@ -1154,15 +1206,25 @@ export class Viewer2D {
     }
 
     svg.appendChild(g);
+
+    // Dual-pane mirror: while Split Wipe is active, mirror the overlay group into splitBeforeHost
+    // so measurements remain continuous across the vertical wipe divider.
+    if (this.splitWipeEnabled && this.isDiffModeActive && this.hasSplitBeforeSvg) {
+      const splitBeforeSvg = this.splitBeforeHost.querySelector('svg') as SVGSVGElement | null;
+      if (splitBeforeSvg && splitBeforeSvg !== svg && typeof g.cloneNode === 'function') {
+        splitBeforeSvg.appendChild(g.cloneNode(true));
+      }
+    }
   }
 
   private handleMeasureClick(clientX: number, clientY: number): void {
     const mapped = this.clientToSvgCoords(clientX, clientY);
     if (!mapped) return;
+    const activeFeatures = this.getMeasureFeaturesAtClientX(clientX);
     const snapped = svgMeasSnapPoint(
       mapped.svgX,
       mapped.svgY,
-      this.measureFeatures,
+      activeFeatures,
       mapped.unitsPerPx,
       this.measureSnapEnabled
     );
@@ -1188,7 +1250,7 @@ export class Viewer2D {
         this.measureP1Svg,
         snapped.svgPoint,
         this.measureAxisLock,
-        this.measureFeatures.unitToMm
+        activeFeatures.unitToMm
       );
       this.measureP2SvgRaw = snapped.svgPoint;
       this.measureP2SvgEff = locked.p2SvgEffective;
@@ -1218,10 +1280,11 @@ export class Viewer2D {
       this.onMeasureHover?.(null);
       return;
     }
+    const activeFeatures = this.getMeasureFeaturesAtClientX(clientX);
     const snapped = svgMeasSnapPoint(
       mapped.svgX,
       mapped.svgY,
-      this.measureFeatures,
+      activeFeatures,
       mapped.unitsPerPx,
       this.measureSnapEnabled
     );
@@ -1232,7 +1295,7 @@ export class Viewer2D {
         this.measureP1Svg,
         snapped.svgPoint,
         this.measureAxisLock,
-        this.measureFeatures.unitToMm
+        activeFeatures.unitToMm
       ).distanceMm;
     }
     this.onMeasureHover?.({
@@ -1260,53 +1323,81 @@ export class Viewer2D {
     }
   }
 
+  public dispose(): void {
+    this.inputAbort.abort();
+    this.svgHost.replaceChildren();
+    this.splitBeforeHost.replaceChildren();
+    this.splitAfterHost.replaceChildren();
+  }
+
   private bindEvents(): void {
-    this.container.addEventListener('pointerdown', (e) => {
-      this.dragging = true;
-      this.dragMoved = false;
-      this.downX = e.clientX;
-      this.downY = e.clientY;
-      this.lastX = e.clientX;
-      this.lastY = e.clientY;
-      this.container.setPointerCapture(e.pointerId);
-    });
+    const signal = this.inputAbort.signal;
+    this.container.addEventListener(
+      'pointerdown',
+      (e) => {
+        this.dragging = true;
+        this.dragMoved = false;
+        this.downX = e.clientX;
+        this.downY = e.clientY;
+        this.lastX = e.clientX;
+        this.lastY = e.clientY;
+        this.container.setPointerCapture(e.pointerId);
+      },
+      { signal }
+    );
 
-    this.container.addEventListener('pointermove', (e) => {
-      if (!this.dragging) {
-        if (this.measureMode) {
-          this.handleMeasureHover(e.clientX, e.clientY);
+    this.container.addEventListener(
+      'pointermove',
+      (e) => {
+        if (!this.dragging) {
+          if (this.measureMode) {
+            this.handleMeasureHover(e.clientX, e.clientY);
+          }
+          return;
         }
-        return;
-      }
-      if (!this.dragMoved && Math.hypot(e.clientX - this.downX, e.clientY - this.downY) > 4) {
-        this.dragMoved = true;
-      }
-      if (!this.measureMode || this.dragMoved) {
-        this.offsetX += e.clientX - this.lastX;
-        this.offsetY += e.clientY - this.lastY;
-        this.applyTransform();
-      }
-      this.lastX = e.clientX;
-      this.lastY = e.clientY;
-    });
+        if (!this.dragMoved && Math.hypot(e.clientX - this.downX, e.clientY - this.downY) > 4) {
+          this.dragMoved = true;
+        }
+        if (!this.measureMode || this.dragMoved) {
+          this.offsetX += e.clientX - this.lastX;
+          this.offsetY += e.clientY - this.lastY;
+          this.applyTransform();
+        }
+        this.lastX = e.clientX;
+        this.lastY = e.clientY;
+      },
+      { signal }
+    );
 
-    this.container.addEventListener('pointerleave', () => {
-      if (this.measureMode) {
-        this.onMeasureHover?.(null);
-      }
-    });
+    this.container.addEventListener(
+      'pointerleave',
+      () => {
+        if (this.measureMode) {
+          this.onMeasureHover?.(null);
+        }
+      },
+      { signal }
+    );
 
-    this.container.addEventListener('pointerup', (e) => {
-      const wasClick = !this.dragMoved && e.button === 0;
-      this.endDrag(e.pointerId);
-      if (wasClick && this.measureMode) {
-        this.handleMeasureClick(e.clientX, e.clientY);
-      }
-    });
+    this.container.addEventListener(
+      'pointerup',
+      (e) => {
+        const wasClick = !this.dragMoved && e.button === 0;
+        this.endDrag(e.pointerId);
+        if (wasClick && this.measureMode) {
+          this.handleMeasureClick(e.clientX, e.clientY);
+        }
+      },
+      { signal }
+    );
 
-    this.container.addEventListener('pointercancel', (e) => {
-      this.endDrag(e.pointerId);
-    });
+    this.container.addEventListener(
+      'pointercancel',
+      (e) => {
+        this.endDrag(e.pointerId);
+      },
+      { signal }
+    );
 
     this.container.addEventListener(
       'wheel',
@@ -1316,7 +1407,7 @@ export class Viewer2D {
         this.scale = Math.max(0.1, Math.min(50, this.scale * factor));
         this.applyTransform();
       },
-      { passive: false }
+      { passive: false, signal }
     );
   }
 }

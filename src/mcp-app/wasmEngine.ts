@@ -701,6 +701,8 @@ export class WasmWorkerPool {
 
   private nextJobId = 0;
   private nextSupersedeGroupSeq = 0;
+  private readonly activeSupersedeGroupByKey = new Map<string, string>();
+  private readonly supersededGroupIds = new Set<string>();
   private disposed = false;
   private disposePromise: Promise<void> | null = null;
 
@@ -1253,6 +1255,26 @@ export class WasmWorkerPool {
       preRunEnv: normalizedReq.preRunEnv,
     });
 
+    if (
+      normalizedReq.supersedeGroupId &&
+      this.supersededGroupIds.has(normalizedReq.supersedeGroupId)
+    ) {
+      this.supersededCount += 1;
+      return {
+        ok: false,
+        exitCode: 1,
+        outputs: {},
+        logs: [{ severity: 'info', message: 'Render superseded by a newer request.' }],
+        rawOutput: [],
+        error: 'Render superseded by a newer request.',
+        cancelled: true,
+        superseded: true,
+        cacheHit: false,
+        depsSha256,
+        cacheKey,
+      };
+    }
+
     if (!normalizedReq.bypassCache) {
       const hit = this.cache.get(cacheKey, depsSha256);
       if (hit) {
@@ -1291,6 +1313,31 @@ export class WasmWorkerPool {
     });
   }
 
+  private markSupersedeGroupSuperseded(groupId: string): void {
+    this.supersededGroupIds.add(groupId);
+    while (this.supersededGroupIds.size > 512) {
+      const oldest = this.supersededGroupIds.values().next().value;
+      if (!oldest) break;
+      this.supersededGroupIds.delete(oldest);
+    }
+  }
+
+  private trackActiveSupersedeGroup(supersedeKey: string, groupId?: string): void {
+    const prev = this.activeSupersedeGroupByKey.get(supersedeKey);
+    if (prev && prev !== groupId) {
+      this.markSupersedeGroupSuperseded(prev);
+    }
+    this.activeSupersedeGroupByKey.delete(supersedeKey);
+    if (groupId) {
+      this.activeSupersedeGroupByKey.set(supersedeKey, groupId);
+      while (this.activeSupersedeGroupByKey.size > 256) {
+        const oldestKey = this.activeSupersedeGroupByKey.keys().next().value;
+        if (!oldestKey) break;
+        this.activeSupersedeGroupByKey.delete(oldestKey);
+      }
+    }
+  }
+
   private cancelMatching(
     predicate: (job: PendingJob) => boolean,
     reason: { cancelled?: boolean; superseded?: boolean; error: string }
@@ -1323,7 +1370,8 @@ export class WasmWorkerPool {
     if (count > 0) {
       if (reason.cancelled) {
         this.cancellationCount += count;
-      } else if (reason.superseded) {
+      }
+      if (reason.superseded) {
         this.supersededCount += count;
       }
     }
@@ -1341,6 +1389,10 @@ export class WasmWorkerPool {
   }
 
   supersede(supersedeKey: string, excludeGroupId?: string): number {
+    if (excludeGroupId && this.supersededGroupIds.has(excludeGroupId)) {
+      return 0;
+    }
+    this.trackActiveSupersedeGroup(supersedeKey, excludeGroupId);
     return this.cancelMatching(
       (j) =>
         j.request.supersedeKey === supersedeKey &&

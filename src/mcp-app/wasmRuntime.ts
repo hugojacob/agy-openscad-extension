@@ -16,8 +16,13 @@ import type {
   WorkspaceFilePayload,
 } from '../shared/protocol.ts';
 import { resolveGitHeadSummaryAsync, type ResolvedGitHeadSummary } from './gitSource.ts';
-import { IterationStore, isValidIterationId, isValidModelKey } from './iterationStore.ts';
-import { defaultServerLogger } from './logger.ts';
+import {
+  IterationStore,
+  isValidIterationId,
+  isValidModelKey,
+  type LoadedIterationRecord,
+} from './iterationStore.ts';
+import { defaultServerLogger, type ServerLogger } from './logger.ts';
 import { PATH_SEC_VALID_DEFINE_KEY, type LocalFileBundle } from './pathSecurity.ts';
 import {
   WasmWorkerPool,
@@ -31,6 +36,11 @@ import {
   type BundledFontData,
   type WasmOutputSpec,
 } from './wasmWorkerTypes.ts';
+import {
+  collectExternalLibraryFilesAsync,
+  collectProjectFontsAsync,
+  resolveWorkspaceRootAsync,
+} from './workspaceDeps.ts';
 
 export const NODE_RUNTIME_INFO = detectNodeRuntimeInfo();
 
@@ -329,8 +339,13 @@ export async function serverBuildTimelineMetadata(params: {
   store?: IterationStore;
 }): Promise<{ timeline: TimelineMetadata; gitHead: ResolvedGitHeadSummary | null }> {
   const store = params.store ?? getIterationStore();
-  const recorded = params.recordedIterations ?? store.listIterations(params.modelKey);
-  const persistedPins = store.getPins(params.modelKey);
+  const [recorded, persistedPins, legacyMigrationCount] = await Promise.all([
+    params.recordedIterations !== undefined
+      ? Promise.resolve(params.recordedIterations)
+      : store.listIterationsAsync(params.modelKey),
+    store.getPinsAsync(params.modelKey),
+    store.countPendingLegacyParameterMigrationAsync(params.modelKey),
+  ]);
   const latestMode: '3d' | '2d' =
     recorded.length > 0 ? recorded[recorded.length - 1].mode : '3d';
 
@@ -348,7 +363,6 @@ export async function serverBuildTimelineMetadata(params: {
         : null;
 
   const iterations: IterationSummary[] = gitHead ? [gitHead.summary, ...recorded] : [...recorded];
-  const legacyMigrationCount = store.countPendingLegacyParameterMigration(params.modelKey);
 
   return {
     timeline: {
@@ -369,6 +383,13 @@ export async function serverResolvePersistedIterationMesh(
   iterationId: string,
   options?: {
     store?: IterationStore;
+    loadIterationAsync?: (
+      modelKey: string,
+      iterationId: string
+    ) => Promise<LoadedIterationRecord | null>;
+    absEntry?: string;
+    workspaceRoot?: string;
+    logger?: ServerLogger;
     timeoutMs?: number;
     supersedeKey?: string;
     supersedeGroupId?: string;
@@ -386,8 +407,11 @@ export async function serverResolvePersistedIterationMesh(
   if (!isValidModelKey(modelKey) || !isValidIterationId(iterationId)) {
     return null;
   }
+  const logger = options?.logger ?? defaultServerLogger;
   const store = options?.store ?? getIterationStore();
-  const loaded = store.getIteration(modelKey, iterationId);
+  const loaded = options?.loadIterationAsync
+    ? await options.loadIterationAsync(modelKey, iterationId)
+    : await store.getIterationAsync(modelKey, iterationId);
   if (!loaded || loaded.summary.status !== 'ok') {
     return null;
   }
@@ -402,9 +426,35 @@ export async function serverResolvePersistedIterationMesh(
     };
   }
 
+  const effectiveFiles =
+    loaded.files.length > 0
+      ? loaded.files
+      : loaded.sourceCode
+        ? [{ path: loaded.entryFile || 'main.scad', content: loaded.sourceCode, encoding: 'utf8' as const }]
+        : [];
+  if (effectiveFiles.length === 0) {
+    return null;
+  }
+
+  let wsRoot = options?.workspaceRoot;
+  if (!wsRoot && options?.absEntry) {
+    const absEntryPath = options.absEntry;
+    wsRoot = await resolveWorkspaceRootAsync(absEntryPath).catch(() => dirname(absEntryPath));
+  }
+  const [extLibs, projectFonts] = await Promise.all([
+    collectExternalLibraryFilesAsync(effectiveFiles, wsRoot, {
+      logger,
+    }),
+    wsRoot
+      ? collectProjectFontsAsync(wsRoot, options?.absEntry ? dirname(options.absEntry) : undefined)
+      : Promise.resolve([]),
+  ]);
+
   const rendered = await serverRenderOffWith2dFallback({
-    files: loaded.files,
+    files: effectiveFiles,
     entryFile: loaded.entryFile,
+    libraryFiles: extLibs.libraryFiles,
+    projectFonts,
     backend: loaded.backend,
     overrides: loaded.overrides,
     timeoutMs: options?.timeoutMs,
@@ -428,7 +478,7 @@ export async function serverResolvePersistedIterationMesh(
       bounds = parsed.bounds;
       triangleCount = parsed.triangleCount;
     } catch (parseErr) {
-      defaultServerLogger.debug('Preserving prior iteration bounds after OFF parse failure', {
+      logger.debug('Preserving prior iteration bounds after OFF parse failure', {
         component: 'wasmRuntime',
         modelKey,
         iterationId,
@@ -437,7 +487,7 @@ export async function serverResolvePersistedIterationMesh(
     }
   }
 
-  store.cacheIterationMesh(modelKey, iterationId, {
+  await store.cacheIterationMeshAsync(modelKey, iterationId, {
     mode: rendered.mode,
     format: rendered.format,
     dataText,

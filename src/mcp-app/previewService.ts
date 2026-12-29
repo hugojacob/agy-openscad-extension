@@ -27,7 +27,7 @@ import {
   type ServerContext,
 } from './serverContext.ts';
 import {
-  serverBuildStandaloneTimeline,
+  serverBuildStandaloneTimelineAsync,
   writeStandalonePreviewHtmlAsync,
 } from './standaloneHtml.ts';
 import type { CustomizerOverrideValue, WasmRenderResponse } from './wasmEngine.ts';
@@ -357,6 +357,9 @@ export async function evaluateScad(params: EvaluateScadParams) {
     let activeIterationId: string | undefined;
     let recordedModelKey: string | undefined;
     let recordedStore: ReturnType<ServerContext['getIterationStore']> | undefined;
+    let recordedLoadIterationAsync:
+      | Awaited<ReturnType<ServerContext['resolveIterationStoreForModelAsync']>>['loadIterationAsync']
+      | undefined;
     let activeDescription: string | undefined = normalizeIterationDescription(
       params.changeDescription
     );
@@ -376,6 +379,7 @@ export async function evaluateScad(params: EvaluateScadParams) {
           ensureGit: Boolean(absEntry),
         });
         recordedStore = storeHandle.store;
+        recordedLoadIterationAsync = storeHandle.loadIterationAsync;
         const rec = await storeHandle.store.recordIterationAsync({
           filePath: absEntry,
           displayName,
@@ -490,13 +494,14 @@ export async function evaluateScad(params: EvaluateScadParams) {
           const inlineSources = resolvedGitHead
             ? { git_head: resolvedGitHead.sourceCode }
             : undefined;
-          standaloneTimeline = serverBuildStandaloneTimeline({
+          standaloneTimeline = await serverBuildStandaloneTimelineAsync({
             modelKey: recordedModelKey,
             timeline,
             activeIds: activeIterationId ? [activeIterationId] : [],
             inlineMeshes: activeIterationId ? { [activeIterationId]: fullDataText } : undefined,
             inlineSources,
             store: recordedStore,
+            loadIterationAsync: recordedLoadIterationAsync,
           });
           htmlTimeline = {
             ...timeline,

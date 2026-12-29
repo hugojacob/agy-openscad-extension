@@ -226,6 +226,19 @@ agy plugin install ./antigravity-plugin
 - Always create a feature/fix/release branch, commit cleanly, open a PR against `master` via `gh pr create`, wait for `.github/workflows/ci.yml` to pass green (typecheck + live WASM tests + plugin build), and merge via `gh pr merge --merge --delete-branch`.
 - Keep `.agents/` untracked and never commit scratch or `.agents/` files.
 
+### PR Build Artifact Testing & Installation Options
+- **Mandatory After Every PR Push**: Every time a PR is opened or new commits are pushed to a PR, give the user ready-to-run options to download, verify, install, and restart the plugin build from that PR:
+  1. **Script + `agy` CLI (Recommended)**: Use `scripts/download-pr-artifact.sh <PR_NUMBER> [output-dir]` to download and extract the PR's CI artifact, then validate, install, and restart the MCP app via `agy`:
+     ```bash
+     scripts/download-pr-artifact.sh <PR_NUMBER> /tmp/openscad-pr-<PR_NUMBER>
+     agy plugin validate --strict /tmp/openscad-pr-<PR_NUMBER>/openscad-preview-antigravity-plugin-*
+     agy plugin install /tmp/openscad-pr-<PR_NUMBER>/openscad-preview-antigravity-plugin-*
+     agy plugin disable openscad-preview && agy plugin enable openscad-preview
+     ```
+     *(When CI has finished, include the exact artifact directory name if known, and note that `agy plugin disable openscad-preview && agy plugin enable openscad-preview` restarts the MCP app process so the updated build takes effect immediately.)*
+  2. **GitHub Actions CI Artifact UI**: Provide a direct link to the PR's CI run so the user can download the `openscad-preview-antigravity-plugin-<dirty-semver>.zip` artifact manually, unzip it, and run `agy plugin validate --strict`, `agy plugin install`, and `agy plugin disable openscad-preview && agy plugin enable openscad-preview`.
+  3. **Local Branch Build**: Give the local checkout alternative (`git fetch && git checkout <branch> && npm run build:plugin`, followed by `agy plugin validate --strict ./antigravity-plugin`, `agy plugin install ./antigravity-plugin`, and `agy plugin disable openscad-preview && agy plugin enable openscad-preview`).
+
 ### Visual Documentation Policy (Screenshots & Mockups)
 - **PR Screenshots (Starting with PR #68)**: Whenever a PR introduces or modifies UI/viewer behavior, capture real screenshots of the rendered changes (e.g., via headless Chrome/Playwright against the built standalone viewer HTML), verify every screenshot visually before attaching, and embed them in a `## Screenshots` section of the PR description.
 - **User Review**: Always present the captured screenshots to the user and explicitly ask them to review the screenshots.

@@ -7,6 +7,7 @@ export const DEFAULT_MCP_PROTOCOL_VERSION = SUPPORTED_MCP_PROTOCOL_VERSIONS[0];
 
 export interface JsonSchemaProperty {
   type?: 'string' | 'number' | 'boolean' | 'object' | 'array';
+  const?: string | number | boolean;
   enum?: readonly (string | number | boolean)[];
   default?: unknown;
   description?: string;
@@ -19,11 +20,22 @@ export interface JsonSchemaProperty {
   additionalProperties?: boolean | JsonSchemaProperty;
 }
 
+export interface JsonSchemaConditionalBranch {
+  properties?: Record<string, JsonSchemaProperty>;
+  required?: readonly string[];
+}
+
+export interface JsonSchemaConditionalRule {
+  if: JsonSchemaConditionalBranch;
+  then: JsonSchemaConditionalBranch;
+}
+
 export interface ToolInputSchema {
   type: 'object';
   properties: Record<string, JsonSchemaProperty>;
   required?: readonly string[];
   additionalProperties?: boolean;
+  allOf?: readonly JsonSchemaConditionalRule[];
 }
 
 export interface ToolOutputSchema {

@@ -36,7 +36,7 @@ import {
   type ServerContext,
 } from './serverContext.ts';
 import {
-  serverBuildStandaloneTimeline,
+  serverBuildStandaloneTimelineAsync,
   writeStandalonePreviewHtmlAsync,
 } from './standaloneHtml.ts';
 import {
@@ -65,6 +65,7 @@ export interface ServerDiffScadSource {
   files: WorkspaceFilePayload[];
   entryFile: string;
   overrides?: Record<string, CustomizerOverrideValue>;
+  absEntry?: string;
   libraryFiles?: WorkspaceFilePayload[];
   projectFonts?: WorkspaceFilePayload[];
 }
@@ -114,6 +115,7 @@ export interface ResolvedDiffOperand {
   dataText?: string;
   files?: WorkspaceFilePayload[];
   entryFile?: string;
+  absEntry?: string;
   libraryFiles?: WorkspaceFilePayload[];
   projectFonts?: WorkspaceFilePayload[];
   hasCachedMesh: boolean;
@@ -134,6 +136,7 @@ export async function serverExecuteDiffComputation(params: {
   supersedeKey?: string;
   requestKey?: string;
   rpcRequestId?: string | number;
+  serverContext?: ServerContext;
 }): Promise<DiffComputationOutcome> {
   if (params.mode === '3d') {
     await new Promise<void>((resolveTick) => setImmediate(resolveTick));
@@ -158,7 +161,7 @@ export async function serverExecuteDiffComputation(params: {
       };
     }
 
-    const pool = getWasmPool();
+    const pool = params.serverContext ? params.serverContext.getWasmPool() : getWasmPool();
     let csgRes = await computeThreeWayMeshDiff(pool, params.beforeText, params.afterText, {
       backend: params.backend,
       timeoutMs: params.timeoutMs,
@@ -197,8 +200,27 @@ export async function serverExecuteDiffComputation(params: {
       if (params.supersedeKey) {
         pool.supersede(params.supersedeKey, retryGroupId);
       }
-      const renderHighPrecision3mf = (src: ServerDiffScadSource) =>
-        runOpenScad({
+      const renderHighPrecision3mf = async (src: ServerDiffScadSource) => {
+        let libraryFiles = src.libraryFiles;
+        let projectFonts = src.projectFonts;
+        if (libraryFiles === undefined || projectFonts === undefined) {
+          const wsRoot = src.absEntry
+            ? await resolveWorkspaceRootAsync(src.absEntry).catch(() => dirname(src.absEntry!))
+            : process.env.OPENSCAD_WORKSPACE_ROOT;
+          const [extLibs, fonts] = await Promise.all([
+            libraryFiles === undefined
+              ? collectExternalLibraryFilesAsync(src.files, wsRoot)
+              : Promise.resolve({ libraryFiles }),
+            projectFonts === undefined
+              ? wsRoot
+                ? collectProjectFontsAsync(wsRoot, src.absEntry ? dirname(src.absEntry) : undefined)
+                : Promise.resolve([])
+              : Promise.resolve(projectFonts),
+          ]);
+          libraryFiles = extLibs.libraryFiles;
+          projectFonts = fonts;
+        }
+        return runOpenScad({
           files: src.files,
           entryFile: src.entryFile,
           backend: params.backend,
@@ -208,8 +230,8 @@ export async function serverExecuteDiffComputation(params: {
             'export-3mf/decimal-precision=16',
           ],
           overrides: src.overrides,
-          libraryFiles: src.libraryFiles,
-          projectFonts: src.projectFonts,
+          libraryFiles,
+          projectFonts,
           outputs: [{ path: '/out/model.3mf', exportFormat: '3mf' }],
           timeoutMs: params.timeoutMs,
           supersedeKey: params.supersedeKey,
@@ -217,6 +239,7 @@ export async function serverExecuteDiffComputation(params: {
           requestKey: params.requestKey,
           rpcRequestId: params.rpcRequestId,
         });
+      };
 
       const [before3mf, after3mf] = await Promise.all([
         renderHighPrecision3mf(params.beforeScad),
@@ -326,7 +349,8 @@ export async function serverExecuteDiffComputation(params: {
     };
   }
 
-  const svgRes = await computeTwoWaySvgDiff(getWasmPool(), params.beforeText, params.afterText, {
+  const svgPool = params.serverContext ? params.serverContext.getWasmPool() : getWasmPool();
+  const svgRes = await computeTwoWaySvgDiff(svgPool, params.beforeText, params.afterText, {
     backend: params.backend,
     timeoutMs: params.timeoutMs,
     supersedeKey: params.supersedeKey,
@@ -504,7 +528,7 @@ export async function evaluateScadDiff(params: {
       };
     }
 
-    const pool = getWasmPool();
+    const pool = ctx.getWasmPool();
     const renderGroupId = pool.createSupersedeGroupId();
     if (params.supersedeKey) {
       pool.supersede(params.supersedeKey, renderGroupId);
@@ -652,6 +676,7 @@ export async function evaluateScadDiff(params: {
       supersedeKey: params.supersedeKey,
       requestKey: params.requestKey,
       rpcRequestId: params.rpcRequestId,
+      serverContext: ctx,
     });
 
     const durationMs = Math.round(performance.now() - start);
@@ -701,7 +726,11 @@ export async function evaluateScadDiff(params: {
     const modelIdentity = computeModelKey({ filePath: absEntry, displayName });
     let readOnlyTimeline: TimelineMetadata | undefined;
     let readOnlyStore: ReturnType<ServerContext['getIterationStore']> | undefined;
+    let readOnlyLoadIterationAsync:
+      | Awaited<ReturnType<ServerContext['resolveIterationStoreForModelAsync']>>['loadIterationAsync']
+      | undefined;
     let toDescription: string | undefined;
+    let matchingCurrentIterId: string | undefined;
     try {
       const storeHandle = await ctx.resolveIterationStoreForModelAsync({
         absEntry,
@@ -710,14 +739,22 @@ export async function evaluateScadDiff(params: {
         ensureGit: false,
       });
       readOnlyStore = storeHandle.store;
-      const existingIters = storeHandle.store.listIterations(modelIdentity.modelKey);
+      readOnlyLoadIterationAsync = storeHandle.loadIterationAsync;
+      const existingIters = await storeHandle.store.listIterationsAsync(modelIdentity.modelKey);
       if (existingIters.length > 0) {
+        const latestRecorded = existingIters[existingIters.length - 1];
+        if (
+          latestRecorded.status === 'ok' &&
+          latestRecorded.depsSha256 === currentRender.depsSha256
+        ) {
+          matchingCurrentIterId = latestRecorded.id;
+        }
         const built = await serverBuildTimelineMetadata({
           modelKey: modelIdentity.modelKey,
           isInline: modelIdentity.isInline,
           absFilePath: absEntry,
           displayName,
-          activeIterationId: existingIters[existingIters.length - 1].id,
+          activeIterationId: latestRecorded.id,
           recordedIterations: existingIters,
           preloadedLocalBundle: localBundle,
           store: storeHandle.store,
@@ -804,6 +841,12 @@ export async function evaluateScadDiff(params: {
       ok: true,
       isDiff: true,
       headRef,
+      ...(readOnlyTimeline?.hasGitHead && headRef === 'HEAD'
+        ? {
+            fromIterationId: 'git_head',
+            ...(matchingCurrentIterId ? { toIterationId: matchingCurrentIterId } : {}),
+          }
+        : {}),
       ...(headDescription ? { fromDescription: headDescription } : {}),
       ...(toDescription ? { toDescription } : {}),
       mode: diffMode,
@@ -841,7 +884,7 @@ export async function evaluateScadDiff(params: {
         let standaloneTimeline: StandaloneTimelineEntry[] | undefined;
         let htmlTimeline: TimelineMetadata | undefined = readOnlyTimeline;
         if (readOnlyTimeline) {
-          standaloneTimeline = serverBuildStandaloneTimeline({
+          standaloneTimeline = await serverBuildStandaloneTimelineAsync({
             modelKey: modelIdentity.modelKey,
             timeline: readOnlyTimeline,
             activeIds: readOnlyTimeline.activeIterationId
@@ -850,6 +893,7 @@ export async function evaluateScadDiff(params: {
             inlineMeshes: { git_head: headText },
             inlineSources: { git_head: headSource },
             store: readOnlyStore,
+            loadIterationAsync: readOnlyLoadIterationAsync,
           });
           htmlTimeline = {
             ...readOnlyTimeline,
@@ -1108,24 +1152,34 @@ export async function serverLoadIterationOperand(params: {
       dataText: loaded.dataText,
       files: loaded.files,
       entryFile: loaded.entryFile,
+      ...(params.absEntry ? { absEntry: params.absEntry } : {}),
       hasCachedMesh: true,
       cacheHit: true,
       persisted: true,
     };
   }
 
+  const effectiveFiles =
+    loaded.files.length > 0
+      ? loaded.files
+      : loaded.sourceCode
+        ? [{ path: loaded.entryFile || 'main.scad', content: loaded.sourceCode, encoding: 'utf8' as const }]
+        : [];
+
   const iterWsRoot = params.absEntry
-    ? await resolveWorkspaceRootAsync(params.absEntry).catch(() => dirname(params.absEntry!))
-    : process.env.OPENSCAD_WORKSPACE_ROOT;
+    ? await resolveWorkspaceRootAsync(params.absEntry).catch(
+        () => storeHandle.workspaceRoot ?? dirname(params.absEntry!)
+      )
+    : (storeHandle.workspaceRoot ?? process.env.OPENSCAD_WORKSPACE_ROOT);
   const [iterExtLibs, iterProjectFonts] = await Promise.all([
-    collectExternalLibraryFilesAsync(loaded.files, iterWsRoot),
+    collectExternalLibraryFilesAsync(effectiveFiles, iterWsRoot, { logger: sctx.logger }),
     iterWsRoot
       ? collectProjectFontsAsync(iterWsRoot, params.absEntry ? dirname(params.absEntry) : undefined)
       : Promise.resolve([]),
   ]);
 
   const rendered = await serverRenderOffWith2dFallback({
-    files: loaded.files,
+    files: effectiveFiles,
     entryFile: loaded.entryFile,
     backend: loaded.backend,
     overrides: loaded.overrides,
@@ -1181,7 +1235,7 @@ export async function serverLoadIterationOperand(params: {
     triangleCount = parsed.triangleCount;
   }
 
-  store.cacheIterationMesh(params.modelKey, loaded.summary.id, {
+  await store.cacheIterationMeshAsync(params.modelKey, loaded.summary.id, {
     mode: rendered.mode,
     format: rendered.format,
     dataText,
@@ -1209,7 +1263,7 @@ export async function serverLoadIterationOperand(params: {
     logs: rendered.result.logs,
     depsSha256: loaded.summary.depsSha256,
     dataText,
-    files: loaded.files,
+    files: effectiveFiles,
     entryFile: loaded.entryFile,
     libraryFiles: iterExtLibs.libraryFiles,
     projectFonts: iterProjectFonts,

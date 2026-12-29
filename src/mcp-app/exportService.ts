@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 // Licensed under the MIT License. See LICENSE for details.
 
-import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import {
@@ -10,6 +10,7 @@ import {
   sanitizeExportFilenameToken,
 } from '../shared/openscadParser.ts';
 import type { BoundingBox, RenderBackend, WorkspaceFilePayload } from '../shared/protocol.ts';
+import { ensureOwnedPrivateDirSync } from './atomicFs.ts';
 import { resolveGitWorkspaceRootAsync } from './gitSource.ts';
 import { computeModelKey, type IterationStore } from './iterationStore.ts';
 import {
@@ -174,22 +175,7 @@ export function serverResolveExportInlineRoot(): string {
   const pluginData =
     process.env.PLUGIN_DATA?.trim() || process.env.OPENSCAD_PLUGIN_DATA?.trim() || '';
   const rawDir = pluginData ? join(resolve(pluginData), 'exports') : join(tmpdir(), 'openscad-exports');
-  try {
-    const st = lstatSync(rawDir);
-    if (st.isSymbolicLink()) {
-      throw new Error(`Refusing to write export: exports directory is a symlink ("${rawDir}")`);
-    }
-    if (!st.isDirectory()) {
-      throw new Error(`Refusing to write export: exports path is not a directory ("${rawDir}")`);
-    }
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code === 'ENOENT') {
-      mkdirSync(rawDir, { recursive: true });
-    } else {
-      throw err;
-    }
-  }
+  ensureOwnedPrivateDirSync(rawDir, 'exports directory');
   return realpathSync(rawDir);
 }
 
@@ -223,6 +209,26 @@ export function serverResolveExportVersionLabel(params: {
     displayName: params.displayName,
   });
   const iters = (params.store ?? getIterationStore()).listIterations(identity.modelKey);
+  if (iters.length > 0) {
+    return serverNormalizeExportVersionLabel(iters[iters.length - 1].label);
+  }
+  return 'v1';
+}
+
+export async function serverResolveExportVersionLabelAsync(params: {
+  realEntryFile?: string;
+  displayName: string;
+  explicitVersion?: string;
+  store?: IterationStore;
+}): Promise<string> {
+  if (params.explicitVersion && params.explicitVersion.trim()) {
+    return serverNormalizeExportVersionLabel(params.explicitVersion);
+  }
+  const identity = computeModelKey({
+    filePath: params.realEntryFile,
+    displayName: params.displayName,
+  });
+  const iters = await (params.store ?? getIterationStore()).listIterationsAsync(identity.modelKey);
   if (iters.length > 0) {
     return serverNormalizeExportVersionLabel(iters[iters.length - 1].label);
   }
@@ -478,6 +484,7 @@ export async function evaluateScadExport(params: {
   rpcRequestId?: string | number;
   serverContext?: ServerContext;
   onProgress?: ProgressReporter;
+  registerAuthorizedProject?: boolean;
 }) {
   const startTime = performance.now();
   const ctx = params.serverContext ?? getDefaultServerContext();
@@ -519,7 +526,9 @@ export async function evaluateScadExport(params: {
       projectFonts = bundle.projectFonts;
       displayName = params.displayName?.trim() || basename(bundle.absEntry);
       realEntryFile = bundle.absEntry;
-      ctx.authorizedProjects.register(bundle.absEntry);
+      if (params.registerAuthorizedProject !== false) {
+        ctx.authorizedProjects.register(bundle.absEntry);
+      }
     } else if (params.overrideFiles) {
       files = params.overrideFiles.files;
       entryFile = params.overrideFiles.entryFile;
@@ -559,7 +568,7 @@ export async function evaluateScadExport(params: {
       modelKey: exportIdentity.modelKey,
       ensureGit: false,
     });
-    const versionLabel = serverResolveExportVersionLabel({
+    const versionLabel = await serverResolveExportVersionLabelAsync({
       realEntryFile,
       displayName,
       explicitVersion: params.versionLabel,

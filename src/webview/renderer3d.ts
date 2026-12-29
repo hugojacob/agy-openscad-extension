@@ -65,6 +65,7 @@ import {
   DEFAULT_MEASURE_SNAP_FILTERS,
   DEFAULT_MEASURE_VISUAL_SETTINGS,
   detectCircleRadiusMeasurement,
+  formatMeasureLength,
   measureWallThickness,
   snapMeasurementHit,
   tessellateAngleArc,
@@ -77,6 +78,7 @@ import {
   type MeasureAxisLock,
   type MeasureSnapKind,
   type MeasureSubMode,
+  type MeasureUnit,
   type MeasureVisualSettings,
   type MeshMeasureCache,
   type WallThicknessResult,
@@ -142,6 +144,8 @@ export interface MeasureOverlayCandidate {
 export interface MeasureOverlayCircleRim {
   readonly id: number;
   readonly points: readonly (readonly [number, number])[];
+  readonly closed?: boolean;
+  readonly segments?: readonly (readonly (readonly [number, number])[])[];
   readonly highlighted: boolean;
   readonly radiusActive: boolean;
   readonly onHoveredFace: boolean;
@@ -154,6 +158,7 @@ export interface MeasureOverlayActiveLine {
   readonly p2: readonly [number, number] | null;
   readonly apex?: readonly [number, number] | null;
   readonly arcPoints?: readonly (readonly [number, number])[];
+  readonly arcSegments?: readonly (readonly (readonly [number, number])[])[];
   readonly badgeAnchor?: readonly [number, number] | null;
   readonly badgeText?: string | null;
   readonly showChord?: boolean;
@@ -558,10 +563,10 @@ export class Renderer3D {
   private readonly gl: WebGL2RenderingContext;
   private readonly camera = new OrbitCamera();
 
-  private readonly meshProgram: WebGLProgram;
-  private readonly lineProgram: WebGLProgram;
-  private readonly meshUniforms: MeshUniformLocations;
-  private readonly lineUniforms: LineUniformLocations;
+  private meshProgram!: WebGLProgram;
+  private lineProgram!: WebGLProgram;
+  private meshUniforms!: MeshUniformLocations;
+  private lineUniforms!: LineUniformLocations;
 
   private opaqueMeshRes: VaoResource | null = null;
   private translucentMeshRes: VaoResource | null = null;
@@ -663,6 +668,9 @@ export class Renderer3D {
   private diffSolidPalette: DiffSolidPalette = computeDiffSolidPalette(false);
   private diffXRayPalettes: DiffXRayPalettes = computeDiffXRayPalettes(false);
   private isLightTheme = false;
+  private measureUnit: MeasureUnit = 'mm';
+  private contextLost = false;
+  private readonly inputAbort = new AbortController();
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -681,8 +689,26 @@ export class Renderer3D {
     }
     this.gl = gl;
 
-    this.meshProgram = linkProgram(gl, MESH_VS, MESH_FS);
-    this.lineProgram = linkProgram(gl, LINE_VS, LINE_FS);
+    this.initGlPrograms();
+    this.refreshThemeColors();
+    this.rebuildGridAndAxes(100);
+    this.bindInputEvents();
+    this.resize();
+    this.render();
+  }
+
+  private initGlPrograms(): void {
+    const gl = this.gl;
+    const meshProgram = linkProgram(gl, MESH_VS, MESH_FS);
+    let lineProgram: WebGLProgram;
+    try {
+      lineProgram = linkProgram(gl, LINE_VS, LINE_FS);
+    } catch (err) {
+      gl.deleteProgram(meshProgram);
+      throw err;
+    }
+    this.meshProgram = meshProgram;
+    this.lineProgram = lineProgram;
 
     // Cache all uniform locations once at link time (zero per-frame lookups)
     this.meshUniforms = {
@@ -703,10 +729,57 @@ export class Renderer3D {
       uPointSize: gl.getUniformLocation(this.lineProgram, 'uPointSize'),
       uColorOverride: gl.getUniformLocation(this.lineProgram, 'uColorOverride'),
     };
+  }
 
-    this.refreshThemeColors();
-    this.rebuildGridAndAxes(100);
-    this.bindInputEvents();
+  private restoreGlContext(): void {
+    if (typeof this.gl.isContextLost === 'function' && this.gl.isContextLost()) {
+      return;
+    }
+    // Per WebGL2 spec, all handles from the lost context are invalidated; drop references before re-creating
+    this.opaqueMeshRes = null;
+    this.translucentMeshRes = null;
+    this.edgeRes = null;
+    this.diffOverlayCurrentRes = null;
+    this.diffOverlayHeadRes = null;
+    this.diffOverlayCurrentEdgeRes = null;
+    this.diffOverlayHeadEdgeRes = null;
+    this.diffUnchangedRes = null;
+    this.diffAddedRes = null;
+    this.diffRemovedRes = null;
+    this.diffUnchangedEdgeRes = null;
+    this.diffAddedEdgeRes = null;
+    this.diffRemovedEdgeRes = null;
+    this.splitBeforeRes = null;
+    this.splitBeforeEdgeRes = null;
+    this.splitAfterRes = null;
+    this.splitAfterEdgeRes = null;
+    this.gridRes = null;
+    this.axesRes = null;
+    this.measureLineRes = null;
+    this.measurePointRes = null;
+    this.measureHoverLineRes = null;
+    this.keptMeasureLineRes = null;
+    this.anglePlaneTriRes = null;
+    this.anglePlaneGridRes = null;
+    this.anglePlaneSectorRes = null;
+    this.anglePlaneSeamRes = null;
+    this.clearMeasureHover(false);
+
+    this.initGlPrograms();
+    this.contextLost = false;
+    const bounds = this.getActiveBounds();
+    this.rebuildGridAndAxes(Math.max(50, (bounds?.radius ?? 33.4) * 3));
+    if (this.isDiffMode()) {
+      this.applyDiffDisplayModeBuffers();
+      if (this.splitWipeEnabled) {
+        this.ensureSplitWipeBuffers();
+      }
+    } else if (this.currentMesh) {
+      this.uploadMeshBuffers(this.currentMesh);
+    }
+    this.rebuildMeasurementBuffers();
+    this.rebuildKeptMeasurementBuffers();
+    this.rebuildAnglePlaneBuffers();
     this.resize();
     this.render();
   }
@@ -790,7 +863,7 @@ export class Renderer3D {
     };
   }
 
-  private getActivePickCandidates(): PickableMeshCandidate[] {
+  private getActivePickCandidates(normX?: number): PickableMeshCandidate[] {
     if (!this.isDiffMode()) {
       return this.currentMesh && this.currentMesh.positions.length >= 9
         ? [{ mesh: this.currentMesh }]
@@ -805,6 +878,18 @@ export class Renderer3D {
       return this.diffHeadMesh && this.diffHeadMesh.positions.length >= 9
         ? [{ mesh: this.diffHeadMesh }]
         : [];
+    }
+    if (this.splitWipeEnabled && normX !== undefined) {
+      if (normX < this.splitWipeRatio) {
+        return this.diffHeadMesh && this.diffHeadMesh.positions.length >= 9
+          ? [{ mesh: this.diffHeadMesh, diffRole: 'removed' }]
+          : [];
+      }
+      if (this.splitWipeRightMode === 'after') {
+        return this.diffCurrentMesh && this.diffCurrentMesh.positions.length >= 9
+          ? [{ mesh: this.diffCurrentMesh, diffRole: 'added' }]
+          : [];
+      }
     }
 
     const candidates: PickableMeshCandidate[] = [];
@@ -879,6 +964,9 @@ export class Renderer3D {
     this.applyThemePalettes(luminance > 0.5);
     const bounds = this.getActiveBounds();
     this.rebuildGridAndAxes(bounds ? Math.max(50, bounds.radius * 3) : 100);
+    this.rebuildMeasurementBuffers();
+    this.rebuildMeasureHoverBuffers(this.measureHover);
+    this.rebuildKeptMeasurementBuffers();
     this.render();
   }
 
@@ -887,6 +975,9 @@ export class Renderer3D {
     this.applyThemePalettes(isLight);
     const bounds = this.getActiveBounds();
     this.rebuildGridAndAxes(bounds ? Math.max(50, bounds.radius * 3) : 100);
+    this.rebuildMeasurementBuffers();
+    this.rebuildMeasureHoverBuffers(this.measureHover);
+    this.rebuildKeptMeasurementBuffers();
     this.render();
   }
 
@@ -1423,16 +1514,46 @@ export class Renderer3D {
     return this.measureSubMode;
   }
 
+  public setMeasureUnit(unit: MeasureUnit): void {
+    if (this.measureUnit === unit) return;
+    this.measureUnit = unit;
+    if (this.measureMode) {
+      this.emitMeasureOverlayFrame();
+    }
+  }
+
   public setMeasureAxisLock(axis: MeasureAxisLock): void {
     if (this.measureAxisLock === axis) return;
     this.measureAxisLock = axis;
     if (this.measureSubMode === '2pt' && this.measurement.p1 && this.measurement.p2Raw) {
-      const locked = applyAxisLock(this.measurement.p1, this.measurement.p2Raw, axis);
+      const p1 = this.measurement.p1;
+      const p2Raw = this.measurement.p2Raw;
+      const locked = applyAxisLock(p1, p2Raw, axis);
+      let radiusResult = null;
+      let circlePairSpacing = null;
+      let faceAngle = null;
+      if (axis === 'free') {
+        const c1 = this.measurement.circle1 ?? null;
+        const c2 = this.measurement.circle2 ?? null;
+        radiusResult = detectCircleRadiusMeasurement(
+          this.measurement.snap1 ?? null,
+          c1,
+          this.measurement.snap2 ?? null,
+          c2
+        );
+        circlePairSpacing = !radiusResult && c1 && c2 ? computeCirclePairSpacing(c1, c2) : null;
+        const n1 = this.measurement.normal1 ?? null;
+        const n2 = this.measurement.normal2 ?? null;
+        faceAngle = n1 && n2 ? computeFaceAngleAndClearance(p1, n1, p2Raw, n2) : null;
+      }
       this.measurement = {
         ...this.measurement,
         axisLock: axis,
         p2: locked.p2Effective,
-        distance: locked.distance,
+        distance: radiusResult ? radiusResult.radius : locked.distance,
+        radiusResult,
+        circlePairSpacing,
+        faceAngle,
       };
       this.rebuildMeasurementBuffers();
       this.onMeasurementChange?.(this.measurement);
@@ -1543,29 +1664,17 @@ export class Renderer3D {
       return null;
     }
     const normX = (clientX - rect.left) / rect.width;
-    let candidates: PickableMeshCandidate[];
-    let preferDeltaOverUnchanged =
-      this.xrayMode && this.isDiffMode() && this.diffDisplayMode === 'overlay';
-
-    if (this.isDiffMode() && this.diffDisplayMode === 'overlay' && this.splitWipeEnabled) {
-      if (normX < this.splitWipeRatio) {
-        candidates =
-          this.diffHeadMesh && this.diffHeadMesh.positions.length >= 9
-            ? [{ mesh: this.diffHeadMesh, diffRole: 'removed' }]
-            : [];
-        preferDeltaOverUnchanged = false;
-      } else if (this.splitWipeRightMode === 'after') {
-        candidates =
-          this.diffCurrentMesh && this.diffCurrentMesh.positions.length >= 9
-            ? [{ mesh: this.diffCurrentMesh, diffRole: 'added' }]
-            : [];
-        preferDeltaOverUnchanged = false;
-      } else {
-        candidates = this.getActivePickCandidates();
-      }
-    } else {
-      candidates = this.getActivePickCandidates();
-    }
+    const isSplitSingleSide =
+      this.isDiffMode() &&
+      this.diffDisplayMode === 'overlay' &&
+      this.splitWipeEnabled &&
+      (normX < this.splitWipeRatio || this.splitWipeRightMode === 'after');
+    const preferDeltaOverUnchanged =
+      !isSplitSingleSide &&
+      this.xrayMode &&
+      this.isDiffMode() &&
+      this.diffDisplayMode === 'overlay';
+    const candidates = this.getActivePickCandidates(normX);
 
     if (candidates.length === 0) {
       return null;
@@ -1599,9 +1708,13 @@ export class Renderer3D {
     if (!ray) return null;
 
     if (this.isDiffMode()) {
-      const targetMesh =
-        this.diffDisplayMode === 'head' ? this.diffHeadMesh : this.diffCurrentMesh;
-      const sourceLabel = this.diffDisplayMode === 'head' ? 'Before' : 'After';
+      const useHead =
+        this.diffDisplayMode === 'head' ||
+        (this.diffDisplayMode === 'overlay' &&
+          this.splitWipeEnabled &&
+          normX < this.splitWipeRatio);
+      const targetMesh = useHead ? this.diffHeadMesh : this.diffCurrentMesh;
+      const sourceLabel = useHead ? 'Before' : 'After';
       if (!targetMesh || targetMesh.positions.length < 9) return null;
       const withBvh = this.attachLazyBvhs([{ mesh: targetMesh }]);
       const pick = pickRayAcrossMeshes(ray, withBvh, false);
@@ -1844,6 +1957,9 @@ export class Renderer3D {
 
   public render(): void {
     const gl = this.gl;
+    if (this.contextLost || (typeof gl.isContextLost === 'function' && gl.isContextLost())) {
+      return;
+    }
     gl.clearColor(this.bgColor[0], this.bgColor[1], this.bgColor[2], 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.DEPTH_TEST);
@@ -2396,6 +2512,7 @@ export class Renderer3D {
   }
 
   public dispose(): void {
+    this.inputAbort.abort();
     this.cancelCameraTween();
     this.clearMeasureHover(false);
     const gl = this.gl;
@@ -2433,27 +2550,40 @@ export class Renderer3D {
     positions: Float32Array,
     normals: Float32Array,
     colors: Float32Array
-  ): VaoResource {
+  ): VaoResource | null {
     const gl = this.gl;
-    const vao = gl.createVertexArray()!;
+    if (this.contextLost || (typeof gl.isContextLost === 'function' && gl.isContextLost())) {
+      return null;
+    }
+    const vao = gl.createVertexArray();
+    if (!vao) return null;
     const buffers: WebGLBuffer[] = [];
+    const cleanup = (): null => {
+      gl.bindVertexArray(null);
+      gl.deleteVertexArray(vao);
+      for (const b of buffers) gl.deleteBuffer(b);
+      return null;
+    };
     gl.bindVertexArray(vao);
 
-    const posBuf = gl.createBuffer()!;
+    const posBuf = gl.createBuffer();
+    if (!posBuf) return cleanup();
     buffers.push(posBuf);
     gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
     gl.bufferData(gl.ARRAY_BUFFER, positions, gl.STATIC_DRAW);
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
 
-    const normBuf = gl.createBuffer()!;
+    const normBuf = gl.createBuffer();
+    if (!normBuf) return cleanup();
     buffers.push(normBuf);
     gl.bindBuffer(gl.ARRAY_BUFFER, normBuf);
     gl.bufferData(gl.ARRAY_BUFFER, normals, gl.STATIC_DRAW);
     gl.enableVertexAttribArray(1);
     gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
 
-    const colorBuf = gl.createBuffer()!;
+    const colorBuf = gl.createBuffer();
+    if (!colorBuf) return cleanup();
     buffers.push(colorBuf);
     gl.bindBuffer(gl.ARRAY_BUFFER, colorBuf);
     gl.bufferData(gl.ARRAY_BUFFER, colors, gl.STATIC_DRAW);
@@ -2537,20 +2667,32 @@ export class Renderer3D {
     return this.createColoredLineVao(edgePositions, edgeColors);
   }
 
-  private createColoredLineVao(positions: Float32Array, colors: Float32Array): VaoResource {
+  private createColoredLineVao(positions: Float32Array, colors: Float32Array): VaoResource | null {
     const gl = this.gl;
-    const vao = gl.createVertexArray()!;
+    if (this.contextLost || (typeof gl.isContextLost === 'function' && gl.isContextLost())) {
+      return null;
+    }
+    const vao = gl.createVertexArray();
+    if (!vao) return null;
     const buffers: WebGLBuffer[] = [];
+    const cleanup = (): null => {
+      gl.bindVertexArray(null);
+      gl.deleteVertexArray(vao);
+      for (const b of buffers) gl.deleteBuffer(b);
+      return null;
+    };
     gl.bindVertexArray(vao);
 
-    const posBuf = gl.createBuffer()!;
+    const posBuf = gl.createBuffer();
+    if (!posBuf) return cleanup();
     buffers.push(posBuf);
     gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
     gl.bufferData(gl.ARRAY_BUFFER, positions, gl.STATIC_DRAW);
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
 
-    const colBuf = gl.createBuffer()!;
+    const colBuf = gl.createBuffer();
+    if (!colBuf) return cleanup();
     buffers.push(colBuf);
     gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
     gl.bufferData(gl.ARRAY_BUFFER, colors, gl.STATIC_DRAW);
@@ -2629,17 +2771,25 @@ export class Renderer3D {
     }
   }
 
-  private projectWorldPointToCss(point: Vec3): { x: number; y: number } | null {
-    const rect = this.canvas.getBoundingClientRect();
+  private projectWorldPointToCss(
+    point: Vec3,
+    cachedRect?: { width: number; height: number },
+    cachedVp?: Float32Array
+  ): { x: number; y: number } | null {
+    const rect = cachedRect ?? this.canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
-    const vp = this.getViewProjectionMatrix();
+    const vp = cachedVp ?? this.getViewProjectionMatrix();
     const x = point[0], y = point[1], z = point[2];
     const cx = vp[0] * x + vp[4] * y + vp[8] * z + vp[12];
     const cy = vp[1] * x + vp[5] * y + vp[9] * z + vp[13];
+    const cz = vp[2] * x + vp[6] * y + vp[10] * z + vp[14];
     const cw = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
-    if (Math.abs(cw) < 1e-6) return null;
+    if (!Number.isFinite(cw) || cw <= 1e-6) return null;
+    const ndcZ = cz / cw;
+    if (!Number.isFinite(ndcZ) || ndcZ < -1 || ndcZ > 1) return null;
     const ndcX = cx / cw;
     const ndcY = cy / cw;
+    if (!Number.isFinite(ndcX) || !Number.isFinite(ndcY)) return null;
     return {
       x: (ndcX * 0.5 + 0.5) * rect.width,
       y: (0.5 - ndcY * 0.5) * rect.height,
@@ -2809,7 +2959,24 @@ export class Renderer3D {
     }
   }
 
-  private rebuildAnglePlaneBuffers(): void {
+  private getActiveMeasureMesh(normX?: number): ParsedMesh | null {
+    if (this.isDiffMode()) {
+      if (this.diffDisplayMode === 'head') {
+        return this.diffHeadMesh ?? this.currentMesh;
+      }
+      if (
+        this.diffDisplayMode === 'overlay' &&
+        this.splitWipeEnabled &&
+        normX !== undefined &&
+        normX < this.splitWipeRatio
+      ) {
+        return this.diffHeadMesh ?? this.currentMesh;
+      }
+    }
+    return this.diffCurrentMesh ?? this.currentMesh;
+  }
+
+  private rebuildAnglePlaneBuffers(skipMeshSeam = false): void {
     this.anglePlaneTriRes = this.deleteVaoResource(this.anglePlaneTriRes);
     this.anglePlaneGridRes = this.deleteVaoResource(this.anglePlaneGridRes);
     this.anglePlaneSectorRes = this.deleteVaoResource(this.anglePlaneSectorRes);
@@ -2824,8 +2991,9 @@ export class Renderer3D {
     const p2 = this.measurement.p2 ?? (this.measureHover?.mode === 'angle' ? this.measureHover.point : null);
     if (!p1 || !apex || !p2) return;
 
-    const activeMesh = this.diffCurrentMesh ?? this.currentMesh;
-    const geom = computeAnglePlaneGeometry(p1, apex, p2, activeMesh?.positions ?? null, 5, 24);
+    const activeMesh = this.getActiveMeasureMesh();
+    const seamPositions = skipMeshSeam ? null : (activeMesh?.positions ?? null);
+    const geom = computeAnglePlaneGeometry(p1, apex, p2, seamPositions, 5, 24);
     if (!geom) return;
     this.currentAnglePlane = geom;
 
@@ -2857,11 +3025,15 @@ export class Renderer3D {
     const rect = this.canvas.getBoundingClientRect();
     const width = Math.max(1, rect.width);
     const height = Math.max(1, rect.height);
+    const vp = this.getViewProjectionMatrix();
+    const project = (pt: Vec3) => this.projectWorldPointToCss(pt, rect, vp);
     const settings = this.measureVisualSettings;
-    const activeMesh = this.diffCurrentMesh ?? this.currentMesh;
-    const cache = activeMesh ? this.getMeshMeasureCache(activeMesh) : null;
     const hover = this.measureHover;
     const cursor = this.lastHoverCursorCss;
+    const cursorNormX = cursor ? cursor.x / width : undefined;
+    const activeMesh = this.getActiveMeasureMesh(cursorNormX);
+    const cache =
+      activeMesh && !this.isHighPolyHoverCapped() ? this.getMeshMeasureCache(activeMesh) : null;
     const hoveredFaceId = hover?.faceClusterId ?? null;
 
     // 1. Face Auto-Reveal hovered face boundary edges
@@ -2877,25 +3049,41 @@ export class Renderer3D {
       const maxEdges = Math.min(fc.boundaryEdges.length, 160);
       for (let i = 0; i < maxEdges; i++) {
         const [a, b] = fc.boundaryEdges[i];
-        const pa = this.projectWorldPointToCss(a);
-        const pb = this.projectWorldPointToCss(b);
+        const pa = project(a);
+        const pb = project(b);
         if (pa && pb) {
           hoveredFaceEdges.push([pa.x, pa.y, pb.x, pb.y]);
         }
       }
     }
 
-    // 2. Highlighted 3D Circle Borders (Rim)
+    // 2. Highlighted 3D Circle Borders (Rim) — break polylines on null so clipped rims never bridge across the viewport
     const circleRims: MeasureOverlayCircleRim[] = [];
     const activeRad = this.measurement.radiusResult ?? hover?.radiusResult ?? null;
     if (cache && this.measureSubMode !== 'wall' && settings.filters.rim) {
       for (const c of cache.circles) {
         const pts2d: Array<readonly [number, number]> = [];
+        const segments: Array<Array<readonly [number, number]>> = [];
+        let currentSeg: Array<readonly [number, number]> = [];
+        let hadClipped = false;
         for (let i = 0; i < c.rimPoints.length; i++) {
-          const pr = this.projectWorldPointToCss(c.rimPoints[i]);
-          if (pr) pts2d.push([pr.x, pr.y]);
+          const pr = project(c.rimPoints[i]);
+          if (pr) {
+            const pt: readonly [number, number] = [pr.x, pr.y];
+            pts2d.push(pt);
+            currentSeg.push(pt);
+          } else {
+            hadClipped = true;
+            if (currentSeg.length >= 2) {
+              segments.push(currentSeg);
+            }
+            currentSeg = [];
+          }
         }
-        if (pts2d.length < 6) continue;
+        if (currentSeg.length >= 2) {
+          segments.push(currentSeg);
+        }
+        if (pts2d.length < 2 || segments.length === 0) continue;
         const radiusActive = activeRad?.circle.id === c.id;
         const highlighted =
           radiusActive ||
@@ -2911,6 +3099,8 @@ export class Renderer3D {
         circleRims.push({
           id: c.id,
           points: pts2d,
+          closed: !hadClipped,
+          segments,
           highlighted,
           radiusActive,
           onHoveredFace,
@@ -2926,7 +3116,7 @@ export class Renderer3D {
         : null;
 
     const pushCandidate = (kind: MeasureSnapKind, worldPt: Vec3, isLocked: boolean, forceFace = false): void => {
-      const pr = this.projectWorldPointToCss(worldPt);
+      const pr = project(worldPt);
       if (!pr || pr.x < -16 || pr.x > width + 16 || pr.y < -16 || pr.y > height + 16) return;
       let onFace = forceFace;
       if (!onFace && hoveredCluster) {
@@ -3007,8 +3197,8 @@ export class Renderer3D {
     if (this.measureSubMode === 'wall') {
       const w = this.measurement.wallResult ?? hover?.wallResult ?? null;
       if (w) {
-        const e2 = this.projectWorldPointToCss(w.entryPoint);
-        const x2 = this.projectWorldPointToCss(w.exitPoint);
+        const e2 = project(w.entryPoint);
+        const x2 = project(w.exitPoint);
         if (e2 && x2) {
           activeLine = {
             kind: 'wall',
@@ -3016,24 +3206,38 @@ export class Renderer3D {
             p1: [e2.x, e2.y],
             p2: [x2.x, x2.y],
             badgeAnchor: [(e2.x + x2.x) * 0.5, Math.min(e2.y, x2.y) - 18],
-            badgeText: `Wall ${w.thickness.toFixed(2)} mm`,
+            badgeText: `Wall ${formatMeasureLength(w.thickness, this.measureUnit)}`,
           };
         }
       }
     } else if (this.measureSubMode === 'angle' && this.measurement.p1) {
-      const p1s = this.projectWorldPointToCss(this.measurement.p1);
-      const apexS = this.measurement.apex ? this.projectWorldPointToCss(this.measurement.apex) : null;
+      const p1s = project(this.measurement.p1);
+      const apexS = this.measurement.apex ? project(this.measurement.apex) : null;
       const endWorld = this.measurement.p2 ?? (hover?.mode === 'angle' ? hover.point : null);
-      const endS = endWorld ? this.projectWorldPointToCss(endWorld) : null;
+      const endS = endWorld ? project(endWorld) : null;
       if (p1s) {
         const arcPoints: Array<readonly [number, number]> = [];
+        const arcSegments: Array<Array<readonly [number, number]>> = [];
+        let curArcSeg: Array<readonly [number, number]> = [];
         let badgeAnchor: readonly [number, number] | null = null;
         if (this.currentAnglePlane) {
           for (const pt of this.currentAnglePlane.arcCurvePoints) {
-            const pr = this.projectWorldPointToCss(pt);
-            if (pr) arcPoints.push([pr.x, pr.y]);
+            const pr = project(pt);
+            if (pr) {
+              const p2d: readonly [number, number] = [pr.x, pr.y];
+              arcPoints.push(p2d);
+              curArcSeg.push(p2d);
+            } else {
+              if (curArcSeg.length >= 2) {
+                arcSegments.push(curArcSeg);
+              }
+              curArcSeg = [];
+            }
           }
-          const ba = this.projectWorldPointToCss(this.currentAnglePlane.badgeAnchor);
+          if (curArcSeg.length >= 2) {
+            arcSegments.push(curArcSeg);
+          }
+          const ba = project(this.currentAnglePlane.badgeAnchor);
           if (ba) badgeAnchor = [ba.x, ba.y];
         }
         const liveAng =
@@ -3048,19 +3252,20 @@ export class Renderer3D {
           apex: apexS ? [apexS.x, apexS.y] : null,
           p2: endS ? [endS.x, endS.y] : null,
           arcPoints,
+          arcSegments,
           badgeAnchor,
           badgeText: typeof liveAng === 'number' ? `∠${liveAng.toFixed(1)}°` : null,
           showChord: settings.showAnglePlane && Boolean(apexS && endS),
         };
       }
     } else if (this.measureSubMode === '2pt' && this.measurement.p1) {
-      const p1s = this.projectWorldPointToCss(this.measurement.p1);
+      const p1s = project(this.measurement.p1);
       const endWorld = this.measurement.p2
         ? this.measurement.p2
         : hover?.mode === '2pt'
           ? applyAxisLock(this.measurement.p1, hover.point, this.measureAxisLock).p2Effective
           : null;
-      const p2s = endWorld ? this.projectWorldPointToCss(endWorld) : null;
+      const p2s = endWorld ? project(endWorld) : null;
       if (p1s && p2s) {
         const isRad = Boolean(activeRad);
         activeLine = {
@@ -3070,17 +3275,21 @@ export class Renderer3D {
           p2: [p2s.x, p2s.y],
           badgeAnchor: [(p1s.x + p2s.x) * 0.5, (p1s.y + p2s.y) * 0.5 - 18],
           badgeText: activeRad
-            ? `R ${activeRad.radius.toFixed(2)} mm`
+            ? `R ${formatMeasureLength(activeRad.radius, this.measureUnit)}`
             : this.measurement.distance !== null
-              ? `${this.measurement.distance.toFixed(2)} mm`
+              ? formatMeasureLength(this.measurement.distance, this.measureUnit)
               : null,
         };
       }
     }
 
-    const lockedSnap =
+    const projectedLockedSnap =
       hover && hover.snapKind !== 'surface' && this.measureSubMode !== 'wall'
-        ? { x: hover.screenX, y: hover.screenY, kind: hover.snapKind }
+        ? project(hover.point)
+        : null;
+    const lockedSnap =
+      projectedLockedSnap && hover
+        ? { x: projectedLockedSnap.x, y: projectedLockedSnap.y, kind: hover.snapKind }
         : null;
 
     this.onMeasureOverlayFrame({
@@ -3239,7 +3448,7 @@ export class Renderer3D {
     this.measureHover = hover;
     this.rebuildMeasureHoverBuffers(hover);
     if (this.measureSubMode === 'angle' && this.measurement.p1 && this.measurement.apex && !this.measurement.p2) {
-      this.rebuildAnglePlaneBuffers();
+      this.rebuildAnglePlaneBuffers(true);
     }
     this.onMeasureHover?.(hover);
     this.render();
@@ -3444,76 +3653,118 @@ export class Renderer3D {
   }
 
   private bindInputEvents(): void {
-    this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    const signal = this.inputAbort.signal;
+    this.canvas.addEventListener('contextmenu', (e) => e.preventDefault(), { signal });
 
-    this.canvas.addEventListener('pointerdown', (e) => {
-      this.cancelCameraTween();
-      if (typeof this.canvas.focus === 'function') {
-        this.canvas.focus({ preventScroll: true });
-      }
-      this.isDragging = true;
-      this.dragButton = e.button;
-      this.dragMoved = false;
-      this.lastPointerX = e.clientX;
-      this.lastPointerY = e.clientY;
-      this.canvas.setPointerCapture(e.pointerId);
-      if (!this.measureMode && !this.pinMode) {
-        this.canvas.style.cursor = 'grabbing';
-      }
-    });
+    this.canvas.addEventListener(
+      'webglcontextlost',
+      (e) => {
+        e.preventDefault();
+        this.contextLost = true;
+      },
+      { signal }
+    );
 
-    this.canvas.addEventListener('pointermove', (e) => {
-      if (!this.isDragging) {
-        if (this.measureMode) {
-          this.scheduleMeasureHover(e.clientX, e.clientY);
+    this.canvas.addEventListener(
+      'webglcontextrestored',
+      () => {
+        try {
+          this.restoreGlContext();
+        } catch {
+          this.contextLost = true;
         }
-        return;
-      }
-      const dx = e.clientX - this.lastPointerX;
-      const dy = e.clientY - this.lastPointerY;
-      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
-        if (!this.dragMoved && this.measureMode) {
-          this.clearMeasureHover(false);
+      },
+      { signal }
+    );
+
+    this.canvas.addEventListener(
+      'pointerdown',
+      (e) => {
+        this.cancelCameraTween();
+        if (typeof this.canvas.focus === 'function') {
+          this.canvas.focus({ preventScroll: true });
         }
-        this.dragMoved = true;
-      }
-      this.lastPointerX = e.clientX;
-      this.lastPointerY = e.clientY;
+        this.isDragging = true;
+        this.dragButton = e.button;
+        this.dragMoved = false;
+        this.lastPointerX = e.clientX;
+        this.lastPointerY = e.clientY;
+        this.canvas.setPointerCapture(e.pointerId);
+        if (!this.measureMode && !this.pinMode) {
+          this.canvas.style.cursor = 'grabbing';
+        }
+      },
+      { signal }
+    );
 
-      const isPan = this.dragButton === 2 || this.dragButton === 1 || e.shiftKey;
-      if (isPan) {
-        const panScale = this.camera.distance * 0.0018;
-        this.camera.pan(dx * panScale, dy * panScale);
-      } else {
-        this.camera.orbit(dx * 0.008, dy * 0.008);
-      }
-      this.render();
-    });
-
-    this.canvas.addEventListener('pointerleave', () => {
-      if (this.measureMode) {
-        this.clearMeasureHover(true);
-      }
-    });
-
-    this.canvas.addEventListener('pointerup', (e) => {
-      const wasClick = !this.dragMoved && e.button === 0;
-      this.endDrag(e.pointerId);
-      if (wasClick) {
-        if (this.pinMode) {
-          const hit = this.pickSurface(e.clientX, e.clientY);
-          if (hit) {
-            this.onSurfacePick?.(hit);
+    this.canvas.addEventListener(
+      'pointermove',
+      (e) => {
+        if (!this.isDragging) {
+          if (this.measureMode) {
+            this.scheduleMeasureHover(e.clientX, e.clientY);
           }
-        } else if (this.measureMode) {
-          this.handleMeasureClick(e.clientX, e.clientY);
+          return;
         }
-      }
-    });
+        const dx = e.clientX - this.lastPointerX;
+        const dy = e.clientY - this.lastPointerY;
+        if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+          if (!this.dragMoved && this.measureMode) {
+            this.clearMeasureHover(false);
+          }
+          this.dragMoved = true;
+        }
+        this.lastPointerX = e.clientX;
+        this.lastPointerY = e.clientY;
 
-    this.canvas.addEventListener('pointercancel', (e) => {
-      this.endDrag(e.pointerId);
-    });
+        const isPan = this.dragButton === 2 || this.dragButton === 1 || e.shiftKey;
+        if (isPan) {
+          const panScale = this.camera.distance * 0.0018;
+          this.camera.pan(dx * panScale, dy * panScale);
+        } else {
+          this.camera.orbit(dx * 0.008, dy * 0.008);
+        }
+        this.render();
+      },
+      { signal }
+    );
+
+    this.canvas.addEventListener(
+      'pointerleave',
+      () => {
+        if (this.measureMode) {
+          this.clearMeasureHover(true);
+        }
+      },
+      { signal }
+    );
+
+    this.canvas.addEventListener(
+      'pointerup',
+      (e) => {
+        const wasClick = !this.dragMoved && e.button === 0;
+        this.endDrag(e.pointerId);
+        if (wasClick) {
+          if (this.pinMode) {
+            const hit = this.pickSurface(e.clientX, e.clientY);
+            if (hit) {
+              this.onSurfacePick?.(hit);
+            }
+          } else if (this.measureMode) {
+            this.handleMeasureClick(e.clientX, e.clientY);
+          }
+        }
+      },
+      { signal }
+    );
+
+    this.canvas.addEventListener(
+      'pointercancel',
+      (e) => {
+        this.endDrag(e.pointerId);
+      },
+      { signal }
+    );
 
     this.canvas.addEventListener(
       'wheel',
@@ -3524,7 +3775,7 @@ export class Renderer3D {
         this.camera.zoom(factor);
         this.render();
       },
-      { passive: false }
+      { passive: false, signal }
     );
   }
 }
